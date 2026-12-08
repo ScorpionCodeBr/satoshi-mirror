@@ -1,0 +1,182 @@
+# Satoshi Mirror Exchange
+
+**Every public asset, backed by bitcoin. Every market, tradable at 3 a.m. on a Sunday. Every holder, their own bank.**
+
+A synthetic mirror of any asset whose price is public — stocks on B3
+and Nasdaq, ETFs, FIIs, CRI/CRA, bonds, commodities, indices — minted
+against bitcoin locked on Bitcoin L1. No underlying asset is bought or
+custodied. The synthetic tracks the public price, settles in bitcoin,
+and lives in your wallet.
+
+> **Status: Design v0.1 — not deployed, not audited, no token exists, no real funds.**
+> This repo holds a manifesto, a paper, and a simulation. Do not send funds to any address claiming to be mASSET or qBTC.
+
+Manifesto: [MANIFESTO.md](MANIFESTO.md) · Full design: [WHITEPAPER.md](WHITEPAPER.md)
+
+## Why
+
+The world's listed equities alone are worth roughly US$ 115 trillion
+(World Federation of Exchanges, approximate, 2024), bonds about
+US$ 140 trillion (BIS, approximate, 2024) — and an ordinary person
+who wants to own a piece of Apple, of the S&P 500, or of a shopping
+mall in São Paulo still faces a broker, an account, market hours, T+2
+settlement, and a 15% tax on the gain at sale.
+
+Satoshi Mirror removes the intermediaries, not the assets. If the
+price is public, the asset can be mirrored: mint mPETR4, mAAPL, mSPY
+or mXAU by locking bitcoin worth 180–250% of the synthetic, trade it
+24/7 at a 0.05% swap fee, redeem it for bitcoin whenever you want.
+Anyone can propose a new asset — the listing rule is "is the price
+public?", not "who do you know?".
+
+## How it works
+
+1. **Mint against bitcoin.** Lock qBTC worth `CR × V` (collateral
+   ratio by class: A 180%, B 210%, C 250%; default 200%, liquidation
+   at 150%) and receive `V` of mASSET. The bitcoin never leaves
+   Bitcoin L1 custody logic — it is locked in a Taproot MuSig2 vault,
+   and qBTC is its quantum-resistant wrapped form on the Mirror Chain.
+2. **Trade on the AMM.** mASSET/qBTC pools, centred on the oracle
+   price, 0.05% per swap, one rollup transaction, ~2-second
+   settlement. Mint/redeem (0.10% each) is the backstop that keeps
+   every pool honest.
+3. **Short the same way, in reverse.** An inverse mint: lock the same
+   collateral, gain when the asset falls. No borrowing, no borrow fee,
+   no recall. 1x at launch; leverage waits for Phase 3.
+4. **Oracle, minimized but stated.** 7-of-11 threshold oracle set,
+   1-minute TWAP for liquid assets, 5-minute for illiquid and B3
+   after-hours, at least 2 independent price sources per asset, and a
+   settlement fix per asset class (B3 closing auction, NYSE/Nasdaq
+   official close, LBMA PM fix for gold, ANBIMA/B3 data for CRI/CRA).
+   A >10% move in 5 minutes without a second source, or oracle
+   disagreement >1%, halts minting and trading for that asset.
+   Redemption never halts for a circuit breaker alone.
+5. **Corporate actions are mirrored.** Dividends, FII distributions
+   and CRI amortisation are credited in qBTC at the fix; splits adjust
+   the synthetic amount. A synthetic that ignores dividends silently
+   loses to the real asset — this one does not.
+
+## Worked example — verified by simulation
+
+Mint **US$ 10,000 mAAPL at 200% collateral**: lock **0.421053 BTC**
+(20,000 / 47,500). Mint **R$ 10,000 mPETR4 at 200%**: R$ 10,000 =
+US$ 1,760.56 at USD/BRL 5.68, lock **0.074129 BTC** — or 0.066716 BTC
+at its Class A target of 180%.
+
+The survival maths, from the whitepaper §3 (BTC/USD US$ 47,500,
+illustrative prices dated 8 December 2026):
+
+| Scenario | 200% position |
+|---|---|
+| BTC −25%, asset flat | 150.00% — exactly the liquidation line |
+| BTC −33%, asset flat | 134.00% — top up or be liquidated |
+| BTC −50%, asset +10% | 90.91% — undercollateralised; the insurance fund pays the gap |
+
+Cost comparison, **R$ 10,000 of PETR4**: B3 charges R$ 6.50 in
+round-trip exchange fees plus R$ 150.00 of IR on a R$ 1,000 gain
+(total R$ 156.50). Mirror charges R$ 10.00–20.00 in fees. The honest
+note, kept in the paper: B3's exchange fees alone (R$ 6.50) are
+*lower* than Mirror's (R$ 10–20) — Mirror wins on a winning trade via
+the R$ 150 tax, and on 24/7 access, self-custody and 2-second
+settlement, not on the exchange fee line. And an on-chain swap levies
+no brokerage withholding, but it does NOT remove tax or reporting
+duties where you live. This is not tax advice.
+
+## qBTC — the quantum-resistant wrap
+
+Bitcoin is locked on L1 in a Taproot MuSig2 vault and minted 1:1 as
+**qBTC** on the Mirror Chain (2-second blocks, batch settlement to L1
+every 10 minutes, fees under US$ 0.01). Quantum resistance is hybrid
+and honestly scoped: ML-DSA-65 (NIST FIPS 204) for all wrap-mint/burn
+authorisations, ML-KEM-1024 (FIPS 203) for key exchange, SPHINCS+ for
+long-term vault keys, a fresh address per lock (public keys never
+exposed until spend), a published key-rotation schedule, and an
+emergency pause if a cryptographically relevant quantum computer is
+credibly demonstrated. PQC lives on the rollup and the authorisation
+layer, not in every L1 spend — full migration to PQC L1 addresses only
+when Bitcoin itself adopts them. See [QUANTUM_WRAP_SPEC.md](QUANTUM_WRAP_SPEC.md).
+
+## Advantages, in short
+
+24/7/365 trading, any asset with a public price · atomic settlement
+in ~2 seconds, no T+2 · no broker, no custody fee, no account to
+freeze · 0.05% swap fee, the same percentage at US$ 50 as at
+US$ 5 million · self-custody, redemption always in bitcoin · short
+without borrowing · anyone can propose an asset · corporate actions
+mirrored in qBTC · bitcoin gains value as the collateral base of the
+whole system · transparent backing, verifiable on Bitcoin L1 in real
+time.
+
+One honest caveat, repeated in the paper: swapping tokens on-chain
+does not remove tax or reporting duties where you live. This is not
+tax advice.
+
+## Honest limits
+
+Satoshi Mirror is **trust-minimized, not 100% trustless**. The
+residual trust is a 7-of-11 oracle set, the correctness of the vault /
+rollup / qBTC code, and the honesty of public price data. A 200%
+collateral ratio survives a 25% bitcoin fall, not a 50% one — the
+survival table in WHITEPAPER.md §3.4 shows exactly what each tier
+survives. There is no live deployment, no audit, and no guarantee the
+numbers hold in production. Supply is phased in per-asset caps —
+US$ 100k, then US$ 1M, then US$ 10M — only after audits and clean
+operating history, and only once the 5% insurance fund is seeded.
+See [WHITEPAPER.md](WHITEPAPER.md) §12 and [RISKS.md](RISKS.md).
+
+## Run the simulation
+
+The collateral survival table, mint examples, cost comparison,
+insurance-fund coverage, AMM swaps and perpetual margin math in the
+whitepaper (§3, §7, §8, §9, §10) are verified by `simulate.py`.
+Stdlib only, no network calls, no real funds.
+
+```bash
+python3 simulate.py
+python3 -m unittest discover -s tests -v
+```
+
+It prints the survival table for all three classes plus the generic
+200% example, the 0.421053 BTC mAAPL mint, the 0.074129 BTC mPETR4
+mint, the R$ 156.50 vs R$ 10–20 cost comparison, the insurance fund
+covering a gap to CR 95% exactly on a US$ 1M supply, and the AMM swap
+(US$ 10,000 → US$ 9,995.00 net) — all matching the whitepaper.
+
+## Repository
+
+| File | What it is |
+|---|---|
+| [MANIFESTO.md](MANIFESTO.md) | Why this exists, in plain language |
+| [WHITEPAPER.md](WHITEPAPER.md) | Full design, American English |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Vaults, oracle, rollup, qBTC, DEX |
+| [ASSET_REGISTRY.md](ASSET_REGISTRY.md) | First 12 assets + proposal template |
+| [ORACLE_SPEC.md](ORACLE_SPEC.md) | Oracle set, TWAPs, fixes, circuit breaker |
+| [QUANTUM_WRAP_SPEC.md](QUANTUM_WRAP_SPEC.md) | qBTC wrap + post-quantum design |
+| [RISKS.md](RISKS.md) | Full risk register |
+| [ROADMAP.md](ROADMAP.md) | Phases 0–5 and hard gates |
+| [README.md](README.md) | This file |
+| [simulate.py](simulate.py) | Collateral + mint + cost simulation (verified) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (22 tests) |
+| [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md) | Bite-size issues for contributors |
+| [LICENSE](LICENSE) | MIT |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
+| [SECURITY.md](SECURITY.md) | How to report vulnerabilities |
+
+## Open decisions
+
+- **Rollup:** Alpen Strata vs Citrea vs a custom BitVM2 rollup.
+- **Perpetual leverage cap:** 3x proposed for Classes A/B, 2x for Class C — or 2x everywhere at launch?
+- **Launch asset order:** mSPY + mAAPL + mPETR4 proposed first, mMXRF11 second.
+- **Insurance fund:** pooled across assets (v0.1) vs per-class.
+- **qBTC PQC migration timing:** full PQC L1 addresses only when Bitcoin adopts them; the emergency-pause trigger policy still needs writing.
+- **Listing bond size:** 0.01 BTC proposed — revisit with real proposal volume in Phase 2.
+
+## Disclaimer
+
+This is a design document, not an investment offer and not financial,
+legal, or tax advice. mASSET and qBTC tokens do not exist as deployed
+tokens. The design has not been audited. Numbers are simulations on
+stated assumptions, including illustrative prices dated 8 December
+2026 (BTC/USD US$ 47,500 is the documented live level that day; all
+other prices are illustrative) — not guarantees. Never send funds to
+any address claiming to be mASSET or qBTC.

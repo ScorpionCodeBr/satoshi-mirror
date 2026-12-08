@@ -1,0 +1,813 @@
+# Satoshi Mirror Exchange — Every Public Asset, Backed by Bitcoin, Tradable 24/7
+
+**Protocol:** Satoshi Mirror Exchange
+**Tokens:** mASSET — a synthetic mirror of a publicly priced asset.
+mPETR4 mirrors Petrobras PN, mAAPL mirrors Apple, mSPY mirrors the
+S&P 500 ETF, mXAU mirrors gold, and so on.
+**Collateral:** bitcoin, locked on Bitcoin L1, wrapped as quantum-resistant
+qBTC on the Mirror Chain.
+**Status:** Design v0.1 — not deployed, not audited, no token exists, no real funds.
+**Language:** American English.
+**Siblings:** [Satoshi Dollar](https://github.com/ScorpionCodeBr/satoshi-dollar)
+(one fiat, BTC-backed) and [Satoshi Forex DEX](https://github.com/ScorpionCodeBr/satoshi-forex-dex)
+(every fiat, BTC-backed). Satoshi Mirror is the third member of the
+family: every *asset*, BTC-backed.
+
+## Abstract
+
+Every stock, ETF, real-estate fund, bond, commodity and index on Earth
+has one thing in common: a public price. Satoshi Mirror turns that
+public price into a tradable synthetic, collateralized by bitcoin and
+nothing else.
+
+To mint US$ 10,000 of mAAPL you lock US$ 20,000 of bitcoin (200%
+collateral ratio, the default). No Apple share is bought, no broker
+holds your money, no custodian holds the underlying — because there is
+no underlying to hold. The synthetic tracks the public price of Apple,
+settles in bitcoin, and lives in your wallet. A short is the same mint
+in reverse. An exchange that never closes, charges 0.05% per swap, and
+lets anyone propose a new asset — provided the asset's price and
+corporate actions are public — is the result.
+
+Bitcoin is the collateral, not the product. Every synthetic minted is
+bitcoin locked away, which makes bitcoin the settlement asset and the
+reserve asset of a market far larger than itself. The residual trust is
+stated plainly and never hidden: a 7-of-11 threshold oracle set, the
+correctness of the vault and rollup code, and the honesty of public
+price data.
+
+This paper is a design document, not an investment offer and not
+financial, legal, or tax advice.
+
+---
+
+## 1. Vision
+
+The world's investable assets are worth roughly US$ 115 trillion in
+listed equities alone (World Federation of Exchanges, approximate,
+2024), about US$ 140 trillion in bonds (Bank for International
+Settlements, approximate, 2024), and trillions more in funds,
+commodities and real estate. Yet an ordinary person in Brazil who wants
+to own a piece of Apple, of the S&P 500, or of a shopping mall in São
+Paulo faces the same wall: a broker, an account, market hours, T+2
+settlement, custody fees, exchange fees, and a 15% withholding tax on
+the gain at sale — before the trade even has a chance to be profitable.
+
+The wall is not a law of nature. It is the price of intermediation,
+and intermediation exists because the traditional market needs someone
+to hold the asset, someone to guarantee the trade, and someone to keep
+the books. Bitcoin already solved the hardest of those three problems
+for money itself: custody without a custodian, settlement without a
+clearinghouse, books that anyone can read.
+
+Satoshi Mirror applies the same move to everything else. If the price
+of an asset is public — a ticker on B3, on Nasdaq, on the LBMA — then
+a synthetic that tracks that price can be built from bitcoin alone.
+The asset never needs to be bought, because the synthetic never claims
+to *be* the asset. It claims to be worth what the asset is worth, in
+bitcoin, at any moment, redeemable on demand. That claim is enforced by
+overcollateralization, by an oracle that reports the public price, and
+by liquidation when the collateral runs thin — not by a promise from a
+company.
+
+Three consequences follow, and they are the whole point of the project:
+
+1. **One market, always open.** B3 closes at 17:00, the NYSE at
+   16:00, gold fixes twice a day. A bitcoin-backed synthetic market
+   has no close. A Brazilian can buy the mirror of Apple at 3 a.m. on
+   a Sunday, and an American can buy the mirror of Petrobras during a
+   Brazilian holiday.
+2. **Anyone can propose an asset.** The listing rule is not "who you
+   know" but "is the price public?" A stock, an ETF, a *FII*
+   (Fundo de Investimento Imobiliário — a Brazilian listed
+   real-estate fund), a *CRI* (Certificado de Recebíveis
+   Imobiliários — a Brazilian real-estate receivables certificate) or
+   a *CRA* (Certificado de Recebíveis do Agronegócio — the equivalent
+   for agribusiness receivables): if it has a public ticker, two
+   independent price sources, and public corporate-action data, it can
+   be proposed. The long tail of the world's assets — the ones no
+   broker bothers to list for foreigners — is where the advantage is
+   largest.
+3. **Bitcoin becomes the collateral of everything.** Every synthetic
+   minted locks bitcoin. If the system works, demand for bitcoin as
+   collateral grows with the market it mirrors, and bitcoin's role
+   shifts from "an asset you hold" to "the asset other assets are
+   built on." That is the self-referential loop in the title: the
+   mirror gives bitcoin more value as collateral, and bitcoin's value
+   makes the mirror safer.
+
+## 2. Why bitcoin as collateral
+
+Four properties, and no other collateral has all four at once:
+
+- **Exogenous.** Bitcoin's price does not depend on the system that
+  uses it as collateral. This is the lesson of Mirror Protocol on
+  Terra (§11): when the collateral is your own algorithmic stablecoin,
+  the collateral and the system fail together. Bitcoin can crash — and
+  the paper prices that crash honestly in §3 — but it cannot crash
+  *because* a synthetic was minted.
+- **Bearer, verifiable, final.** Locked bitcoin is visible on Bitcoin
+  L1 by anyone, at any time. Proof of backing is a query, not a
+  quarterly report. No auditor needs to be trusted to confirm the
+  collateral exists.
+- **No issuer, no freeze.** There is no company that can halt
+  redemptions, seize the collateral, or de-bank a minter. The vault is
+  a Taproot script; the rules are code.
+- **The deepest crypto collateral market.** Bitcoin is the most
+  liquid, most widely held, and most battle-tested collateral in
+  crypto. A synthetic backed by a smaller token inherits that token's
+  liquidity risk on top of its own.
+
+The honest counterpoint, stated now and priced in §3: bitcoin is
+volatile. A collateral asset that can fall 50% in days demands a large
+collateral ratio, active liquidation, and an insurance fund — all of
+which this paper specifies with numbers, not adjectives. Volatility is
+the cost of using the only collateral with the four properties above,
+and the design pays it openly.
+
+## 3. Collateral tiers and survival maths
+
+### 3.1 The formula
+
+A synthetic worth `V` in dollars is minted by locking bitcoin worth
+`CR × V`, where `CR` is the collateral ratio of the asset's class.
+After a bitcoin price move `b` and a mirrored-asset price move `a`,
+the collateral ratio becomes:
+
+```
+CR1 = CR0 × (1 + b) / (1 + a)
+```
+
+The ratio falls when bitcoin falls *or* when the mirrored asset rises:
+both shrink the cushion. A short position is the mirror image — its
+ratio falls when bitcoin falls or when the asset *falls* — so the same
+formula applies with the sign of `a` reversed, and the same tiers
+govern both sides.
+
+### 3.2 The tiers (decided, v0.1)
+
+| Class | Assets | Target CR | Liquidation CR | Buffer |
+|---|---|---|---|---|
+| A | Large-cap liquid equities, broad ETFs, gold | 180% | 150% | 30 pts |
+| B | Mid-caps, sector ETFs, FIIs, CRI/CRA, investment-grade bonds | 210% | 170% | 40 pts |
+| C | Small-caps, single-name volatile, emerging, other commodities | 250% | 200% | 50 pts |
+| — | Generic worked example in this paper | 200% | 150% | 50 pts |
+
+The default target is **200%** with liquidation at **150%** — the
+generic row above. A class then tightens or loosens the target around
+it according to how fast the asset itself can move: the more volatile
+the mirror, the thicker the cushion, because the cushion must absorb
+*two* volatilities at once (bitcoin's and the asset's).
+
+### 3.3 Why these numbers: bitcoin's volatility
+
+Bitcoin's 30-day realized volatility runs around 60% annualized
+(approximate, historical average — it has ranged roughly 40–100% in
+recent years). Its worst drawdowns are fast and large: about −50% in a
+day in March 2020, about −25% in days in November 2022 (FTX), and
+several −30% corrections inside bull markets. Any collateral ratio
+must survive a bad week, not a good year. The survival table below is
+the design's answer, computed from the formula in §3.1 and verified by
+`simulate.py`.
+
+### 3.4 The survival table
+
+| Scenario | Generic 200% / liq 150% | Class A 180% / liq 150% | Class B 210% / liq 170% | Class C 250% / liq 200% |
+|---|---|---|---|---|
+| BTC −10%, asset flat | 180.00% ok | 162.00% ok | 189.00% ok | 225.00% ok |
+| BTC −25%, asset flat | **150.00% at the line** | 135.00% LIQ | 157.50% LIQ | 187.50% LIQ |
+| BTC −33%, asset flat | 134.00% LIQ | 120.60% LIQ | 140.70% LIQ | 167.50% LIQ |
+| BTC −50%, asset flat | 100.00% LIQ | 90.00% LIQ | 105.00% LIQ | 125.00% LIQ |
+| BTC −10%, asset +10% | 163.64% ok | 147.27% LIQ | 171.82% ok | 204.55% ok |
+| BTC −25%, asset +10% | 136.36% LIQ | 122.73% LIQ | 143.18% LIQ | 170.45% LIQ |
+| BTC −50%, asset +10% | **90.91% LIQ** | 81.82% LIQ | 95.45% LIQ | 113.64% LIQ |
+
+Three readings, all verified in `simulate.py`:
+
+1. **A 200% position survives a 25% bitcoin fall at a flat asset
+   price — exactly at the liquidation line** (200% × 0.75 = 150%).
+   The line is inclusive: a position sitting on it is liquidated,
+   because the next tick can only be worse and a keeper needs a
+   margin of safety. A 33% fall needs a top-up or liquidation
+   (134.00%).
+2. **The simultaneous shock is the killer.** Bitcoin −50% *and* the
+   asset +10% takes a 200% position to **90.91%** — undercollateralized,
+   worth less than the synthetic it backs. That gap is what the
+   insurance fund (§10) exists for: it pays the difference so
+   redeemers are still made whole, up to its size.
+3. **The maximum survivable flat-asset bitcoin drop is modest:**
+   16.67% for Class A, 19.05% for Class B, 20.00% for Class C, 25.00%
+   for the generic 200% example. The buffer is the distance between
+   target and liquidation (30/40/50 points), and it is spent fast in
+   a bitcoin crash. This is the honest limit of the design: these
+   ratios buy hours and days, not invulnerability. The mitigations
+   are partial liquidation that restores the ratio to target (§10),
+   the insurance fund, and — for the minter — the ability to top up
+   collateral at any time before the line is crossed. A minter who
+   watches their position and tops up is never liquidated by a
+   survivable move; liquidation is the penalty for inattention, not
+   for bad luck alone.
+
+### 3.5 Worked mint examples
+
+Illustrative prices, dated 8 December 2026 (not live quotes), except
+BTC/USD US$ 47,500, the documented live level that day (see §9 and
+the Satoshi Forex DEX whitepaper §3.7). USD/BRL 5.68, PETR4 R$ 38.50,
+AAPL US$ 270.00, SPY US$ 680.00, MXRF11 R$ 10.20.
+
+- **US$ 10,000 mAAPL at 200% CR:** collateral US$ 20,000.00 =
+  **0.421053 BTC** (20,000 / 47,500). That is 37.0370 mAAPL at
+  AAPL US$ 270.00.
+- **R$ 10,000 mPETR4 at 200% CR:** R$ 10,000 = US$ 1,760.56 at
+  USD/BRL 5.68; collateral US$ 3,521.13 = **0.074129 BTC**. At its
+  Class A target of 180% it would be **0.066716 BTC**. That is
+  259.74 mPETR4 at PETR4 R$ 38.50.
+- For reference: US$ 10,000 mSPY = 14.7059 mSPY; R$ 10,000 mMXRF11 =
+  980.39 mMXRF11.
+
+### 3.6 Why not 150–250% flat, and why not more?
+
+Álesson's proposal was 150–250%. The tiered design keeps his range
+and gives it structure: 150% is the *liquidation line*, never the
+target — minting at 150% would leave zero room for the next tick.
+250% is the Class C *target*, the thickest cushion, reserved for the
+assets that need it. A flat 300%+ ratio would be safer on paper and
+dead on arrival in practice: it triples the capital a minter must
+lock for the same exposure, and capital efficiency is what decides
+whether anyone mints at all. The tiers are the compromise, and the
+survival table is the receipt: anyone can check what each tier
+survives and decide whether it is enough.
+
+## 4. qBTC and the Mirror Chain: wrapping bitcoin for speed, with quantum resistance
+
+### 4.1 The problem with wrapping bitcoin today
+
+Bitcoin L1 settles in ~10 minutes, charges fees that spike with
+congestion, and cannot run an order book. A 24/7 exchange needs
+2-second settlement and sub-cent fees. The usual answer — a wrapped
+bitcoin on another chain (wBTC, tBTC) — introduces a custodian or a
+federation that can freeze, steal, or fail. Satoshi Mirror refuses
+that trade: the wrap must be as trust-minimized as the vault it feeds.
+
+### 4.2 qBTC: the design (decided, v0.1)
+
+**Quantum-Resistant Wrapped BTC (qBTC)** is minted 1:1 against bitcoin
+locked on Bitcoin L1, and it is the only collateral token inside the
+system. The rules:
+
+- **Lock on L1, mint on the rollup.** Bitcoin is locked in a Taproot
+  MuSig2 vault on Bitcoin L1 — a 2-of-2 style multisignature with
+  aggregated Schnorr keys, so the vault address looks like an ordinary
+  Taproot output and reveals nothing about its structure until spent.
+  The bitcoin never leaves L1 custody logic: no bridge holds it, no
+  federation can move it. qBTC is minted 1:1 on the Mirror Chain
+  against a zero-knowledge proof of the lock.
+- **Mirror Chain.** A Bitcoin-anchored ZK rollup: 2-second blocks,
+  batch settlement to Bitcoin L1 every 10 minutes, fees under
+  US$ 0.01 per transaction. The rollup holds accounting only — it
+  never holds user bitcoin. A censored user can force-exit to L1
+  within 7 days with a proof of ownership (same mechanism as Satoshi
+  Dollar / Satoshi Forex DEX).
+- **Burn to unlock.** Burning qBTC on the rollup authorizes release
+  of the same bitcoin from the L1 vault. Mint and burn are the only
+  two crossings, and both require the vault authorisations in §4.3.
+- **Fresh address per lock.** Every lock uses a fresh Taproot address,
+  and public keys are never exposed until spend. This is not hygiene
+  theatre: it is the first line of quantum defense (§4.3), because a
+  quantum attacker who has never seen a public key cannot derive the
+  private key from it.
+
+### 4.3 Quantum resistance: hybrid signatures, honestly scoped
+
+A cryptographically relevant quantum computer would break ECDSA and
+Schnorr — the signatures Bitcoin uses today — by deriving private keys
+from exposed public keys. The design defends in layers, and states
+plainly where each layer lives:
+
+| Layer | Mechanism | Where it lives |
+|---|---|---|
+| Address hygiene | Fresh address per lock; public keys never exposed until spend | L1 vaults, from day one |
+| Wrap / burn authorisation | **ML-DSA-65** (Dilithium, NIST FIPS 204) hybrid-signed with Schnorr: every mint and burn needs both a Schnorr and an ML-DSA-65 signature | Rollup + vault authorisation layer |
+| Key exchange | **ML-KEM-1024** (NIST FIPS 203) for oracle and operator key exchange | Oracle set, rollup operators |
+| Long-term vault keys | **SPHINCS+** (hash-based, NIST FIPS 205) for the vault's long-term authorization keys | L1 vault authorisation |
+| Key rotation | PQC keys rotate on a published schedule (annual rotation, plus rotation on any suspected compromise); old keys are revoked on-chain | Protocol parameter |
+| Emergency pause | If a cryptographically relevant quantum computer is credibly demonstrated, minting pauses automatically on oracle attestation until the migration is complete | Protocol circuit breaker |
+
+The honest scope, stated now so nobody over-reads the claim: **PQC
+adds signature size (~3.3 kB for ML-DSA-65) and verification cost, so
+it lives on the rollup and the vault authorisation layer, not in every
+L1 spend.** Bitcoin L1 itself still verifies ECDSA/Schnorr, and a
+fully post-quantum L1 spend is impossible until Bitcoin itself adopts
+post-quantum addresses. What the design buys today is: (a) no public
+key is ever exposed before it must be, (b) the *authorization* to move
+wrapped bitcoin requires a quantum-resistant signature, so a quantum
+attacker who breaks Schnorr still cannot mint or burn qBTC, and
+(c) a migration path — when Bitcoin adopts PQC addresses, the vaults
+migrate to them, and the SPHINCS+ long-term keys are already in place.
+"Quantum-resistant wrapping" means the wrap layer is quantum-resistant;
+it does not claim Bitcoin L1 is. Any document that claims otherwise is
+selling something.
+
+### 4.4 Why a dedicated chain, not an existing L2?
+
+Three reasons, in order of importance. First, **fees and finality**:
+the Mirror Chain is tuned for one workload (mint, swap, liquidate)
+at 2-second blocks and sub-cent fees, with batch settlement to L1
+every 10 minutes — no competition with unrelated traffic. Second,
+**PQC by default**: the chain's account and authorisation layer is
+built hybrid post-quantum from genesis, rather than retrofitted onto a
+chain that was not designed for 3.3 kB signatures. Third,
+**sovereignty of the rules**: the chain's only job is mirroring
+assets; its upgrade path, fee schedule and circuit breakers answer to
+the protocol, not to a general-purpose L2's governance. The cost is
+real — a new chain is a new thing to secure — which is why the chain
+holds no bitcoin and every exit is provable on L1. The rollup choice
+(Alpen Strata vs Citrea vs a custom BitVM2 rollup) is still open (§14);
+the qBTC design above does not depend on it.
+
+## 5. Oracle and settlement fixes
+
+### 5.1 The oracle set
+
+- **7-of-11 threshold.** Eleven independent oracle operators —
+  different organizations, infrastructure, and jurisdictions —
+  signing with a FROST-style threshold scheme. Seven signatures are
+  needed for any price to be accepted. (Satoshi Dollar and Satoshi
+  Forex DEX use 5-of-7; Mirror raises both numbers because the asset
+  surface is far larger and a single corrupted feed can now drain a
+  whole asset class, not one currency.)
+- **At least 2 independent price sources per asset**, plus the
+  settlement fix in §5.2. A source more than 1% from the median is
+  discarded for that round.
+- **TWAPs:** 1-minute TWAP for liquid assets (NYSE/Nasdaq large caps,
+  broad ETFs, gold), 5-minute TWAP for illiquid assets and for B3
+  after-hours, when the underlying market is closed and the last print
+  is stale. Mint, redeem, liquidation and settlement use the TWAP;
+  the AMM re-centres on the 5-minute TWAP.
+- **BTC/USD** comes from the same exchange set as Satoshi Dollar
+  (Binance, Coinbase, Kraken, Bitstamp, median) — the collateral leg
+  of every price, so it gets the strongest diversity requirement.
+
+### 5.2 Settlement fixes, per asset class
+
+A TWAP tells you what the price *was*; a fix tells you what the
+market *agrees* it is at a defined moment. Settlement, corporate
+actions and the daily roll use the fix:
+
+| Asset class | Settlement fix |
+|---|---|
+| Brazilian stocks / FIIs / ETFs (B3) | B3 closing auction (call de fechamento) |
+| US stocks / ETFs (NYSE, Nasdaq) | Official closing price (NYSE/Nasdaq close) |
+| Gold | LBMA PM fix |
+| CRI / CRA (basket, Phase 2) | ANBIMA / B3 reference data for the underlying receivables |
+| Indices | Official index close from the index provider |
+| Bonds | End-of-day evaluated pricing from two independent vendors |
+
+The rule, borrowed from Satoshi Forex DEX: **the fix fixes the amount
+owed; a live quote moves the money.** A DLC-style settlement written
+against a fix is unambiguous and auditable; execution between fixes
+uses the live TWAP.
+
+### 5.3 Circuit breaker
+
+Minting and trading for an asset halt automatically if:
+
+- its price moves **more than 10% in 5 minutes** without corroboration
+  from a second independent source, or
+- oracle disagreement exceeds **1%** (the spread between the highest
+  and lowest accepted oracle reports), or
+- a settlement fix is missing or delayed beyond its publication window.
+
+Redemption never halts for a circuit breaker alone: a holder can always
+exit at the last good TWAP, minus the redeem fee. Halting mint while
+keeping redeem open is the asymmetry that protects holders without
+trapping them.
+
+### 5.4 Corporate actions: mirrored, not ignored
+
+A synthetic that ignores dividends is a synthetic that silently loses
+to the real asset. Corporate actions are mirrored as synthetic cash
+adjustments, credited in qBTC at the fix:
+
+- **Cash dividends / FII distributions / CRI amortisation and
+  interest:** credited to the holder's wallet in qBTC at the fix on
+  the payment date, funded from the minter's collateral adjustment
+  (the synthetic's price is adjusted down by the distribution, exactly
+  as the underlying's price is — the holder is kept whole).
+- **Stock splits / reverse splits / bonus shares:** the synthetic
+  amount is adjusted by the split ratio; no value changes hands.
+- **Rights issues / spin-offs:** Phase 2. A spin-off is treated as a
+  new asset proposal (it needs its own price sources); until listed,
+  its value is distributed as a qBTC cash adjustment at the fix.
+
+## 6. Asset listing and the registry
+
+### 6.1 Permissionless proposal, not permissionless listing
+
+Anyone can propose an asset. No asset lists itself. A proposal must
+show:
+
+1. A public ticker / ISIN.
+2. At least **2 independent public price sources**.
+3. Public corporate-action data (dividends, splits, distributions).
+4. **90-day average daily volume** above the threshold: US$ 1,000,000/day
+   for equities/ETFs, R$ 500,000/day for B3 stocks and FIIs.
+5. No insider-only pricing: if the price is only knowable to
+   insiders, the asset cannot be mirrored.
+
+The proposer posts a **0.01 BTC bond**, slashed on spam or fraud
+(a fake ticker, fabricated volume, a dead source). A **7-day
+challenge period** follows, during which anyone can contest the
+proposal with evidence; then an oracle-diversity review confirms the
+sources are genuinely independent (not two front-ends for the same
+feed); then the asset lists in a class (A, B or C, §3.2). A listing
+can be challenged again later if a source dies or volume collapses
+below threshold for 30 days — delisting freezes minting, never
+redemption.
+
+### 6.2 The first twelve (proposed, v0.1)
+
+Full detail in [ASSET_REGISTRY.md](ASSET_REGISTRY.md). Summary:
+
+| mASSET | Mirrors | Market | Class | Fix |
+|---|---|---|---|---|
+| mPETR4 | Petrobras PN | B3 | A | B3 closing auction |
+| mVALE3 | Vale ON | B3 | A | B3 closing auction |
+| mITUB4 | Itaú Unibanco PN | B3 | A | B3 closing auction |
+| mMXRF11 | Maxi Renda FII | B3 | B | B3 closing auction |
+| mBOVA11 | iShares Ibovespa ETF | B3 | A | B3 closing auction |
+| mAAPL | Apple | Nasdaq | A | Nasdaq official close |
+| mNVDA | Nvidia | Nasdaq | A | Nasdaq official close |
+| mMSFT | Microsoft | Nasdaq | A | Nasdaq official close |
+| mSPY | SPDR S&P 500 ETF | NYSE Arca | A | NYSE official close |
+| mQQQ | Invesco QQQ (Nasdaq-100) | Nasdaq | A | Nasdaq official close |
+| mXAU | Gold (spot) | LBMA / OTC | A | LBMA PM fix |
+| mEWZ | iShares MSCI Brazil ETF | NYSE Arca | B | NYSE official close |
+
+Notes on the choices: there is **no mBTC** — mirroring bitcoin with
+bitcoin collateral is circular and adds nothing. Gold is mXAU, not
+mGLD, so the ticker names the asset (gold), not one fund that tracks
+it. Gold is the sole commodity in Class A at launch: it is the deepest
+commodity market on Earth, with realized volatility far below bitcoin's,
+and the LBMA fix is the most audited price in commodities; other
+commodities (oil, silver, agriculture) start in Class C. mEWZ is the
+bridge asset: a Brazilian can buy the mirror of a US-listed Brazil ETF
+at 3 a.m., and an American can buy the mirror of Brazil without a B3
+account. Single-name CRI/CRA have no public ticker, so they enter in
+Phase 2 as a basket synthetic (mCRI-BASKET) built from ANBIMA/B3
+reference data — the honest way to mirror an asset class that trades
+over the counter.
+
+### 6.3 The proposal template
+
+A proposal is a short public document (see ASSET_REGISTRY.md §3):
+ticker, ISIN, market, class requested, the two (or more) price
+sources with URLs, the corporate-action source, 90-day average daily
+volume with the calculation shown, the settlement fix, and the
+proposer's bond transaction. A proposal that cannot show its volume
+arithmetic is not a proposal; it is a wish.
+
+## 7. Trading: mint, redeem, AMM, short
+
+### 7.1 Mint and redeem (the backstop, always available)
+
+- **Mint:** lock qBTC worth `CR × V` (CR from the asset's class,
+  §3.2) at the 1-minute TWAP (5-minute for illiquid), pay the 0.10%
+  mint fee, receive `V` of mASSET. Minting is permissionless — no
+  account, no KYC at the protocol level.
+- **Redeem:** burn mASSET, receive qBTC worth `V` at the TWAP, minus
+  the 0.10% redeem fee. Redemption is the guarantee that makes the
+  peg real: if mASSET ever trades below its oracle value on the AMM,
+  arbitrageurs buy it and redeem it for the full value until the gap
+  closes. Redemption never pauses except the short automatic circuit
+  breaker after an extreme oracle move (§5.3).
+- **Top-up and partial close:** a minter can add collateral or redeem
+  part of a position at any time, with no fee beyond the standard
+  mint/redeem fee on the amount moved.
+
+### 7.2 AMM pools (the fast path)
+
+mASSET/qBTC concentrated-liquidity pools, centred on the oracle price,
+re-centred automatically as the 5-minute TWAP moves. A swap is one
+rollup transaction: instant, atomic, **0.05% fee**. Liquidity providers
+earn the fee; their risk is the peg risk of the synthetic, not
+directional exposure beyond that — and the peg is enforced by the
+mint/redeem backstop in §7.1, which bounds how far a pool can deviate
+before arbitrage corrects it.
+
+Worked swap, verified in `simulate.py`: swapping US$ 10,000.00 of
+qBTC for mAAPL at AAPL US$ 270.00 costs a US$ 5.00 fee and nets
+US$ 9,995.00 = 37.0185 mAAPL. A US$ 2,000.00 swap costs US$ 1.00 and
+nets US$ 1,999.00. The fee is the same percentage at US$ 50 as at
+US$ 5 million — the market is not priced for size.
+
+### 7.3 Short: the inverse mint
+
+A short is an inverse mint, not a borrowed asset. To short US$ 10,000
+of mAAPL at 200% CR you lock US$ 20,000 of qBTC and receive a position
+that *gains* when Apple falls and *loses* when it rises — the same
+collateral tiers, the same liquidation lines, with the sign of the
+asset move reversed in the §3.1 formula. No borrowing, no borrow fee,
+no recall, no squeeze driven by lendable supply: the short exists
+because the collateral exists. Shorts are 1x at launch, like longs.
+Leverage waits for Phase 3 (§8), deliberately.
+
+### 7.4 Why no leverage at launch
+
+Leverage multiplies every failure mode in this paper at once: the
+collateral ratio moves faster, the liquidation line is crossed sooner,
+the insurance fund is drawn sooner, and the oracle has less time to be
+right. A 1x synthetic that survives its first year is worth more than
+a 3x synthetic that blows up its insurance fund in its first month.
+Spot first, proven, then leverage — in that order, with the gates in
+§13.
+
+## 8. Derivatives roadmap
+
+Perpetuals arrive in Phase 3 only, after spot has a clean operating
+history (§13). The design, decided now so it can be argued with:
+
+- **Funding every 8 hours**, paid between longs and shorts to keep
+  the perp price at the oracle price. No funding, no perp.
+- **Maximum 3x leverage**, and only for Class A and B; Class C caps
+  at 2x. The same liquidation tiers, scaled by leverage: required
+  margin = notional × (CR_target / leverage), liquidation when the
+  margin value falls to notional × (CR_liquidation / leverage).
+- Worked example, verified in `simulate.py`: a US$ 10,000 notional
+  3x long in Class A needs US$ 6,000.00 of margin (10,000 × 180% / 3)
+  and liquidates when the margin value falls to US$ 5,000.00
+  (10,000 × 150% / 3). Class B at 3x: US$ 7,000.00 margin,
+  liquidation at US$ 5,666.67. Class C at 2x: US$ 12,500.00 margin,
+  liquidation at US$ 10,000.00.
+- **Forwards and options** (Phase 4–5): DLC-based forwards for
+  hedging a known future exposure (an exporter, a fund rebalance),
+  and cash-settled options on the most liquid mASSETs. Both are
+  fully collateralized at inception — no margin calls, no default
+  cascade — the same principle as the Satoshi Forex DEX forwards.
+
+## 9. Fees and the cost proof
+
+### 9.1 Fees (v0.1)
+
+| Fee | Rate | Goes to |
+|---|---|---|
+| Mint | 0.10% | 50% insurance fund, 50% protocol treasury / LPs |
+| Redeem | 0.10% | 50% insurance fund, 50% protocol treasury / LPs |
+| AMM swap | 0.05% | 80% LPs, 20% insurance fund |
+| Liquidation keeper bonus | 1.00% of liquidated notional | Keeper who performs the liquidation |
+| Listing bond (proposal) | 0.01 BTC, refundable | Slashed on spam/fraud, else returned on listing |
+
+There is no stability fee and no hedge-provider fee, because there is
+no hedge provider: the minter posts their own collateral. The cost of
+capital is the opportunity cost of locked bitcoin, which is the
+minter's own decision, not a fee the protocol charges. There is no
+brokerage fee, no custody fee, and no exchange membership fee.
+
+### 9.2 Cost proof: R$ 10,000 of PETR4, B3 vs Mirror
+
+Illustrative prices, dated 8 December 2026 (not live quotes):
+PETR4 R$ 38.50, BTC/USD US$ 47,500 (the documented live level that
+day), USD/BRL 5.68. Verified in `simulate.py`.
+
+| Cost | B3 (buy PETR4) | Mirror (buy mPETR4) |
+|---|---|---|
+| Exchange trading + settlement fees (~0.0325% one-way) | R$ 3.25 | — |
+| Brokerage | R$ 0 (zero-fee broker) | R$ 0 (no broker) |
+| Custody | R$ 0 | R$ 0 |
+| Mint 0.10% | — | R$ 10.00 |
+| AMM swap 0.05% (alternative to mint) | — | R$ 5.00 |
+| Settlement | T+2 | ~2 seconds |
+| **Round trip, fees only** | **R$ 6.50** | **R$ 10.00 (AMM) – R$ 20.00 (mint/redeem)** |
+| IR 15% on a R$ 1,000 gain at sale | R$ 150.00 | — (see caveat below) |
+| **Total on a R$ 1,000 gain** | **R$ 156.50** | **R$ 10.00 – R$ 20.00** |
+
+The honest reading, which the paper keeps instead of hiding: **B3's
+exchange fees alone (R$ 6.50 round trip) are lower than Mirror's fees
+(R$ 10–20).** Mirror does not win on the exchange fee line. It wins
+on a winning trade because of the R$ 150 of IR levied on the gain at
+sale on B3 (day-trade: 20%, R$ 200.00 on the same R$ 1,000 gain), and
+it wins on 24/7 access, self-custody, no broker, and 2-second
+settlement. On a zero-gain trade, B3 is cheaper on fees — and this
+paper says so, because a design that hides its losing comparison is
+not a design to trust.
+
+The caveat, exactly as in Satoshi Forex DEX and non-negotiable:
+**an on-chain swap levies no brokerage withholding, but it does NOT
+remove tax or reporting duties where you live.** Whether a mirror
+trade is taxed, and how, depends on your jurisdiction and on rules
+that change; the protocol collects no tax and gives no tax advice.
+Do not treat the R$ 150 above as a tax saving that is guaranteed —
+treat it as the cost of the traditional route that the mirror route
+does not itself levy, and check your own obligations.
+
+## 10. Insurance fund and liquidation
+
+### 10.1 Liquidation
+
+- A position is liquidated when its collateral ratio reaches its
+  class's liquidation line (§3.2) — the line is inclusive (§3.4).
+- Liquidation is **partial**: a keeper closes just enough of the
+  position to restore the ratio to the class target, and receives a
+  1.00% bonus on the liquidated notional. Partial liquidation means a
+  position that dips to the line does not vanish; it shrinks back to
+  safety, and the minter keeps the rest.
+- Liquidation is permissionless: any keeper can perform it, so there
+  is no single liquidator to bribe or to fail. During a fast crash,
+  keepers compete; the first valid liquidation wins.
+- A minter can always top up collateral before the line is crossed.
+  Liquidation is the penalty for inattention, not for bad luck alone
+  (§3.4).
+
+### 10.2 Insurance fund
+
+- **Target: 5% of total synthetic supply**, held in qBTC in a
+  separate vault with the same oracle set. Funded by 50% of
+  mint/redeem fees and 20% of AMM swap fees.
+- The fund pays only the gap the collateral cannot: when a position
+  is liquidated below 100% collateral (the §3.4 simultaneous shock),
+  the fund covers the shortfall so redeemers are still made whole.
+- **Coverage math, verified in `simulate.py`:** on a US$ 1,000,000
+  supply the fund holds US$ 50,000. If the system-wide ratio falls
+  to 95%, the shortfall is US$ 50,000 — the fund covers it exactly,
+  with a 0.0% residual haircut. If the ratio falls to 90%, the
+  shortfall is US$ 100,000, the fund covers US$ 50,000, and the
+  residual 5.0% haircut is shared pro-rata by holders at redemption.
+- **Seeding rule (hard gate):** supply caps do not rise (§13) until
+  the fund holds its 5% target for the new cap. The fund is seeded
+  before the risk grows, not after.
+- If the fund is exhausted, the shortfall is shared pro-rata by
+  holders of the affected assets at redemption — transparent, stated
+  in advance, never socialized silently, and never bailed out by
+  printing unbacked synthetics. Any insurance-fund draw pauses
+  scaling for the affected assets until a public post-mortem (§13).
+
+## 11. Comparison with what exists
+
+| | Satoshi Mirror (this design) | Synthetix | Mirror Protocol (Terra) | UMA | Ondo / Backed xStocks | GMX / dYdX | Traditional B3 / NYSE |
+|---|---|---|---|---|---|---|---|
+| Backing | BTC on L1, 180–250% CR | SNX debt pool, 500%+ CR historically | UST (algorithmic stablecoin) | Collateral + optimistic oracle | Real stocks, custodied | Crypto collateral, perps | Real stocks, custodied |
+| Collateral exogenous? | Yes — BTC | Partly (SNX is the system's own token) | No — UST was the system's own liability | Depends on collateral | n/a (custodied) | Yes | n/a |
+| Self-custody? | Yes | Yes | Yes | Yes | No — permissioned, KYC | Yes | No — broker + custodian |
+| B3 / FII / CRI / CRA mirrors? | Yes — first-class, by design | No | No | No (any asset in theory, none in practice) | No | No | Yes, natively — but only in market hours |
+| 24/7 | Yes | Yes | Yes (while it lived) | Yes | Market hours | Yes | No |
+| Settlement | ~2 s, atomic | Fast | Fast | Slow (dispute window) | T+2 behind the token | Fast | T+2 |
+| Oracle | 7-of-11 threshold, 1-min TWAP, fixes | Chainlink / internal | Terra oracle | Optimistic, dispute window | Custodian attestation | Sequencer + oracle | Exchange itself |
+| Spot mirror | Yes, 1x long/short | Yes | Yes | Yes | Yes (tokenised real share) | No — perps only | Yes |
+| Counterparty risk | Oracle + code | Debt pool + governance | UST depeg (fatal) | Dispute + collateral | Custodian, issuer, KYC | Sequencer, oracle | Broker, custodian, clearinghouse |
+| Live? | No — design only | Yes | Dead (May 2022) | Yes | Yes | Yes | Yes |
+
+What Mirror keeps from each, and what it drops:
+
+- **From Synthetix** it keeps the core proof that on-chain synths
+  work with zero-slippage oracle pricing, and drops the debt pool and
+  the governance-token collateral: a minter's debt must not be
+  everyone else's debt, and collateral must not be the system's own
+  token.
+- **From Mirror Protocol** it keeps the idea that made Mirror
+  compelling — any listed asset, mirrored — and drops the thing that
+  killed it: collateral in your own algorithmic stablecoin. Mirror
+  Protocol died with the UST depeg in May 2022, and every mAsset died
+  with it, because the collateral and the system were the same bet.
+  Bitcoin is exogenous; that is the whole lesson, and it is why §2
+  leads with it.
+- **From UMA** it keeps the insight that an optimistic oracle can
+  price anything, and drops the dispute window: a synthetic that
+  settles slowly is a synthetic that cannot liquidate on time.
+- **From Ondo / Backed xStocks** it keeps the user experience —
+  hold a token that tracks Apple — and drops the custodian, the KYC
+  gate, the market-hours limit, and the issuer who can freeze it. The
+  honest trade: xStocks give you a legal claim on a real share;
+  mASSET gives you a synthetic claim on a public price. Those are
+  different things, and this paper does not pretend otherwise.
+- **From GMX / dYdX** it keeps fast perps (Phase 3) and drops the
+  perp-only menu: a market that only offers leverage is a casino with
+  a chart. Spot first (§7.4).
+- **From B3 / NYSE** it keeps the assets themselves — the tickers,
+  the fixes, the corporate actions — and drops the hours, the broker,
+  the T+2, and the custody chain. The exchange stays the source of
+  truth for the price; it stops being the gatekeeper for the trade.
+
+The honest residual risks are in §12 and RISKS.md. The comparison
+above is a design claim, not a live result: nothing here has survived
+contact with a real market yet.
+
+## 12. Risks
+
+| Risk | Likelihood | Mitigation |
+|---|---|---|
+| 7-of-11 oracle collusion or error on one asset | Low–medium | Independent operators/jurisdictions/sources, 1% disagreement halt, circuit breaker, settlement fixes |
+| Oracle collusion on BTC/USD (the collateral leg) | Low, core residual risk | Strongest diversity requirement; corrupts every asset at once, so this set is audited hardest |
+| BTC crash + asset spike gap (CR < 100%) | Low–medium | Tiered CRs, partial liquidation, 5% insurance fund, pro-rata haircut as last resort |
+| A price source dies / goes stale (B3 after-hours, thin FII) | Medium | 2+ sources per asset, 5-min TWAP, delisting review, fix-based settlement |
+| Corporate-action mis-mirror (missed dividend, wrong split) | Medium | Public corporate-action source required at listing; fix-based adjustments; challenge period |
+| qBTC / Mirror Chain bug, sequencer censorship | Medium | Rollup holds no BTC; forced exit to L1 in 7 days; 2 audits before real BTC |
+| PQC migration risk (ML-DSA-65 key compromise, Bitcoin never adopts PQC) | Low–medium | Hybrid signatures, key rotation, emergency pause; honest scope in §4.3 |
+| Thin AMM pool for a new asset | Medium at launch | Mint/redeem backstop always available; pools launch in liquidity order |
+| Listing spam / fraudulent proposals | Medium | 0.01 BTC bond slashed on fraud, 7-day challenge, oracle-diversity review |
+| Regulatory / tax, varies by jurisdiction | Uncertain | No fiat, no custodied underlying, no issuer holding funds; **holding or swapping mASSET does not remove tax or reporting duties where you live.** Legal review per jurisdiction before any public launch. Not legal or tax advice. |
+| A jurisdiction restricts trading of a mirrored asset | Medium for some assets | Protocol cannot be switched off per asset by a government, but local off-ramps can be. Users face local law; the protocol promises no access to the underlying. |
+
+Full risk register: [RISKS.md](RISKS.md).
+
+## 13. Roadmap pointer
+
+Phases 0–5 with hard gates: [ROADMAP.md](ROADMAP.md). In short:
+Phase 0 spec + simulation (now); Phase 1 qBTC wrap prototype on
+Signet with a single-asset vault (mSPY); Phase 2 threshold oracle
+(7-of-11) + Mirror Chain testnet with the first six assets and the
+first AMM pools; Phase 3 audit + guarded mainnet (cap US$ 100,000 per
+asset); Phase 4 scale only on evidence (6 clean months → US$ 1M,
+another 6 → US$ 10M) plus perpetuals; Phase 5 long tail — CRI/CRA
+baskets, bonds, commodities, community-proposed assets, forwards and
+options. No real BTC before 2 audits + formal verification. No asset
+launches without its own oracle-diversity review. No perpetuals before
+spot has 6 clean months. Any insurance-fund draw stops scaling until a
+public post-mortem.
+
+## 14. Open decisions
+
+1. **Rollup:** Alpen Strata vs Citrea vs a custom BitVM2 rollup
+   (decides the bridge proof, not the vault, oracle or collateral
+   math). Inherited from Satoshi Dollar / Satoshi Forex DEX, still
+   open.
+2. **Perpetual leverage cap:** 3x proposed for Classes A/B, 2x for
+   Class C (§8). Whether 3x is the right ceiling — or 2x everywhere
+   at launch — needs a stress simulation against the §3.4 table
+   before Phase 3.
+3. **Launch asset order:** mSPY + mAAPL + mPETR4 proposed first (one
+   US index, one US mega-cap, one B3 mega-cap — the three audiences
+   in one launch). mMXRF11 second, as the FII proof. Order can change
+   if a community arrives first for another asset.
+4. **Insurance fund: pooled vs per-class.** v0.1 pools the fund
+   across assets (simpler, deeper). A per-class fund would isolate a
+   Class C blow-up from Class A holders, at the cost of thinner funds.
+   Needs modelling before Phase 3.
+5. **qBTC PQC migration timing:** rotate to full PQC L1 addresses
+   only when Bitcoin itself adopts them (§4.3). The trigger criteria
+   for the emergency pause — who attests a "credibly demonstrated"
+   quantum computer — need a written policy, not a vibe.
+6. **Listing bond size:** 0.01 BTC proposed. Too high and small
+   communities cannot propose; too low and spam is cheap. Revisit
+   with real proposal volume in Phase 2.
+7. **Build or publish as a proposal first?** The Satoshi Dollar /
+   Satoshi Forex DEX pattern was: whitepaper + simulation in public,
+   invite contributors. The same pattern fits here, with phased caps
+   and audits before any real BTC.
+
+---
+
+## Appendix A — formulas
+
+```
+CR1 = CR0 * (1 + b) / (1 + a)     collateral ratio after BTC move b, asset move a
+                                  (short: sign of a reversed)
+Max survivable flat BTC drop = 1 - CR_liquidation / CR_target
+BTC locked = V * CR / P_BTC        V = synthetic value in USD, P_BTC = BTC/USD
+Mint fee 0.10% | Redeem fee 0.10% | AMM swap fee 0.05%
+AMM swap net = amount * (1 - 0.0005)
+Round-trip mint/redeem = amount * 0.002
+Insurance fund target = 0.05 * total synthetic supply
+Shortfall at CR = (1 - CR) * supply   (when CR < 1)
+Perp margin = notional * CR_target / leverage
+Perp liquidation level = notional * CR_liquidation / leverage
+Listing bond = 0.01 BTC (slashed on spam/fraud)
+Circuit breaker: halt mint/trade if |price move| > 10% in 5 min
+  without a second source, or oracle disagreement > 1%
+```
+
+## Appendix B — sources
+
+- World Federation of Exchanges (2024) — global listed equity market
+  capitalization, approximate US$ 115 trillion. Used in §1 as the
+  market-size context.
+- Bank for International Settlements (2024) — global bond market,
+  approximate US$ 140 trillion. Used in §1 as the market-size context.
+- Satoshi Dollar whitepaper v0.1 (ScorpionCodeBr/satoshi-dollar),
+  WHITEPAPER.md — DLC vault, oracle, rollover, fees. The vault and
+  oracle pattern is incorporated by reference.
+- Satoshi Forex DEX whitepaper v0.1 (ScorpionCodeBr/satoshi-forex-dex),
+  WHITEPAPER.md §3.7 — BTC/USD US$ 47,500 as the documented live
+  level on 8 December 2026; the "fix fixes the amount owed, live
+  quote moves the money" rule; the tax caveat wording. Used in §3.5,
+  §5.2 and §9.2.
+- Synthetix docs — synthetic assets and the SNX debt-pool model.
+  Used in §11.
+- Mirror Protocol (Terra) — mAssets collateralized by UST; collapse
+  with the UST depeg, May 2022. Used in §2 and §11 as the
+  central cautionary case.
+- UMA docs — optimistic oracle with a dispute window. Used in §11.
+- Ondo Finance / Backed Finance (xStocks) docs — tokenised real
+  stocks, custodied, permissioned, KYC. Used in §11.
+- GMX / dYdX docs — perpetual DEXs, sequencer and oracle design.
+  Used in §11.
+- NIST FIPS 203 (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SPHINCS+) —
+  post-quantum cryptography standards. Used in §4.3.
+- B3 (Brasil Bolsa Balcão) — closing auction (call de fechamento),
+  trading and settlement fee schedule (~0.0325% per side, used in
+  §9.2). Used in §5.2, §6.2 and §9.2.
+- LBMA — Gold Price, PM fix. Used in §5.2 and §6.2.
+- ANBIMA / B3 — reference data for CRI/CRA receivables. Used in
+  §5.2 and §6.2.
+- Brazil, Law 11,033/2004, art. 2 — 15% IR on gains from the sale
+  of shares on the exchange (20% for day-trade), used illustratively
+  in §9.2. Tax treatment varies by taxpayer and by year; not tax advice.
