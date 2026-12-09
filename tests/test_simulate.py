@@ -21,16 +21,26 @@ from simulate import (  # noqa: E402
     MINT_FEE,
     MXRF11_BRL,
     PETR4_BRL,
+    PETR4_DIV_TTM,
+    PETR4_LIVE,
+    PETR4_VOL_90D,
+    PETR4_VOL_90D_DIV_ADJ,
     REDEEM_FEE,
     SPY_LIVE,
     SPY_USD,
     USD_BRL,
+    USD_BRL_LIVE,
+    VALE3_DIV_TTM,
+    VALE3_LIVE,
+    VALE3_VOL_1Y,
+    VALE3_VOL_90D,
     amm_swap,
     btc_to_lock,
     class_for_vol,
     cr_after,
     max_survivable_btc_drop,
     mint_redeem_round_trip,
+    review_class,
 )
 
 
@@ -186,6 +196,84 @@ class TestDeepDives(unittest.TestCase):
         # (20 Nov 2026).
         self.assertAlmostEqual(124.50 / 243.37 - 1, -0.4884, places=3)
 
+    def test_petr4_live_close_and_mint(self):
+        self.assertEqual(PETR4_LIVE, 40.59)
+        self.assertEqual(USD_BRL_LIVE, 5.71)
+        # R$ 10,000 = 246.3661 shares = US$ 1,751.31 at USD/BRL 5.71.
+        self.assertAlmostEqual(10_000.0 / PETR4_LIVE, 246.3661, places=4)
+        self.assertAlmostEqual(10_000.0 / USD_BRL_LIVE, 1_751.31, places=2)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 1.80),
+                               0.066366, places=6)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 2.10),
+                               0.077426, places=6)
+
+    def test_petr4_vol_above_band_but_stays_a_on_watch(self):
+        # First quarterly print above the 40% band: the band test
+        # says B, but the breach rule needs a second consecutive
+        # print, so the registry keeps it in A on watch. The
+        # dividend-adjusted vol is above the band too, so the
+        # breach is not a dividend artefact.
+        self.assertEqual(class_for_vol(PETR4_VOL_90D), "B")
+        self.assertEqual(class_for_vol(PETR4_VOL_90D_DIV_ADJ), "B")
+        self.assertEqual(review_class([PETR4_VOL_90D], "A"), ("A", "watch"))
+
+    def test_review_class_breach_rule(self):
+        # Two consecutive prints above the band reclassify (NVDA).
+        self.assertEqual(review_class([0.4216, 0.42], "A"),
+                         ("B", "reclassified"))
+        # One print above: watch, not a move.
+        self.assertEqual(review_class([0.40, 0.41], "A"), ("A", "watch"))
+        # A second print back inside the band clears the watch.
+        self.assertEqual(review_class([0.41, 0.39], "A"), ("A", "confirmed"))
+        # Moving back from B needs two consecutive prints inside.
+        self.assertEqual(review_class([0.39, 0.38], "B"), ("A", "restored"))
+        self.assertEqual(review_class([0.42, 0.39], "B"), ("B", "unchanged"))
+
+    def test_petr4_peak_to_trough_fall(self):
+        # 52-week high R$ 59.79 (23 Oct 2026) to the 8 Dec close.
+        self.assertAlmostEqual(PETR4_LIVE / 59.79 - 1, -0.3211, places=3)
+        # ADR cross-check at the 2:1 ratio (Petrobras IR / 20-F):
+        # PBRA US$ 14.59 implies R$ 41.65; PBR US$ 16.35 implies
+        # PETR3 R$ 46.68 — same-day agreement within FX-fix timing.
+        self.assertAlmostEqual(14.59 * USD_BRL_LIVE / 2, 41.65, places=2)
+        self.assertAlmostEqual(16.35 * USD_BRL_LIVE / 2, 46.68, places=2)
+
+    def test_vale3_live_close_and_mint(self):
+        self.assertEqual(VALE3_LIVE, 58.60)
+        # R$ 10,000 = 170.6485 shares = US$ 1,751.31 at USD/BRL 5.71 —
+        # the same BTC as mPETR4 at either class, because both are
+        # R$ 10,000 at the same FX; only the share count differs.
+        self.assertAlmostEqual(10_000.0 / VALE3_LIVE, 170.6485, places=4)
+        self.assertAlmostEqual(10_000.0 / USD_BRL_LIVE, 1_751.31, places=2)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 1.80),
+                               0.066366, places=6)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 2.10),
+                               0.077426, places=6)
+
+    def test_vale3_vol_inside_band_confirmed_a(self):
+        # 90-day 31.39% (Finnhub closes 9 Sep-8 Dec 2026, 62 sessions)
+        # and 1-year 30.17%: inside the 40% band on every window, so
+        # Class A is confirmed with no watch entry — the first
+        # Brazilian deep dive that needs no breach-rule machinery.
+        self.assertEqual(VALE3_VOL_90D, 0.3139)
+        self.assertEqual(VALE3_VOL_1Y, 0.3017)
+        self.assertEqual(class_for_vol(VALE3_VOL_90D), "A")
+        self.assertEqual(class_for_vol(VALE3_VOL_1Y), "A")
+        self.assertEqual(review_class([VALE3_VOL_90D], "A"),
+                         ("A", "confirmed"))
+
+    def test_vale3_peak_to_trough_fall_and_adr(self):
+        # 90-day window: R$ 79.10 (9 Sep 2026) to R$ 55.19 (24 Nov),
+        # a -30.23% drawdown; 90-day return -25.84% (79.02 -> 58.60).
+        self.assertAlmostEqual(55.19 / 79.10 - 1, -0.3023, places=3)
+        self.assertAlmostEqual(58.60 / 79.02 - 1, -0.2584, places=3)
+        # Worst day -5.51% (24 Nov), best +4.01% (26 Oct).
+        self.assertAlmostEqual(55.19 / 58.41 - 1, -0.0551, places=3)
+        self.assertAlmostEqual(64.38 / 61.90 - 1, 0.0401, places=3)
+        # ADR cross-check at the 1:1 ratio (1 ADS = 1 VALE3 share):
+        # VALE US$ 10.21 implies R$ 58.30, -0.51% vs the B3 close.
+        self.assertAlmostEqual(10.21 * USD_BRL_LIVE, 58.30, places=2)
+
 
 class TestRates(unittest.TestCase):
     def test_base_rates(self):
@@ -208,3 +296,25 @@ class TestIncomeDrag(unittest.TestCase):
     def test_aapl_holder_forgoes_30_22_a_year(self):
         drag = (10_000.0 / AAPL_LIVE) * 1.07
         self.assertAlmostEqual(drag, 30.22, places=2)
+
+    def test_petr4_holder_forgoes_966_39_brl_a_year(self):
+        # R$ 3.92257/share trailing 12 months on 246.3661 shares.
+        drag_brl = (10_000.0 / PETR4_LIVE) * PETR4_DIV_TTM
+        self.assertAlmostEqual(drag_brl, 966.39, places=2)
+        self.assertAlmostEqual(drag_brl / USD_BRL_LIVE, 169.24, places=2)
+        # The 8 Dec 2026 ex-date alone (R$ 1.2104/share).
+        self.assertAlmostEqual((10_000.0 / PETR4_LIVE) * 1.21036, 298.19,
+                               places=2)
+        # 9.66% yield at the 8 Dec close — the sharpest drag so far.
+        self.assertAlmostEqual(PETR4_DIV_TTM / PETR4_LIVE, 0.0966, places=3)
+
+    def test_vale3_holder_forgoes_957_76_brl_a_year(self):
+        # R$ 5.61249/share trailing 12 months (R$ 2.03072 ex 12 Aug
+        # 2026 + R$ 3.58177 ex 12 Dec 2025) on 170.6485 shares.
+        drag_brl = (10_000.0 / VALE3_LIVE) * VALE3_DIV_TTM
+        self.assertAlmostEqual(VALE3_DIV_TTM, 2.03072 + 3.58177, places=5)
+        self.assertAlmostEqual(drag_brl, 957.76, places=2)
+        self.assertAlmostEqual(drag_brl / USD_BRL_LIVE, 167.73, places=2)
+        # 9.58% yield at the 8 Dec close — second-sharpest drag,
+        # a hair below mPETR4's 9.66%.
+        self.assertAlmostEqual(VALE3_DIV_TTM / VALE3_LIVE, 0.0958, places=3)
