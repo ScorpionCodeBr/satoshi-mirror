@@ -10,6 +10,12 @@
 
 ## Phase 1 — qBTC wrap prototype on Signet
 
+- First asset deep-dives DONE 8 Dec 2026: mSPY + mAAPL reviewed in
+  full (ASSET_REGISTRY.md §6) with live 8 Dec 2026 closes, measured
+  volatilities and per-asset oracle-diversity reviews; Class A band
+  defined at 40% 90-day realized vol (§5) and mNVDA reclassified
+  A → B on measured evidence (§7); `simulate.py` section (g) +
+  7 new tests (29 total).
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -19,7 +19,7 @@ WHITEPAPER.md §3.4, add the scenario to
 
 **Skills:** arithmetic, Markdown, Python.
 
-## 2. Write the mNVDA volatility watch rule as a formula
+## 2. Write the mNVDA volatility watch rule as a formula ✅ DONE (8 Dec 2026)
 
 **Problem:** ASSET_REGISTRY.md says mNVDA moves from Class A to
 Class B if its 90-day realized volatility "exceeds the Class A band
@@ -32,6 +32,13 @@ table), write it into ASSET_REGISTRY.md and WHITEPAPER.md §6.2, and
 add a worked check to `simulate.py` (e.g. "a Class A asset with 90-day
 realized vol of Y% has a Z% chance of a 10% weekly move" — state your
 assumptions).
+
+**Done:** band set at 40% annualized 90-day realized vol
+(ASSET_REGISTRY.md §5), justified by measured vols — SPY 15.2%,
+AAPL 24.65% inside, NVDA 42.16% / 53.3% outside — rather than from
+the survival table; `class_for_vol()` in `simulate.py` section (g)
+plus 7 tests; mNVDA reclassified to Class B (ASSET_REGISTRY.md §7,
+WHITEPAPER.md §3.2 and §6.2 updated).
 
 **Skills:** statistics, Markdown, Python.
 
@@ -81,17 +88,18 @@ is cheaper on any line, say so.
 
 **Skills:** research, arithmetic, Python.
 
-## 6. Write the mMXRF11 corporate-action worked example
+## 6. Write the mMXRF11 price-only worked example
 
-**Problem:** WHITEPAPER.md §5.4 says FII distributions are credited
-in qBTC at the fix, but no worked example shows the arithmetic for a
-real FII distribution.
+**Problem:** WHITEPAPER.md §5.4 says the mirror pays no income, but
+no worked example shows what a real FII holder receives that a
+mirror holder does not.
 
 **Do:** take a recent MXRF11 monthly distribution (public data, cite
 the source and date, label the figures illustrative), walk through
-the mirror: distribution per quota, price adjustment, qBTC credited
-per mMXRF11 held, and the minter's collateral adjustment. Add it to
-WHITEPAPER.md §5.4, and verify the arithmetic in
-`simulate.py`.
+the mirror: distribution per quota, the price drop on the ex-date,
+what the real holder received per quota, and what the mirror holder
+received — zero. Show the cumulative drag over 12 months on a
+R$ 10,000 position. Add it to WHITEPAPER.md §5.4, and verify the
+arithmetic in `simulate.py`.
 
 **Skills:** research, arithmetic, Python.

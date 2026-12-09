@@ -32,6 +32,18 @@ Illustrative prices (NOT live quotes), dated 8 December 2026:
 
 Fees: mint 0.10%, redeem 0.10%, AMM swap 0.05%.
 Insurance fund target: 5% of synthetic supply.
+
+Live closes used by section (g), the first-asset deep dives
+(ASSET_REGISTRY.md sections 5-6), dated 8 December 2026:
+    SPY US$ 724.36 | AAPL US$ 354.05 (Finnhub, 8 Dec 2026 close)
+    BTC/USD US$ 47,500 is the documented live level of that day
+    (see Satoshi Forex DEX WHITEPAPER.md section 3.7).
+Volatility figures in section (g) are 90-day realized volatility
+unless stated otherwise: AAPL 24.65% computed here from Finnhub
+daily closes through 7 Dec 2026; SPY 15.2% annualized over the last
+252 sessions (Gale Finance, through 7 Dec 2026); NVDA 42.16%
+(29 Aug 2026, FolioCenter) and ~42% (Oct-Nov 2026, Wealth Awesome),
+1-year 53.3% (Gale Finance, through 7 Dec 2026).
 """
 
 # ---------------------------------------------------------------- rates
@@ -41,6 +53,16 @@ PETR4_BRL = 38.50
 AAPL_USD = 270.00
 SPY_USD = 680.00
 MXRF11_BRL = 10.20
+
+# Live closes for the first-asset deep dives (section (g)), 8 Dec 2026.
+SPY_LIVE = 724.36
+AAPL_LIVE = 354.05
+
+# Class A volatility band (ASSET_REGISTRY.md section 5): an asset
+# stays in Class A while its 90-day realized volatility, annualized,
+# is at or below 40%. Above it for two consecutive quarterly reviews
+# it moves to Class B (210% / 170%).
+CLASS_A_VOL_MAX = 0.40
 
 MINT_FEE = 0.001    # 0.10%
 REDEEM_FEE = 0.001  # 0.10%
@@ -79,6 +101,16 @@ def amm_swap(amount):
 def mint_redeem_round_trip(amount):
     """Mint + redeem fees on `amount` (same-currency units)."""
     return amount * MINT_FEE + amount * REDEEM_FEE
+
+
+def class_for_vol(vol_90d):
+    """Class implied by 90-day realized volatility (annualized).
+
+    At or below the 40% Class A band -> "A"; above it -> "B".
+    (Class C is assigned on other grounds — small-cap, emerging,
+    commodity — not by this band alone.)
+    """
+    return "A" if vol_90d <= CLASS_A_VOL_MAX else "B"
 
 
 if __name__ == "__main__":
@@ -230,4 +262,59 @@ if __name__ == "__main__":
     assert abs(10_000.0 * 1.70 / 3 - 5_666.6666667) < 1e-6
     assert abs(10_000.0 * 2.50 / 2 - 12_500.00) < 1e-9
 
-    print("\nAll rows match WHITEPAPER.md sections 3, 7, 8, 9 and 10.")
+    # --------------------------------------- (g) first-asset deep dives
+    print("\n== (g) First-asset deep dives, live 8 Dec 2026 closes "
+          "(ASSET_REGISTRY.md sections 5-6) ==")
+    print("SPY US$ 724.36 | AAPL US$ 354.05 | BTC/USD US$ 47,500. "
+          "Class A band: 90-day realized vol <= 40%.\n")
+    for ticker, price, vol, vol_note in [
+            ("mSPY", SPY_LIVE, 0.152, "15.2% ann. over last 252 sessions"),
+            ("mAAPL", AAPL_LIVE, 0.2465, "24.65% 90-day, Finnhub closes"),
+            ("mNVDA", None, 0.4216, "42.16% 90-day, 29 Aug 2026")]:
+        cls = class_for_vol(vol)
+        if price is not None:
+            shares = 10_000.0 / price
+            btc_180 = btc_to_lock(10_000.0, 1.80)
+            print(f"{ticker}: US$ 10,000 = {shares:.4f} shares at US$ {price:.2f}; "
+                  f"Class A 180% collateral = {btc_180:.6f} BTC; "
+                  f"vol {vol_note} -> Class {cls}")
+        else:
+            btc_210 = btc_to_lock(10_000.0, 2.10)
+            print(f"{ticker}: vol {vol_note} -> Class {cls} (reclassified from A); "
+                  f"US$ 10,000 at Class B 210% = {btc_210:.6f} BTC "
+                  f"(was {btc_to_lock(10_000.0, 1.80):.6f} BTC at 180%)")
+    # NVDA evidence: 52-week high US$ 243.37 (6 Oct 2026) to low
+    # US$ 124.50 (20 Nov 2026) is a -48.84% peak-to-trough fall;
+    # Gale Finance records a -47.5% maximum drawdown over the same
+    # window and 53.3% 1-year annualized volatility.
+    nvda_dd = 124.50 / 243.37 - 1
+    print(f"NVDA peak-to-trough 243.37 -> 124.50: {nvda_dd*100:.2f}% "
+          f"(1-year vol 53.3%, max drawdown -47.5%, 6 Oct - 20 Nov 2026)")
+    assert abs(10_000.0 / SPY_LIVE - 13.8052905) < 1e-6
+    assert abs(10_000.0 / AAPL_LIVE - 28.2445984) < 1e-6
+    assert abs(btc_to_lock(10_000.0, 1.80) - 0.3789473684) < 1e-9
+    assert abs(btc_to_lock(10_000.0, 2.10) - 0.4421052632) < 1e-9
+    assert abs(nvda_dd - (-0.4884)) < 1e-3
+    assert class_for_vol(0.152) == "A"    # SPY 252-session vol
+    assert class_for_vol(0.2465) == "A"   # AAPL 90-day vol
+    assert class_for_vol(0.40) == "A"     # exactly on the band: stays A
+    assert class_for_vol(0.4216) == "B"   # NVDA 29 Aug 2026 print
+    assert class_for_vol(0.533) == "B"    # NVDA 1-year vol
+
+    # --------------------------------------- (h) income: price only
+    print("\n== (h) Income: the mirror pays none (WHITEPAPER.md 5.4) ==")
+    print("A real holder receives the distribution; a mirror holder")
+    print("receives US$ 0.00. The drag is the yield on the position.\n")
+    spy_shares = 10_000.0 / SPY_LIVE
+    spy_drag = spy_shares * 7.58      # US$ 7.58/share, last 4 quarters
+    aapl_shares = 10_000.0 / AAPL_LIVE
+    aapl_drag = aapl_shares * 1.07    # US$ 1.07/share, last 12 months
+    print(f"mSPY: US$ 10,000 = {spy_shares:.4f} shares; real holder gets "
+          f"US$ {spy_drag:.2f}/year, mirror holder gets US$ 0.00")
+    print(f"mAAPL: US$ 10,000 = {aapl_shares:.4f} shares; real holder gets "
+          f"US$ {aapl_drag:.2f}/year, mirror holder gets US$ 0.00")
+    assert abs(spy_drag - 104.64) < 0.01
+    assert abs(aapl_drag - 30.22) < 0.01
+
+    print("\nAll rows match WHITEPAPER.md sections 3, 5.4, 7, 8, 9 and 10, "
+          "and ASSET_REGISTRY.md sections 5-6.")

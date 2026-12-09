@@ -29,8 +29,9 @@ a real market yet.
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Missed dividend / wrong split mirrored | Medium | Medium | Public corporate-action source required at listing; 7-of-11 threshold on action reports; fix-based adjustments |
-| Spin-off with no listed mirror | Medium | Low–medium | Value distributed as qBTC cash adjustment at the fix until listed |
+| Wrong split mirrored; ex-date price drop misread as a crash | Medium | Medium | Public corporate-action source required at listing; splits adjusted by ratio; ex-dates published with the price feed; 7-of-11 threshold on action reports |
+| Income drag: dividends, rents and coupons not paid (§5.4) | Certain | Medium over years | Stated in WHITEPAPER.md §5.4/§5.5, not hidden; CFD-style adjustment is an open decision, not a promise |
+| Spin-off with no listed mirror | Medium | Low–medium | No value is distributed — the mirror tracks the ex-spin-off price only; spin-off treated as a new asset proposal |
 
 ## 4. Technical risks
 

@@ -76,13 +76,16 @@ A halt is lifted automatically when two consecutive clean rounds pass
 
 ## 6. Corporate-action oracle
 
-Corporate actions (dividends, splits, FII distributions, CRI
+Corporate actions (splits, ex-dates, FII distributions, CRI
 amortisation) are reported by the same oracle set, from the public
 corporate-action source declared at listing (see ASSET_REGISTRY.md).
 A corporate-action report needs the same 7-of-11 threshold. A split
-or distribution that is not corroborated by the declared source is not
-applied. Adjustments are credited in qBTC at the fix on the payment
-date (WHITEPAPER.md §5.4).
+that is not corroborated by the declared source is not applied.
+Ex-dates and distribution amounts are reported for transparency —
+so the price drop on an ex-date is read as a distribution, not as a
+crash — but they are not paid: the mirror is price-only
+(WHITEPAPER.md §5.4). Nothing is credited in qBTC on a payment
+date.
 
 ## 7. Failure modes
 

@@ -51,10 +51,12 @@ public?", not "who do you know?".
    A >10% move in 5 minutes without a second source, or oracle
    disagreement >1%, halts minting and trading for that asset.
    Redemption never halts for a circuit breaker alone.
-5. **Corporate actions are mirrored.** Dividends, FII distributions
-   and CRI amortisation are credited in qBTC at the fix; splits adjust
-   the synthetic amount. A synthetic that ignores dividends silently
-   loses to the real asset — this one does not.
+5. **Price only — no income.** Splits adjust the synthetic amount,
+   but dividends, FII distributions and CRI coupons are NOT paid:
+   nobody in the system holds the underlying, so there is nothing to
+   pass on. You gain when the price rises — or falls, if you are
+   short — and that is all. The income you forgo is stated in the
+   paper (§5.4), not hidden.
 
 ## Worked example — verified by simulation
 
@@ -102,8 +104,7 @@ when Bitcoin itself adopts them. See [QUANTUM_WRAP_SPEC.md](QUANTUM_WRAP_SPEC.md
 in ~2 seconds, no T+2 · no broker, no custody fee, no account to
 freeze · 0.05% swap fee, the same percentage at US$ 50 as at
 US$ 5 million · self-custody, redemption always in bitcoin · short
-without borrowing · anyone can propose an asset · corporate actions
-mirrored in qBTC · bitcoin gains value as the collateral base of the
+without borrowing · anyone can propose an asset · splits adjusted, no income promised · bitcoin gains value as the collateral base of the
 whole system · transparent backing, verifiable on Bitcoin L1 in real
 time.
 
@@ -149,14 +150,14 @@ covering a gap to CR 95% exactly on a US$ 1M supply, and the AMM swap
 | [MANIFESTO.md](MANIFESTO.md) | Why this exists, in plain language |
 | [WHITEPAPER.md](WHITEPAPER.md) | Full design, American English |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Vaults, oracle, rollup, qBTC, DEX |
-| [ASSET_REGISTRY.md](ASSET_REGISTRY.md) | First 12 assets + proposal template |
+| [ASSET_REGISTRY.md](ASSET_REGISTRY.md) | First 12 assets + proposal template + volatility bands + mSPY/mAAPL deep dives (8 Dec 2026) |
 | [ORACLE_SPEC.md](ORACLE_SPEC.md) | Oracle set, TWAPs, fixes, circuit breaker |
 | [QUANTUM_WRAP_SPEC.md](QUANTUM_WRAP_SPEC.md) | qBTC wrap + post-quantum design |
 | [RISKS.md](RISKS.md) | Full risk register |
 | [ROADMAP.md](ROADMAP.md) | Phases 0–5 and hard gates |
 | [README.md](README.md) | This file |
 | [simulate.py](simulate.py) | Collateral + mint + cost simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (22 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (29 tests) |
 | [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md) | Bite-size issues for contributors |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |

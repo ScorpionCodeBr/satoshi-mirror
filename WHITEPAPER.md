@@ -157,7 +157,13 @@ The default target is **200%** with liquidation at **150%** — the
 generic row above. A class then tightens or loosens the target around
 it according to how fast the asset itself can move: the more volatile
 the mirror, the thicker the cushion, because the cushion must absorb
-*two* volatilities at once (bitcoin's and the asset's).
+*two* volatilities at once (bitcoin's and the asset's). The band that
+decides between A and B is defined, with measured numbers, in
+[ASSET_REGISTRY.md §5](ASSET_REGISTRY.md#5-class-volatility-bands-defined-8-december-2026):
+90-day realized volatility, annualized, at or below 40% stays in A;
+above it for two consecutive quarterly reviews moves the asset to B.
+On 8 December 2026 that rule moved mNVDA from A to B — the first
+asset the band has ever moved (ASSET_REGISTRY.md §7).
 
 ### 3.3 Why these numbers: bitcoin's volatility
 
@@ -383,22 +389,74 @@ exit at the last good TWAP, minus the redeem fee. Halting mint while
 keeping redeem open is the asymmetry that protects holders without
 trapping them.
 
-### 5.4 Corporate actions: mirrored, not ignored
+### 5.4 Corporate actions: price only — no income
 
-A synthetic that ignores dividends is a synthetic that silently loses
-to the real asset. Corporate actions are mirrored as synthetic cash
-adjustments, credited in qBTC at the fix:
+This is the rule Álesson asked to be stated plainly, because the
+first draft of this paper got it wrong: **the mirror pays no
+dividends, no rents, no coupons, no interest.** A synthetic is not
+the asset. Holding mAAPL is not owning Apple; holding mMXRF11 is
+not owning the shopping mall. You gain when the price rises — or
+when it falls, if you are short — and that is all the mirror ever
+pays.
 
-- **Cash dividends / FII distributions / CRI amortisation and
-  interest:** credited to the holder's wallet in qBTC at the fix on
-  the payment date, funded from the minter's collateral adjustment
-  (the synthetic's price is adjusted down by the distribution, exactly
-  as the underlying's price is — the holder is kept whole).
+Why there is nothing to pass on: nobody in the system holds the
+underlying. A real Apple shareholder receives US$ 1.07 a share a
+year because Apple pays it; a real SPY holder receives ~US$ 7.58 a
+share over the last four quarters; a real MXRF11 holder receives a
+monthly distribution because tenants pay rent. The mirror holds no
+shares, no quotas, no receivables — it holds bitcoin, and bitcoin
+pays nothing. There is no dividend, rent or coupon entering the
+system to distribute. The synthetic tracks the **price return** of
+the asset, not its total return, and the income gap is a real,
+compounding cost of the mirror: at SPY's ~1.04% trailing yield, a
+holder of US$ 10,000 of mSPY forgoes ~US$ 104.64 a year that the
+real holder receives (verified in `simulate.py` §(h)); at AAPL's
+~0.31%, ~US$ 30.22 a year. Small in one year, material over a
+decade — and the paper states it instead of hiding it behind a
+"mirrored" label.
+
+What the oracle still tracks, and what it does:
+
 - **Stock splits / reverse splits / bonus shares:** the synthetic
   amount is adjusted by the split ratio; no value changes hands.
+  A split is arithmetic, not income, so it is mirrored in full.
+- **Ex-dates and distribution amounts:** reported by the oracle for
+  transparency, so that the price drop on an ex-date is read as a
+  distribution, not as a crash — it must never trip the §5.3
+  circuit breaker, and it must never be mistaken for a liquidation
+  event. The amounts are published; they are not paid.
 - **Rights issues / spin-offs:** Phase 2. A spin-off is treated as a
-  new asset proposal (it needs its own price sources); until listed,
-  its value is distributed as a qBTC cash adjustment at the fix.
+  new asset proposal (it needs its own price sources); until it
+  lists, its value is not distributed — the mirror tracks the
+  ex-spin-off price only.
+
+### 5.5 A possible income mechanism — researched, not promised
+
+There is one known way to pay income on a synthetic, and it is
+borrowed from traditional finance: the CFD model. In a contract
+for difference, a long holder receives a dividend adjustment on the
+ex-date, and the short side pays it. Ported to the Mirror, that
+would mean: at each ex-date, long holders are credited in qBTC and
+inverse minters and hedge providers — the short side of the
+system — are debited the same amount. No money is created; the
+adjustment is a transfer, funded by the counterparty.
+
+It is not in v0.1, and this paper does not promise it, for three
+reasons. First, it needs a deep short side: if there are no shorts
+in size on the ex-date, there is nobody to fund the credit, and an
+adjustment minted from nothing would be unbacked issuance — the
+one thing the collateral tiers exist to prevent. Any future version
+would have to cap the credit at the short side's available
+collateral and defer the rest, never print it. Second, the
+withholding-tax treatment of a synthetic dividend is unresolved in
+every jurisdiction that matters, including Brazil and the US.
+Third, it changes the oracle's job from reporting prices to
+adjudicating cash — a larger trust surface. The alternative of
+tracking a total-return index instead of the price has the same
+funding problem in different clothes, plus the synthetic price
+would no longer match the quoted price. The mechanism is recorded
+here as an open decision (§14.8), not as a feature. Until it is
+decided and built, §5.4 is the rule: price only.
 
 ## 6. Asset listing and the registry
 
@@ -409,7 +467,7 @@ show:
 
 1. A public ticker / ISIN.
 2. At least **2 independent public price sources**.
-3. Public corporate-action data (dividends, splits, distributions).
+3. Public corporate-action data (splits and ex-dates, so a price drop on an ex-date is read as a distribution, not a crash — §5.4).
 4. **90-day average daily volume** above the threshold: US$ 1,000,000/day
    for equities/ETFs, R$ 500,000/day for B3 stocks and FIIs.
 5. No insider-only pricing: if the price is only knowable to
@@ -437,7 +495,7 @@ Full detail in [ASSET_REGISTRY.md](ASSET_REGISTRY.md). Summary:
 | mMXRF11 | Maxi Renda FII | B3 | B | B3 closing auction |
 | mBOVA11 | iShares Ibovespa ETF | B3 | A | B3 closing auction |
 | mAAPL | Apple | Nasdaq | A | Nasdaq official close |
-| mNVDA | Nvidia | Nasdaq | A | Nasdaq official close |
+| mNVDA | Nvidia | Nasdaq | B | Nasdaq official close |
 | mMSFT | Microsoft | Nasdaq | A | Nasdaq official close |
 | mSPY | SPDR S&P 500 ETF | NYSE Arca | A | NYSE official close |
 | mQQQ | Invesco QQQ (Nasdaq-100) | Nasdaq | A | Nasdaq official close |
@@ -683,7 +741,7 @@ What Mirror keeps from each, and what it drops:
   perp-only menu: a market that only offers leverage is a casino with
   a chart. Spot first (§7.4).
 - **From B3 / NYSE** it keeps the assets themselves — the tickers,
-  the fixes, the corporate actions — and drops the hours, the broker,
+  the fixes, the splits — and drops the hours, the broker,
   the T+2, and the custody chain. The exchange stays the source of
   truth for the price; it stops being the gatekeeper for the trade.
 
@@ -699,7 +757,8 @@ contact with a real market yet.
 | Oracle collusion on BTC/USD (the collateral leg) | Low, core residual risk | Strongest diversity requirement; corrupts every asset at once, so this set is audited hardest |
 | BTC crash + asset spike gap (CR < 100%) | Low–medium | Tiered CRs, partial liquidation, 5% insurance fund, pro-rata haircut as last resort |
 | A price source dies / goes stale (B3 after-hours, thin FII) | Medium | 2+ sources per asset, 5-min TWAP, delisting review, fix-based settlement |
-| Corporate-action mis-mirror (missed dividend, wrong split) | Medium | Public corporate-action source required at listing; fix-based adjustments; challenge period |
+| Wrong split mirrored; ex-date price drop misread as a crash | Medium | Public corporate-action source required at listing; splits adjusted by ratio; ex-dates published with the price feed; challenge period |
+| Income drag: dividends, rents and coupons not paid (§5.4) | Certain | Long-term holders forgo the asset's yield (~1% a year on SPY); stated in §5.4/§5.5, not hidden; CFD-style adjustment is an open decision (§14.8) |
 | qBTC / Mirror Chain bug, sequencer censorship | Medium | Rollup holds no BTC; forced exit to L1 in 7 days; 2 audits before real BTC |
 | PQC migration risk (ML-DSA-65 key compromise, Bitcoin never adopts PQC) | Low–medium | Hybrid signatures, key rotation, emergency pause; honest scope in §4.3 |
 | Thin AMM pool for a new asset | Medium at launch | Mint/redeem backstop always available; pools launch in liquidity order |
@@ -753,6 +812,12 @@ public post-mortem.
    Satoshi Forex DEX pattern was: whitepaper + simulation in public,
    invite contributors. The same pattern fits here, with phased caps
    and audits before any real BTC.
+8. **Income on synthetics (§5.5):** price-only in v0.1 — no
+   dividends, rents or coupons. Whether to build the CFD-style
+   adjustment in Phase 3 (longs credited at ex-date, funded by the
+   short side, capped at the short side's available collateral), with
+   its unresolved withholding-tax treatment. Needs Álesson's
+   decision; until then §5.4 stands.
 
 ---
 
@@ -771,6 +836,7 @@ Shortfall at CR = (1 - CR) * supply   (when CR < 1)
 Perp margin = notional * CR_target / leverage
 Perp liquidation level = notional * CR_liquidation / leverage
 Listing bond = 0.01 BTC (slashed on spam/fraud)
+Income paid to mirror holders = 0 (price only, §5.4; CFD-style adjustment is §14.8, not a feature)
 Circuit breaker: halt mint/trade if |price move| > 10% in 5 min
   without a second source, or oracle disagreement > 1%
 ```

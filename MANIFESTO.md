@@ -125,6 +125,10 @@ Three facts converged:
   If you want voting rights and dividends from Apple itself, buy the
   share. If you want its price, 24/7, in your wallet, the mirror is
   for you.
+- **Not an income asset.** The mirror pays no dividends, no rents,
+  no coupons. You gain when the price rises — or when it falls, if
+  you are short — and that is all. If the income is the point, buy
+  the asset itself.
 - **Not a promise to evade law.** Holding and swapping tokens
   on-chain does not erase tax or reporting duties where you live. We
   build a neutral market; how you use it under your law is your
