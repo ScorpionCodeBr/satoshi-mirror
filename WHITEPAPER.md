@@ -437,7 +437,11 @@ the asset, not its total return, and the income gap is a real,
 compounding cost of the mirror: at SPY's ~1.04% trailing yield, a
 holder of US$ 10,000 of mSPY forgoes ~US$ 104.64 a year that the
 real holder receives (verified in `simulate.py` §(h)); at AAPL's
-~0.31%, ~US$ 30.22 a year. Small in one year, material over a
+~0.31%, ~US$ 30.22 a year. At MXRF11's 13.57% trailing yield, a
+holder of R$ 10,000 of mMXRF11 forgoes R$ 1,357.39 a year
+(US$ 237.72) — the sharpest drag in the registry, and monthly
+income the real holder receives tax-exempt (verified in
+`simulate.py` §(h)). Small in one year, material over a
 decade — and the paper states it instead of hiding it behind a
 "mirrored" label.
 

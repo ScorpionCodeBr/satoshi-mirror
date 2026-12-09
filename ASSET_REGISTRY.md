@@ -71,6 +71,12 @@ Notes:
   2027 quarterly review is a real test, not a formality. The
   quarterly rule (§5) uses the 90-day print, so this is a flag,
   not a watch entry.
+- **mMXRF11 is confirmed Class B on structural grounds (§6.7):**
+  its 90-day realized volatility (21.38%, distribution-adjusted
+  19.79%) is deep inside the Class A band, yet it stays Class B —
+  fund-share NAV opacity, credit concentration, monthly
+  distribution mechanics and no cross-market oracle leg. The
+  first asset whose class the band does not decide.
 
 ## 2. Phase 2 candidates (not proposed yet)
 
@@ -144,15 +150,23 @@ band" without ever defining it.
   on other grounds (small-cap, emerging market, commodity) and is not
   decided by this band alone. Liquidity can still disqualify an asset
   from Class A even if its volatility is inside the band.
+- **Structural (non-vol) classification:** a vol print inside the
+  band does not by itself move an asset to Class A. When an asset
+  stays in Class B on other grounds — fund-share NAV opacity,
+  credit concentration, distribution mechanics, missing oracle
+  legs — the grounds are recorded in its deep dive (§6), and the
+  quarterly vol review cannot move it to A on vol alone. Moving
+  it needs a framework amendment, not a measurement. mMXRF11
+  (§6.7) is the first asset classified this way.
 - **Implementation:** `class_for_vol()` in `simulate.py`, verified by
   `tests/test_simulate.py` (boundary: exactly 40% stays A, 40.01%
   moves to B).
 
-## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT and mQQQ
+## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ and mMXRF11
 
 The three Phase 1/Phase 3 launch assets, reviewed in full on
-8–9 December 2026, plus mVALE3, mMSFT and mQQQ — the Phase 2
-assets, reviewed 9 December 2026. All figures are dated
+8–9 December 2026, plus mVALE3, mMSFT, mQQQ and mMXRF11 — the
+Phase 2 assets, reviewed 9 December 2026. All figures are dated
 8 December 2026; prices are closes, not live quotes. Mint math
 is verified by `simulate.py` section (g).
 
@@ -570,10 +584,143 @@ is verified by `simulate.py` section (g).
   gives the registry two index mirrors: the broad market and
   the tech-heavy Nasdaq-100, whose volatilities (15.2% and
   32.00%) bracket the index leg. All six of the first six Phase
-  2 assets are now deep-dived; mMXRF11 is next, as the FII and
-  corporate-action proof.
+  2 assets are now deep-dived; mMXRF11 follows in §6.7, as the
+  FII and corporate-action proof.
 
-### 6.7 What the deep dives changed
+### 6.7 mMXRF11 — Maxi Renda FII (B3)
+
+- **Scale:** patrimônio líquido R$ 5,197,799,914.65 (October 2026
+  informe) — about R$ 5.20 billion — on 567,206,273 shares, a book
+  value of R$ 9.16 a share. Market capitalisation at the 8 December
+  close: 567,206,273 × R$ 8.73 = R$ 4.95 billion. 1,617,116
+  cotistas (October 2026 informe) — the largest FII in Brazil by
+  number of holders, 91.25% of them individuals. Managed by XP
+  Vista Asset Management since 2011. The fund's 12th share issuance
+  closed in July 2026: 106,723,585 new shares at R$ 9.37 (plus a
+  R$ 0.27 primary distribution fee, R$ 9.64 subscription price),
+  a 23.19% increase in the share count — the share count moves by
+  issuance, not by trading, and the oracle must track it.
+  Portfolio at the end of September 2026: CRIs (real-estate
+  receivables certificates) 75%, shares of other FIIs 13.4%,
+  financial swaps (permutas) 5.9%, cash 5.7%. The CRI book holds
+  82 operations, 87% linked to IPCA (IPCA + 9.21% a year on
+  average) and 13% linked to CDI (CDI + 2.64%). Member of the
+  IFIX, the B3 FII index, with a ~2.9% weight.
+- **Liquidity:** average daily traded value R$ 17.73 million
+  (Finnhub); over the 90-day window the Finnhub candles average
+  ~2.63 million shares a day, ~R$ 23.6 million a day in traded
+  value. On 8 December itself 2,077,768 shares traded
+  (stockanalysis). The R$ 500k/day B3 listing threshold in §1 is
+  cleared by a factor of ~35 — the thinnest of the deep-dived
+  assets by far (PETR4 clears it by ~4,000×), but comfortably
+  above the bar. About 33,548 trades a day over 12 months,
+  56,276 a day over the last 30 (Bastter).
+- **Price:** R$ 8.73 close on 8 December 2026 (stockanalysis and
+  the manager's October 2026 report agree; Finnhub's last-trade
+  print that session was R$ 8.71 — a different last trade, not
+  the official close, the same pattern as mVALE3). 52-week range
+  R$ 8.26 (intraday low, 24 November 2026) – R$ 10.00 (29 May
+  2026); on closes, R$ 8.32 (23 November) – R$ 9.98 (29 May).
+  R$ 10,000 of mMXRF11 = 1,145.4754 shares = US$ 1,751.31 at
+  USD/BRL 5.71; at the Class B target of 210% the mint locks
+  0.077426 BTC (0.066366 BTC at Class A 180%) — the same BTC as
+  mPETR4 and mVALE3 at either class, because all three are
+  R$ 10,000 at the same USD/BRL; only the share count differs.
+- **Volatility — inside the band on every window, yet Class B:**
+  90-day realized volatility 21.38%, computed from Finnhub daily
+  closes 9 September – 8 December 2026 (62 closes; base close
+  8 September R$ 9.19; daily log-return standard deviation 1.35%
+  × √252). The distribution-adjusted figure — adding the three
+  monthly distributions inside the window back to closes on or
+  after their ex-dates (R$ 0.100 on 1 October, R$ 0.095 on
+  3 November, R$ 0.095 on 1 December 2026) — is 19.79%, so the
+  raw print overstates risk by 1.59 points: the largest
+  distribution-adjustment gap in the registry (mPETR4's was 0.73
+  points, mMSFT's 0.07, mQQQ's 0.00). The longer windows agree —
+  1-year realized volatility 13.23%, last-21-session 24.08%.
+  The window itself is a shallow slide: 90-day return −5.01%
+  (R$ 9.19 → 8.73), maximum drawdown −12.24% (R$ 9.48 on
+  22 October to R$ 8.32 on 23 November), worst single day −4.62%
+  (3 November, R$ 8.88 → 8.47) and best +3.11% (27 November,
+  R$ 8.69 → 8.96). **Class B confirmed — on structural grounds,
+  not on volatility.** The band test says A; the registry says B
+  (§5, structural classification). The grounds, in order:
+  (1) the price is a fund share, and its NAV (R$ 9.16) is a
+  manager computation from illiquid CRI valuations, not a market
+  computation from traded holdings like the SPY/QQQ NAVs — and
+  the market price detaches from it by ~5% either way (P/VP
+  reached 1.05 during September, 0.95 at the 8 December close);
+  (2) credit concentration — ~75% of the portfolio is CRI
+  receivables, 82 operations, so a CRI default hits NAV directly
+  with no diversification into traded equities;
+  (3) monthly distribution mechanics — twelve ex-dates a year,
+  each ~1.1% of the price, so the oracle must adjust the price
+  series every month, not four times a year;
+  (4) no cross-market oracle leg — FIIs have no ADR and no second
+  listing, so unlike mPETR4 and mVALE3 there is no same-day
+  cross-check in another market and currency; the three legs are
+  the B3 close, a vendor close that records the same B3 trades,
+  and the manager's NAV. A vol print alone cannot move mMXRF11
+  to Class A: that needs a framework amendment (§5), not a
+  measurement. The cost of the structural class is concrete: a
+  R$ 10,000 mint locks 0.011061 BTC more collateral at Class B
+  than it would at Class A.
+- **Distributions — not paid (WHITEPAPER.md §5.4), and the
+  sharpest case of the rule by a wide margin:** monthly, R$ 1.185
+  a share over the trailing 12 months — nine months at R$ 0.100
+  and three at R$ 0.095 (April, November and December 2026) — a
+  13.57% yield at the 8 December close. The fund has paid every
+  month since February 2014: 154 consecutive months. A real
+  MXRF11 holder receives that income; a mMXRF11 holder receives
+  none of it — R$ 10,000 of mMXRF11 forgoes R$ 1,357.39 a year
+  (US$ 237.72 at USD/BRL 5.71), or R$ 113.12 a month, verified in
+  `simulate.py` §(h). That is roughly 40% more than mPETR4's
+  R$ 966.39 (9.66% yield) and about eight times mAAPL's
+  US$ 30.22 in dollar terms — and the income forgone was tax-exempt for a real
+  individual holder (Lei 14.754/2023 conditions: 100+ cotistas,
+  exchange-traded shares, no holder above 10% — all met with
+  1.6 million holders), so the drag is after-tax income, not a
+  gross figure. The December distribution alone (R$ 0.095 a
+  share, record 30 November, payable 14 December 2026) is
+  R$ 108.82 on a R$ 10,000 position. Next ex-date: 1 January
+  2027 (December 2026 results, amount not yet announced at the
+  8 December review).
+- **Oracle-diversity review (Phase 1):** three legs — (1) B3
+  official data / COTAHIST close and the B3 closing auction
+  (primary, settlement fix); (2) an independent vendor close
+  (e.g. Funds Explorer / B3 fund data); (3) the fund's published
+  NAV per share (valor patrimonial, monthly informe) as the
+  independent check — with the honest limit stated in the
+  volatility section: the NAV is a manager computation from
+  illiquid valuations, published monthly (the October informe is
+  the latest at the 8 December review), so it checks the price
+  with a lag and cannot settle a round. No ADR, no second
+  listing: this is the first deep dive with no cross-market leg
+  at all, and legs (1) and (2) record the same B3 trades, so the
+  NAV — lagged and manager-computed — is doing more of the
+  independence work here than in any other deep dive, and the
+  review records that as a weakness, not a strength.
+  Corporate-action source: the fund's monthly informe and B3
+  corporate-action data — twelve ex-dates a year, plus
+  subscription events (the 12th issuance changed the share count
+  by 23.19% and the NAV per share; the oracle tracks the
+  corporate-action feed, not just the price). The worst day in
+  the window (−4.62% on 3 November) is itself an ex-date: the
+  oracle must separate the mechanical ~1.07% (the R$ 0.095
+  distribution over the R$ 8.88 prior close) from the real
+  ~−3.55% move on the same day — reading the whole day as
+  either a crash or a distribution would both be wrong
+  (ORACLE_SPEC.md §6).
+- **Why mMXRF11 is seventh:** it is the first fund share, the
+  first monthly payer, and the first asset whose class the
+  volatility band does not decide — so it is also the first live
+  test of the structural-classification rule in §5. It completes
+  the first seven deep dives and proves the corporate-action
+  oracle against twelve ex-dates a year instead of four. With
+  mSPY, mAAPL, mPETR4, mVALE3, mMSFT and mQQQ done, seven of
+  the first twelve are now deep-dived; mITUB4 is next.
+
+### 6.8 What the deep dives changed
 
 - The Class A band is now defined (§5) instead of referenced.
 - mSPY and mAAPL are confirmed Class A with measured volatilities
@@ -620,8 +767,26 @@ is verified by `simulate.py` section (g).
   registry. Its top three holdings — NVDA (~8.5%), AAPL (~7.4%),
   MSFT (~6.0%) — are the three single names already deep-dived,
   so its NAV cross-checks against them.
-- All six of the first six Phase 2 assets are now deep-dived;
-  mMXRF11 is next, as the FII and corporate-action proof.
+- mMXRF11 is the seventh deep dive and the first asset whose class
+  the band does not decide — 90-day realized volatility 21.38%
+  (distribution-adjusted 19.79%), 1-year 13.23% — inside the band
+  on every window, yet Class B on structural grounds (§5, new):
+  fund-share NAV opacity, credit concentration, monthly
+  distribution mechanics, no cross-market oracle leg. The
+  structural class costs 0.011061 BTC more collateral per
+  R$ 10,000 minted than Class A would.
+- mMXRF11 is also the sharpest income-drag case in the registry by
+  a wide margin: R$ 1,357.39 a year forgone on a R$ 10,000 position
+  (13.57% yield, monthly since February 2014), against 9.66% for
+  mPETR4 and 0.31% for mAAPL — and the income forgone was
+  tax-exempt for a real individual holder, so the drag is
+  after-tax income. Its raw vol print overstates risk by 1.59
+  points against the distribution-adjusted print, the largest
+  adjustment gap in the registry, and its worst day (−4.62% on
+  3 November) is itself an ex-date — the oracle must split the
+  mechanical ~1.07% from the real ~−3.55% on the same day.
+- All six of the first six Phase 2 assets are now deep-dived, and
+  mMXRF11 with them — seven of the first twelve; mITUB4 is next.
 - The illustrative prices in `simulate.py` (SPY US$ 680, AAPL
   US$ 270) are now stale against the live 8 December closes
   (US$ 724.36 and US$ 354.05), and the illustrative PETR4

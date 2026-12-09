@@ -90,6 +90,25 @@ date. Live example: on 8 December 2026 PETR4 went ex-dividend
 with Brent crude up that day — most of the "crash" was the
 distribution leaving the price (ASSET_REGISTRY.md §6.3).
 
+Monthly payers are the sharpest case of this rule. An FII
+distributes every month — twelve ex-dates a year, each worth
+~1% of the price — so the oracle must carry a distribution-
+adjusted price series for the volatility print as well as for
+the settlement read: the raw 90-day vol print for mMXRF11
+(21.38%) overstates risk by 1.59 points against the adjusted
+print (19.79%), the largest adjustment gap in the registry
+(ASSET_REGISTRY.md §6.7). The worst day in the mMXRF11 window
+(−4.62% on 3 November 2026) is itself an ex-date: the oracle
+must separate the mechanical ~1.07% (the R$ 0.095 distribution)
+from the real ~−3.55% move on the same day, not read the whole
+day as either a crash or a distribution. Fund-share NAVs are a
+second leg, not a settlement source: the NAV is a manager
+computation from illiquid valuations, published monthly, so it
+checks the price with a lag and cannot settle a round. Share
+issuances (mMXRF11's 12th, +23% of the share count in July
+2026) are corporate actions the oracle tracks — they change the
+share count and the NAV per share, never the price per share.
+
 ## 7. Failure modes
 
 - **One operator compromised:** 7-of-11 tolerates 4 malicious or

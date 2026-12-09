@@ -58,6 +58,21 @@
   tests (48 total, all passing). All six of the first six Phase 2
   assets are now deep-dived; mMXRF11 is next, as the FII and
   corporate-action proof.
+- mMXRF11 deep-dive DONE 9 Dec 2026 (ASSET_REGISTRY.md §6.7):
+  live 8 Dec 2026 close R$ 8.73, 90-day realized vol 21.38%
+  (distribution-adjusted 19.79%, 1-year 13.23%) — inside the
+  Class A band on every window, yet mMXRF11 stays Class B on
+  structural grounds (§5, new rule): fund-share NAV opacity,
+  credit concentration, monthly distribution mechanics, no
+  cross-market oracle leg — the first asset whose class the band
+  does not decide. Sharpest income drag in the registry
+  (R$ 1,357.39/year forgone on R$ 10,000, 13.57% yield, monthly
+  since February 2014); the raw vol print overstates risk by
+  1.59 points against the adjusted print, the largest adjustment
+  gap in the registry; the worst day (−4.62%) is itself an
+  ex-date. `simulate.py` sections (g)+(h) extended + 6 new
+  tests (54 total, all passing). Seven of the first twelve are
+  now deep-dived; mITUB4 is next.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

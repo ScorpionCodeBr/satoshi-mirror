@@ -68,6 +68,19 @@ adjusted figure, adding the US$ 0.7514 ex-distribution of 21 Sep
 two decimals); 1-year realized vol 23.75%, last-21-session 41.92%
 — above the band on the short window, the one short-window flag
 in this round (see ASSET_REGISTRY.md section 6.6).
+MXRF11 R$ 8.73 (B3, 8 Dec 2026 close; stockanalysis and the
+manager's October 2026 report agree; Finnhub's last-trade print
+that session was R$ 8.71). 90-day realized volatility 21.38%
+computed here from Finnhub daily closes 9 Sep-8 Dec 2026
+(62 closes; daily log-return std 1.35% x sqrt(252)) — the
+distribution-adjusted figure, adding the three monthly
+distributions inside the window back to closes on/after their
+ex-dates (R$ 0.100 ex 1 Oct, R$ 0.095 ex 3 Nov, R$ 0.095 ex
+1 Dec 2026), is 19.79%; 1-year realized vol 13.23%,
+last-21-session 24.08%. Every window is inside the 40% band,
+yet mMXRF11 stays Class B on structural grounds — the first
+asset whose class the band does not decide (see
+ASSET_REGISTRY.md sections 5 and 6.7).
 """
 
 # ---------------------------------------------------------------- rates
@@ -141,6 +154,35 @@ QQQ_VOL_21D = 0.4192
 # 21 Sep 2026) + US$ 0.8135 (22 Jun 2026) + US$ 0.7328
 # (23 Mar 2026) + US$ 0.7941 (22 Dec 2025).
 QQQ_DIV_TTM = 3.09
+
+# Live close for the mMXRF11 deep dive (section (g)), 8 Dec 2026.
+MXRF11_LIVE = 8.73
+# MXRF11 90-day realized volatility, annualized, 9 Sep-8 Dec 2026
+# (Finnhub daily closes, 62 closes; base close 8 Sep R$ 9.19),
+# the distribution-adjusted figure (the three monthly
+# distributions inside the window — R$ 0.100 ex 1 Oct, R$ 0.095
+# ex 3 Nov, R$ 0.095 ex 1 Dec 2026 — added back to closes
+# on/after their ex-dates), 1-year realized volatility, and
+# last-21-session realized volatility.
+MXRF11_VOL_90D = 0.2138
+MXRF11_VOL_90D_DIST_ADJ = 0.1979
+MXRF11_VOL_1Y = 0.1323
+MXRF11_VOL_21D = 0.2408
+# MXRF11 distributions, trailing 12 months (data-com 30 Dec 2025
+# through 30 Nov 2026, paid Jan-Dec 2026): nine months at
+# R$ 0.100 and three at R$ 0.095 (Apr, Nov and Dec 2026) —
+# R$ 1.185 a share, a 13.57% yield at the 8 Dec close. The fund
+# has paid every month since February 2014 (154 consecutive
+# months, Bastter).
+MXRF11_DIST_TTM = 1.185
+# Registry class for mMXRF11 (ASSET_REGISTRY.md section 6.7):
+# "B" on structural grounds — fund-share NAV opacity, credit
+# concentration, monthly distribution mechanics, no cross-market
+# oracle leg — even though every volatility window is inside the
+# Class A band. The band test (class_for_vol) says "A"; the
+# registry says "B". The quarterly vol review cannot move it to
+# A on vol alone (ASSET_REGISTRY.md section 5).
+MXRF11_CLASS = "B"
 
 # Class A volatility band (ASSET_REGISTRY.md section 5): an asset
 # stays in Class A while its 90-day realized volatility, annualized,
@@ -375,7 +417,7 @@ if __name__ == "__main__":
           "(ASSET_REGISTRY.md sections 5-6) ==")
     print("SPY US$ 724.36 | AAPL US$ 354.05 | PETR4 R$ 40.59 | "
           "VALE3 R$ 58.60 | MSFT US$ 476.88 | QQQ US$ 649.73 | "
-          "USD/BRL 5.71 | BTC/USD US$ 47,500. "
+          "MXRF11 R$ 8.73 | USD/BRL 5.71 | BTC/USD US$ 47,500. "
           "Class A band: 90-day realized vol <= 40%.\n")
     for ticker, price, vol, vol_note in [
             ("mSPY", SPY_LIVE, 0.152, "15.2% ann. over last 252 sessions"),
@@ -538,6 +580,58 @@ if __name__ == "__main__":
     print(f"   90-day return -8.32%; peak-to-trough 759.66 -> 608.45: "
           f"{qqq_dd*100:.2f}% (worst day -6.49% on 5 Nov, "
           f"best +7.00% on 23 Nov)")
+    # mMXRF11: the seventh deep dive, and the FII and
+    # corporate-action proof (ASSET_REGISTRY.md section 6.7).
+    # It is the first asset whose class is NOT decided by the
+    # volatility band: every window is inside the Class A band —
+    # 90-day realized vol 21.38%, distribution-adjusted 19.79%,
+    # 1-year 13.23%, last-21-session 24.08% — yet the registry
+    # keeps it in Class B on structural grounds (fund-share NAV
+    # opacity, credit concentration, monthly distribution
+    # mechanics, no cross-market oracle leg). The band test says
+    # "A"; the registry says "B" — the split is the point of the
+    # dive, and the quarterly vol review cannot move it to A on
+    # vol alone (ASSET_REGISTRY.md section 5). A R$ 10,000 mint
+    # locks 0.077426 BTC at the Class B target of 210% — the
+    # same BTC as mPETR4 and mVALE3 at Class B, because all
+    # three are R$ 10,000 at the same USD/BRL 5.71; at Class A
+    # 180% it would lock 0.066366 BTC, so the structural class
+    # costs 0.011061 BTC more collateral per R$ 10,000 minted.
+    # The 90-day window is a -5.01% slide (R$ 9.19 on 8 Sep to
+    # R$ 8.73 on 8 Dec) with a -12.24% maximum drawdown
+    # (R$ 9.48 on 22 Oct to R$ 8.32 on 23 Nov). Worst single day
+    # -4.62% (3 Nov, R$ 8.88 -> 8.47) — itself an ex-date, so
+    # the oracle must separate the mechanical ~1.07% (the
+    # R$ 0.095 distribution) from the real ~-3.55% move on the
+    # same day; best +3.11% (27 Nov, R$ 8.69 -> 8.96).
+    mxrf11_usd_live = 10_000.0 / USD_BRL_LIVE
+    mxrf11_shares = 10_000.0 / MXRF11_LIVE
+    mxrf11_btc_210 = btc_to_lock(mxrf11_usd_live, 2.10)
+    mxrf11_btc_180 = btc_to_lock(mxrf11_usd_live, 1.80)
+    print(f"mMXRF11: R$ 10,000 = {mxrf11_shares:.4f} shares at R$ {MXRF11_LIVE:.2f} "
+          f"= US$ {mxrf11_usd_live:,.2f} at USD/BRL {USD_BRL_LIVE:.2f}; "
+          f"Class B 210% collateral = {mxrf11_btc_210:.6f} BTC "
+          f"(Class A 180% would be {mxrf11_btc_180:.6f} BTC)")
+    print(f"   90-day realized vol {MXRF11_VOL_90D*100:.2f}% "
+          f"(dist-adjusted {MXRF11_VOL_90D_DIST_ADJ*100:.2f}%, 1-year "
+          f"{MXRF11_VOL_1Y*100:.2f}%, 21-session {MXRF11_VOL_21D*100:.2f}%) "
+          f"-> band test Class {class_for_vol(MXRF11_VOL_90D_DIST_ADJ)}, "
+          f"registry Class {MXRF11_CLASS} (structural, see ASSET_REGISTRY.md 6.7)")
+    mxrf11_dd = 8.32 / 9.48 - 1
+    print(f"   90-day return -5.01%; peak-to-trough 9.48 -> 8.32: "
+          f"{mxrf11_dd*100:.2f}% (worst day -4.62% on 3 Nov, an ex-date; "
+          f"best +3.11% on 27 Nov)")
+    # P/VP: the 8 Dec close R$ 8.73 against the fund's book value
+    # R$ 9.16 a share (October 2026 informe) is 0.95 — the market
+    # price sits 5% below NAV, after reaching 5% above it during
+    # September (P/VP 1.05): the price detaches from NAV by ~5%
+    # either way, which is why the NAV leg is a manager-computed
+    # check, not an independent market computation like the
+    # SPY/QQQ NAVs. Market cap at the 8 Dec close: 567,206,273
+    # shares (October 2026 informe) x R$ 8.73 = R$ 4.95 billion.
+    print(f"   P/VP {8.73 / 9.16:.2f} (VP R$ 9.16, Oct 2026 informe); "
+          f"market cap R$ {567_206_273 * MXRF11_LIVE / 1e9:.2f}bn on "
+          f"567,206,273 shares; 1,617,116 cotistas (Oct 2026)")
     # NVDA evidence: 52-week high US$ 243.37 (6 Oct 2026) to low
     # US$ 124.50 (20 Nov 2026) is a -48.84% peak-to-trough fall;
     # Gale Finance records a -47.5% maximum drawdown over the same
@@ -611,6 +705,28 @@ if __name__ == "__main__":
     # print, so this is a flag for the March 2027 review, not a watch
     # entry (ASSET_REGISTRY.md section 6.6).
     assert review_class([QQQ_VOL_90D], "A") == ("A", "confirmed")
+    # mMXRF11: the same R$ 10,000 at the same USD/BRL as mPETR4
+    # and mVALE3, so the same BTC at either class — only the share
+    # count differs (1,145.4754 MXRF11 vs 246.3661 PETR4).
+    assert abs(10_000.0 / MXRF11_LIVE - 1145.4754) < 1e-3
+    assert abs(mxrf11_usd_live - 1_751.31) < 0.01
+    assert abs(mxrf11_btc_210 - 0.077426) < 1e-6
+    assert abs(mxrf11_btc_180 - 0.066366) < 1e-6
+    assert abs(mxrf11_btc_210 - mxrf11_btc_180 - 0.011061) < 1e-6
+    assert abs(mxrf11_dd - (-0.1224)) < 1e-3
+    assert abs(8.73 / 9.19 - 1 - (-0.0501)) < 1e-3  # 90-day return
+    assert abs(8.47 / 8.88 - 1 - (-0.0462)) < 1e-3  # worst day, 3 Nov (ex-date)
+    assert abs(8.96 / 8.69 - 1 - 0.0311) < 1e-3     # best day, 27 Nov
+    assert class_for_vol(MXRF11_VOL_90D) == "A"          # 21.38% inside band
+    assert class_for_vol(MXRF11_VOL_90D_DIST_ADJ) == "A"  # 19.79% dist-adjusted
+    assert class_for_vol(MXRF11_VOL_1Y) == "A"           # 13.23% inside band
+    assert class_for_vol(MXRF11_VOL_21D) == "A"          # 24.08% inside band
+    assert MXRF11_CLASS == "B"  # ...but the registry keeps it in B on
+    # structural grounds (ASSET_REGISTRY.md section 6.7): the band
+    # is not the whole classification (section 5). The quarterly
+    # vol review cannot move it to A on vol alone.
+    assert abs(8.73 / 9.16 - 0.95) < 0.01  # P/VP 0.95 at the 8 Dec close
+    assert abs(567_206_273 * MXRF11_LIVE / 1e9 - 4.95) < 0.01  # market cap
 
     # --------------------------------------- (h) income: price only
     print("\n== (h) Income: the mirror pays none (WHITEPAPER.md 5.4) ==")
@@ -672,6 +788,29 @@ if __name__ == "__main__":
     qqq_drag = qqq_shares * QQQ_DIV_TTM
     print(f"mQQQ: US$ 10,000 = {qqq_shares:.4f} shares; real holder gets "
           f"US$ {qqq_drag:.2f}/year, mirror holder gets US$ 0.00")
+    # mMXRF11 is the sharpest income-drag case in the registry, by
+    # a wide margin: Maxi Renda distributes monthly, R$ 1.185 a
+    # share over the trailing 12 months (nine months at R$ 0.100
+    # and three at R$ 0.095 — Apr, Nov and Dec 2026) — a 13.57%
+    # yield at the 8 Dec close, against 9.66% for mPETR4 and
+    # 0.31% for mAAPL. A R$ 10,000 mMXRF11 holder forgoes
+    # R$ 1,357.39 a year — US$ 237.72 at USD/BRL 5.71, or
+    # R$ 113.12 a month — and receives R$ 0.00 from the mirror.
+    # The December distribution alone (R$ 0.095 a share, record
+    # 30 Nov, payable 14 Dec 2026) is R$ 108.82 on this position.
+    # Twelve ex-dates a year also make mMXRF11 the sharpest test
+    # of the corporate-action oracle (ORACLE_SPEC.md section 6):
+    # the raw 90-day vol print (21.38%) overstates risk by 1.59
+    # points against the distribution-adjusted print (19.79%),
+    # the largest adjustment gap in the registry.
+    mxrf11_drag_brl = mxrf11_shares * MXRF11_DIST_TTM
+    mxrf11_drag_usd = mxrf11_drag_brl / USD_BRL_LIVE
+    mxrf11_dec_brl = mxrf11_shares * 0.095
+    print(f"mMXRF11: R$ 10,000 = {mxrf11_shares:.4f} shares; real holder gets "
+          f"R$ {mxrf11_drag_brl:.2f}/year (US$ {mxrf11_drag_usd:.2f}), "
+          f"mirror holder gets R$ 0.00")
+    print(f"   the Dec 2026 distribution alone (R$ 0.095/share) is "
+          f"R$ {mxrf11_dec_brl:.2f} on this position")
     assert abs(spy_drag - 104.64) < 0.01
     assert abs(aapl_drag - 30.22) < 0.01
     assert abs(petr4_drag_brl - 966.39) < 0.01
@@ -687,6 +826,14 @@ if __name__ == "__main__":
     assert abs(QQQ_DIV_TTM - (0.7514 + 0.8135 + 0.7328 + 0.7941)) < 0.01  # 3.09 is the published TTM figure, rounded
     assert abs(qqq_drag - 47.56) < 0.01
     assert abs(QQQ_DIV_TTM / QQQ_LIVE - 0.0048) < 1e-3  # 0.48% yield
+    assert abs(MXRF11_DIST_TTM - (9 * 0.100 + 3 * 0.095)) < 1e-9
+    assert abs(mxrf11_drag_brl - 1357.39) < 0.01
+    assert abs(mxrf11_drag_usd - 237.72) < 0.01
+    assert abs(mxrf11_drag_brl / 12 - 113.12) < 0.01
+    assert abs(mxrf11_dec_brl - 108.82) < 0.01
+    assert abs(MXRF11_DIST_TTM / MXRF11_LIVE - 0.1357) < 1e-3  # 13.57% yield
+    assert abs(MXRF11_VOL_90D - MXRF11_VOL_90D_DIST_ADJ - 0.0159) < 1e-3
+    # 1.59 pts: the largest distribution-adjustment gap in the registry.
 
     print("\nAll rows match WHITEPAPER.md sections 3, 5.4, 7, 8, 9 and 10, "
           "and ASSET_REGISTRY.md sections 5-6.")
