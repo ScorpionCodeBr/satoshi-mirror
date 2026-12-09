@@ -41,6 +41,15 @@ Notes:
   Imobiliário*, Brazilian listed real-estate funds) pay monthly
   distributions, and the mirror pays none of them. mMXRF11 tracks
   the ex-distribution price only (WHITEPAPER.md §5.4).
+- **mVALE3 is confirmed Class A (§6.4):** its first quarterly
+  90-day volatility print (31.39%, 8 December 2026) sits inside
+  the Class A band on every window — 1-year 30.17% — so no watch
+  entry and no breach-rule machinery is needed. The first
+  Brazilian deep dive that confirms outright.
+- **mPETR4 is on watch (§8):** its first quarterly 90-day
+  volatility print (41.21%, 8 December 2026) sits above the Class A
+  band; a second consecutive print above 40% at the March 2027
+  review reclassifies it to Class B.
 - **mNVDA was reclassified from Class A to Class B on 8 December
   2026** — see §7. The watch flag below it is now a reclassification
   record, not a warning: the asset's 90-day realized volatility
@@ -124,11 +133,12 @@ band" without ever defining it.
   `tests/test_simulate.py` (boundary: exactly 40% stays A, 40.01%
   moves to B).
 
-## 6. First-asset deep dives: mSPY and mAAPL
+## 6. First-asset deep dives: mSPY, mAAPL, mPETR4 and mVALE3
 
-The two Phase 1 launch assets, reviewed in full on 8 December 2026.
-All figures are dated that day; prices are closes, not live quotes.
-Mint math is verified by `simulate.py` section (g).
+The three Phase 1/Phase 3 launch assets, reviewed in full on
+8 December 2026, plus mVALE3 — the first Phase 2 asset, reviewed
+9 December 2026. All figures are dated that day; prices are closes,
+not live quotes. Mint math is verified by `simulate.py` section (g).
 
 ### 6.1 mSPY — SPDR S&P 500 ETF Trust (NYSE Arca)
 
@@ -208,17 +218,232 @@ Mint math is verified by `simulate.py` section (g).
   shows up against SPY's 505-stock NAV, and a bad SPY print shows up
   against its largest holding.
 
-### 6.3 What the deep dives changed
+### 6.3 mPETR4 — Petrobras PN (B3)
+
+- **Scale:** Petrobras is the largest listed company in Brazil by
+  market value — total market capitalisation R$ 566.49 billion
+  (Finnhub, 8 December 2026); the PETR4 preferred class alone is
+  5.447 billion shares × R$ 40.59 = R$ 221.1 billion. P/E 4.03
+  (trailing 12 months), beta 0.59. The Brazilian state holds a
+  majority of the voting (common) shares — the political-risk
+  overlay no US launch asset carries, and the reason the first
+  Brazilian mirror matters: it is the asset most likely to move on
+  a Brasília headline rather than on its own earnings.
+- **Liquidity:** average daily volume ~50.1 million shares over the
+  last 63 sessions (Finnhub daily closes), ~R$ 2.39 billion a day
+  in traded value; Finnhub's own average-daily-traded-value figure
+  is R$ 2.06 billion. On 8 December itself 32.89 million shares
+  traded (R$ 1.34 billion). The R$ 500k/day B3 listing threshold
+  in §1 is cleared by a factor of ~4,000–4,800.
+- **Price:** R$ 40.59 close on 8 December 2026 (R$ 42.18 on
+  7 December, R$ 42.31 on the stockanalysis history). 52-week range
+  R$ 29.53 (7 January 2026) – R$ 59.79 (23 October 2026) — a
+  +102% run from the low to the high, then a −32.11% fall from the
+  high to the 8 December close. R$ 10,000 of mPETR4 = 246.3661
+  shares = US$ 1,751.31 at USD/BRL 5.71 (the 8 December close);
+  at the Class A target of 180% the mint locks 0.066366 BTC
+  (0.077426 BTC at Class B 210%).
+- **Volatility — the first above-band print:** 90-day realized
+  volatility 41.21%, computed from Finnhub daily closes
+  9 September – 8 December 2026 (62 sessions; daily log-return
+  standard deviation 2.60% × √252 — Macroaxis reports 2.58% on
+  the same window, an independent cross-check). That is above the
+  40% Class A band in §5. The dividend-adjusted figure — replacing
+  the 8 December close with R$ 41.80 (40.59 + the R$ 1.2104
+  ex-dividend) — is 40.48%, still above the band, so the breach is
+  not a dividend artefact. But the breach rule needs **two**
+  consecutive quarterly prints above 40% to reclassify, so mPETR4
+  **stays Class A, on watch** (§8). The longer windows are inside
+  the band — 1-year volatility 32.68%, last-90-session 39.21% —
+  and the 90-day window is dominated by one event: the October–
+  November crash from R$ 59.68 to R$ 40.55, a −32.05% maximum
+  drawdown, with the worst single day −8.53% (27 October) and the
+  best +7.87% (6 October). The next quarterly review (March 2027)
+  decides: a second print above 40% moves mPETR4 to Class B.
+- **Distributions — not paid (WHITEPAPER.md §5.4), and the
+  sharpest case of the rule so far:** quarterly, R$ 3.92257 a share
+  over the trailing 12 months — R$ 0.6631 (23 April 2026),
+  R$ 0.70097 (2 June), R$ 1.34814 (24 August) and R$ 1.21036
+  (8 December), dividend plus interest on equity combined — a
+  9.66% yield at the 8 December close. A real PETR4 holder receives
+  that income; a mPETR4 holder receives none of it — R$ 10,000 of
+  mPETR4 forgoes R$ 966.39 a year (US$ 169.24 at USD/BRL 5.71),
+  verified in `simulate.py` §(h). That is roughly nine times the
+  mSPY drag (US$ 104.64) and five times the mAAPL drag
+  (US$ 30.22) in dollar terms, on a smaller position. The
+  8 December ex-date alone is worth R$ 298.19 on a R$ 10,000
+  position — and it is the live proof of the oracle rule in
+  ORACLE_SPEC.md §6: the day's −3.77% close is mostly mechanical,
+  R$ 1.2104 of it (2.87% of the 7 December close) the dividend
+  leaving the price, with Brent crude actually up 0.22% that day
+  (US$ 90.95). The oracle must read that as a distribution, not a
+  crash — on the very day this deep dive was written. Next ex-date:
+  22 December 2026.
+- **Oracle-diversity review (Phase 1):** three genuinely independent
+  legs — (1) B3 official data / COTAHIST close and the B3 closing
+  auction (primary, settlement fix); (2) an independent vendor close
+  (e.g. Refinitiv); (3) the NYSE ADR as a same-day cross-check in a
+  different market and currency: PBRA, the preferred ADR, closed
+  US$ 14.59 on 8 December, and at the 2:1 ratio (one ADS = two
+  shares, per Petrobras investor relations and the 20-F) it implies
+  R$ 41.65 at USD/BRL 5.71 — +2.62% above the B3 close; PBR, the
+  common ADR, closed US$ 16.35 and implies PETR3 R$ 46.68, +1.61%
+  above its R$ 45.94 close. The ADR is a sanity check, not a
+  settlement source: the NYSE close prints after the B3 close and
+  the two legs are priced off different intraday FX levels, so the
+  oracle must pin the FX fix it converts with (PTAX) and the
+  divergence tolerance it accepts — a 1% outlier rule applied to a
+  cross-market leg with 2–3% of FX-timing noise would halt minting
+  on ordinary days. Vendor naming is inconsistent across sources
+  (PBR / PBRA / PBR.A are used for different classes by different
+  vendors), so the oracle pins the issuer's tickers — PBR common,
+  PBRA preferred — not a vendor's label. Corporate-action source:
+  B3 corporate-action data, corroborated by the company's CVM
+  filings.
+- **Why mPETR4 launches third:** it is the first Brazilian asset,
+  the first mirror priced in reais, and the first one whose
+  volatility has already tested the Class A band — so it is also
+  the first live test of the reclassification machinery in §5 and
+  the watch list in §8. It completes the launch trio: an index
+  (mSPY), a US single name (mAAPL), a Brazilian single name
+  (mPETR4).
+
+### 6.4 mVALE3 — Vale ON (B3)
+
+- **Scale:** Vale is the second-largest listed company in Brazil
+  by market value — total market capitalisation R$ 260.1 billion
+  (dadosb3, B3/CVM, 8 December 2026; Finnhub R$ 259.60 billion),
+  ~4.44 billion shares outstanding at the 8 December close.
+  P/E 118.9 (trailing 12 months, earnings to 3Q26) — the ratio is
+  a warning, not a valuation: earnings collapsed while the price
+  fell less. Beta 0.53. Vale's business is iron ore first, so the
+  share is a leveraged play on the iron-ore price and Chinese
+  steel demand — a different risk driver from Petrobras's oil,
+  which is what diversifies the Brazilian leg of the registry.
+- **Liquidity:** average daily volume ~26.2 million shares over
+  the 90-day window (Finnhub daily closes), ~R$ 1.71 billion a
+  day in traded value; Finnhub's own average-daily-traded-value
+  figure is R$ 1.79 billion. On 8 December itself 19,696,100
+  shares traded (~R$ 1.15 billion). The R$ 500k/day B3 listing
+  threshold in §1 is cleared by a factor of ~3,400.
+- **Price:** R$ 58.60 close on 8 December 2026 (B3/COTAHIST;
+  stockanalysis prints R$ 58.50 for the same session — a
+  different last-trade print, not the official close; the dive
+  uses the B3 close). R$ 58.31 on 7 December. 52-week range
+  R$ 55.19 (24 November 2026) – R$ 90.09 (close-based, dadosb3);
+  intraday extremes run wider — R$ 54.61 (25 November) to
+  R$ 91.62 (12 February 2026), per Finnhub. R$ 10,000 of mVALE3
+  = 170.6485 shares = US$ 1,751.31 at USD/BRL 5.71; at the
+  Class A target of 180% the mint locks 0.066366 BTC — exactly
+  the same BTC as mPETR4, because both are R$ 10,000 at the
+  same USD/BRL; only the share count differs (0.077426 BTC at
+  Class B 210%).
+- **Volatility — Class A confirmed, no watch entry:** 90-day
+  realized volatility 31.39%, computed from Finnhub daily closes
+  9 September – 8 December 2026 (62 sessions; daily log-return
+  standard deviation 1.98% × √252; base close 8 September
+  R$ 79.02). That is inside the 40% Class A band in §5 with
+  ~8.6 points of headroom, and the longer windows agree — 1-year
+  realized volatility 30.17% (250 Finnhub candles), last-21-session
+  35.58%. No ex-dividend fell inside the window (last ex-date
+  12 August 2026), so no dividend adjustment applies to the
+  print — unlike mPETR4, there is no artefact to rule out. The
+  last-21-session figure is the one to watch: it is rising into
+  December even while the 90-day print stays inside, so the
+  March 2027 quarterly review is a real test, not a formality.
+  The window itself is a steep slide: 90-day return −25.84%
+  (R$ 79.02 → 58.60), maximum drawdown −30.23% (R$ 79.10 on
+  9 September to R$ 55.19 on 24 November), worst single day
+  −5.51% (24 November, R$ 58.41 → 55.19) and best +4.01%
+  (26 October, R$ 61.90 → 64.38). A −30% drawdown at 31% vol is
+  the point of the exercise: the asset can fall hard without
+  being volatile by the band's definition, because the fall was
+  a grind, not a gap — and the collateral math in `simulate.py`
+  §(a) is what prices that, not the class label.
+- **Distributions — not paid (WHITEPAPER.md §5.4), the
+  second-sharpest case of the rule:** semi-annual, R$ 5.61249 a
+  share over the trailing 12 months — R$ 2.03072 (ex-date
+  12 August 2026: R$ 1.568705805 interest on equity +
+  R$ 0.462016093 dividend, per Vale's 30 July 2026 notice) and
+  R$ 3.58177 (ex-date 12 December 2025: R$ 1.2441 + R$ 0.7681 +
+  R$ 1.5695) — a 9.58% yield at the 8 December close. A real
+  VALE3 holder receives that income; a mVALE3 holder receives
+  none of it — R$ 10,000 of mVALE3 forgoes R$ 957.76 a year
+  (US$ 167.73 at USD/BRL 5.71), verified in `simulate.py` §(h).
+  That is a hair below mPETR4's R$ 966.39, so the two Brazilian
+  mirrors now bracket the income-drag ranking: the Brazilian
+  leg costs roughly 9.6% a year in forgone yield, against
+  ~1.05% for mSPY and ~0.31% for mAAPL. Next ex-date: not
+  announced as of 8 December 2026 — and no ex-date fell inside
+  the 90-day window, so the oracle's corporate-action rule
+  (ORACLE_SPEC.md §6) has no live VALE3 case yet; the next
+  ex-date will be its first.
+- **Oracle-diversity review (Phase 1):** three genuinely
+  independent legs — (1) B3 official data / COTAHIST close and
+  the B3 closing auction (primary, settlement fix); (2) an
+  independent vendor close (e.g. Refinitiv); (3) the NYSE ADR
+  as a same-day cross-check in a different market and currency:
+  VALE closed US$ 10.21 on 8 December, and at the 1:1 ratio
+  (one ADS = one VALE3 share — the ADR represents a single
+  ordinary share, not two as with Petrobras) it implies
+  R$ 58.30 at USD/BRL 5.71 — −0.51% below the B3 close, tighter
+  agreement than the PETR4 ADR check (+2.62%). The ratio
+  difference is the lesson: the oracle must pin the ADR ratio
+  per asset — 1:1 for Vale, 2:1 for Petrobras — not assume one
+  convention for all Brazilian ADRs. Same caveats as mPETR4:
+  the ADR is a sanity check, not a settlement source, and the
+  oracle must pin the FX fix (PTAX) and the divergence tolerance
+  it accepts. Corporate-action source: B3 corporate-action data,
+  corroborated by the company's CVM filings and its own
+  shareholder-remuneration notices.
+- **Why mVALE3 is fourth:** it is the first Phase 2 asset
+  deep-dived, the second Brazilian mirror, and the first deep
+  dive that confirms Class A outright — no watch entry, no
+  breach-rule machinery needed. It also completes the Brazilian
+  pair: an oil name and a mining name, whose risks do not move
+  together, so a bad print on one shows up against the other.
+  With mSPY, mAAPL, mPETR4 and mVALE3 done, four of the first
+  six Phase 2 assets are now deep-dived; mMSFT and mQQQ remain.
+
+### 6.5 What the deep dives changed
 
 - The Class A band is now defined (§5) instead of referenced.
 - mSPY and mAAPL are confirmed Class A with measured volatilities
   (15.2% and 24.65%) and named, genuinely independent oracle legs.
 - mNVDA is reclassified to Class B (§7) — the first asset the band
   has ever moved.
+- mPETR4 is the first asset whose 90-day realized volatility prints
+  above the Class A band (41.21%, dividend-adjusted 40.48%) — and
+  the first test of the breach rule: one print is not enough, so it
+  stays Class A on watch (§8), with the March 2027 quarterly review
+  deciding. The breach rule itself is now implemented as
+  `review_class()` in `simulate.py`, verified by tests.
+- mPETR4 is also the sharpest income-drag case: R$ 966.39 a year
+  forgone on a R$ 10,000 position (9.66% yield), and its
+  8 December ex-date (R$ 1.2104/share) is the live example of the
+  corporate-action oracle rule in ORACLE_SPEC.md §6.
+- mVALE3 is the first Phase 2 asset deep-dived and the first
+  Brazilian deep dive that confirms Class A outright — 90-day
+  realized volatility 31.39%, 1-year 30.17%, no watch entry, no
+  breach-rule machinery needed — even though the window is a
+  −25.84% slide with a −30.23% drawdown: a grind, not a gap.
+- mVALE3's ADR ratio is 1:1, not Petrobras's 2:1, and its ADR
+  cross-check is tighter (−0.51% vs +2.62%): the oracle must pin
+  the ADR ratio per asset, not assume one convention for all
+  Brazilian ADRs.
+- mVALE3 is the second-sharpest income drag: R$ 957.76 a year
+  forgone on a R$ 10,000 position (9.58% yield). The two Brazilian
+  mirrors now bracket the ranking at ~9.6% a year, against ~1.05%
+  for mSPY and ~0.31% for mAAPL.
+- Four of the first six Phase 2 assets are now deep-dived; mMSFT
+  and mQQQ remain.
 - The illustrative prices in `simulate.py` (SPY US$ 680, AAPL
   US$ 270) are now stale against the live 8 December closes
-  (US$ 724.36 and US$ 354.05). They are kept as dated illustrative
-  constants for sections (a)–(f); section (g) uses the live closes.
+  (US$ 724.36 and US$ 354.05), and the illustrative PETR4
+  R$ 38.50 is stale against the live R$ 40.59. They are kept as
+  dated illustrative constants for sections (a)–(f); section (g)
+  uses the live closes, with USD/BRL 5.71 for the PETR4 leg
+  (the illustrative 5.68 is the dated design rate).
   Re-basing the whole simulation to live prices is a separate change,
   not done silently here.
 
@@ -227,3 +452,14 @@ Mint math is verified by `simulate.py` section (g).
 | Date | Asset | From → To | Evidence |
 |---|---|---|---|
 | 2026-12-08 | mNVDA | A (180% / 150%) → B (210% / 170%) | 90-day realized vol 42.16% (29 Aug 2026, FolioCenter) and ~42% again Oct–Nov 2026 (Wealth Awesome) — two consecutive quarterly reviews above the 40% band; 1-year vol 53.3%, max drawdown −47.5% (6 Oct – 20 Nov 2026, Gale Finance); 52-week high US$ 243.37 (6 Oct) to low US$ 124.50 (20 Nov) is a −48.84% peak-to-trough fall; −27.32% in one month to 7 Dec 2026. One mid-October print of ~37% (CoinDesk, 22 Oct) sits below the band — noted, but the quarterly review prints, not a single daily print, decide the class. A move back to A needs two consecutive quarterly prints at or below 40%. |
+
+## 8. Watch list
+
+Assets with one quarterly 90-day volatility print above the Class A
+band — not reclassified (the breach rule in §5 needs two
+consecutive prints), but one more print above the band moves them.
+A watch entry is cleared by a quarterly print at or below 40%.
+
+| Since | Asset | Class now | Evidence |
+|---|---|---|---|
+| 2026-12-08 | mPETR4 | A (180% / 150%), on watch | 90-day realized vol 41.21% (Finnhub daily closes 9 Sep – 8 Dec 2026, 62 sessions); dividend-adjusted 40.48% — still above the band, so the breach is not a dividend artefact; 1-year vol 32.68% inside the band; the window is dominated by the Oct–Nov crash (−32.05% max drawdown). Next quarterly review March 2027: a second print above 40% reclassifies mPETR4 to Class B (210% / 170%), which would raise the collateral on a R$ 10,000 mint from 0.066366 BTC to 0.077426 BTC. See §6.3. |

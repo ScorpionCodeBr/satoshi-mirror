@@ -85,7 +85,10 @@ Ex-dates and distribution amounts are reported for transparency —
 so the price drop on an ex-date is read as a distribution, not as a
 crash — but they are not paid: the mirror is price-only
 (WHITEPAPER.md §5.4). Nothing is credited in qBTC on a payment
-date.
+date. Live example: on 8 December 2026 PETR4 went ex-dividend
+(R$ 1.2104 a share, 2.87% of the prior close) and closed −3.77%,
+with Brent crude up that day — most of the "crash" was the
+distribution leaving the price (ASSET_REGISTRY.md §6.3).
 
 ## 7. Failure modes
 

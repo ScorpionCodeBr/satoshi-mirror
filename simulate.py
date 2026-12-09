@@ -36,6 +36,9 @@ Insurance fund target: 5% of synthetic supply.
 Live closes used by section (g), the first-asset deep dives
 (ASSET_REGISTRY.md sections 5-6), dated 8 December 2026:
     SPY US$ 724.36 | AAPL US$ 354.05 (Finnhub, 8 Dec 2026 close)
+    PETR4 R$ 40.59 (B3, 8 Dec 2026 close) | USD/BRL 5.71
+    (8 Dec 2026 close; the illustrative 5.68 in section (b) is the
+    dated design rate, kept for those rows)
     BTC/USD US$ 47,500 is the documented live level of that day
     (see Satoshi Forex DEX WHITEPAPER.md section 3.7).
 Volatility figures in section (g) are 90-day realized volatility
@@ -43,7 +46,16 @@ unless stated otherwise: AAPL 24.65% computed here from Finnhub
 daily closes through 7 Dec 2026; SPY 15.2% annualized over the last
 252 sessions (Gale Finance, through 7 Dec 2026); NVDA 42.16%
 (29 Aug 2026, FolioCenter) and ~42% (Oct-Nov 2026, Wealth Awesome),
-1-year 53.3% (Gale Finance, through 7 Dec 2026).
+1-year 53.3% (Gale Finance, through 7 Dec 2026); PETR4 41.21%
+computed here from Finnhub daily closes 9 Sep-8 Dec 2026
+(62 sessions; daily log-return std 2.60% x sqrt(252)) — the
+dividend-adjusted figure, replacing the 8 Dec close with
+R$ 41.80 (40.59 + the R$ 1.2104 ex-dividend), is 40.48%,
+still above the 40% band, so the breach is not a dividend artefact.
+VALE3 31.39% computed here from Finnhub daily closes 9 Sep-8 Dec
+2026 (62 sessions; daily log-return std 1.98% x sqrt(252)) — no
+ex-dividend fell inside the window (last ex-date 12 Aug 2026), so
+no dividend adjustment applies; 1-year realized vol 30.17%.
 """
 
 # ---------------------------------------------------------------- rates
@@ -57,6 +69,32 @@ MXRF11_BRL = 10.20
 # Live closes for the first-asset deep dives (section (g)), 8 Dec 2026.
 SPY_LIVE = 724.36
 AAPL_LIVE = 354.05
+PETR4_LIVE = 40.59
+USD_BRL_LIVE = 5.71
+# PETR4 90-day realized volatility, annualized, 9 Sep-8 Dec 2026
+# (Finnhub daily closes, 62 sessions), and the same window with the
+# 8 Dec close adjusted for the R$ 1.2104 ex-dividend.
+PETR4_VOL_90D = 0.4121
+PETR4_VOL_90D_DIV_ADJ = 0.4048
+# PETR4 distributions, trailing 12 months (stockanalysis/ADVFN
+# ex-date tables agree on the components): R$ 0.6631 (23 Apr 2026)
+# + R$ 0.70097 (2 Jun 2026) + R$ 1.34814 (24 Aug 2026)
+# + R$ 1.21036 (8 Dec 2026), dividend + interest on equity combined.
+PETR4_DIV_TTM = 3.92257
+
+# Live close for the mVALE3 deep dive (section (g)), 8 Dec 2026.
+VALE3_LIVE = 58.60
+# VALE3 90-day realized volatility, annualized, 9 Sep-8 Dec 2026
+# (Finnhub daily closes, 62 sessions; base close 8 Sep R$ 79.02),
+# and 1-year realized volatility over the 250-candle Finnhub series.
+VALE3_VOL_90D = 0.3139
+VALE3_VOL_1Y = 0.3017
+# VALE3 distributions, trailing 12 months: R$ 2.03072
+# (ex-date 12 Aug 2026: R$ 1.568705805 interest on equity +
+# R$ 0.462016093 dividend, per Vale's 30 Jul 2026 notice)
+# + R$ 3.58177 (ex-date 12 Dec 2025: R$ 1.2441 + R$ 0.7681
+# + R$ 1.5695, per ADVFN/stockanalysis ex-date tables).
+VALE3_DIV_TTM = 5.61249
 
 # Class A volatility band (ASSET_REGISTRY.md section 5): an asset
 # stays in Class A while its 90-day realized volatility, annualized,
@@ -111,6 +149,30 @@ def class_for_vol(vol_90d):
     commodity — not by this band alone.)
     """
     return "A" if vol_90d <= CLASS_A_VOL_MAX else "B"
+
+
+def review_class(prints, current="A"):
+    """Registry class after quarterly 90-day vol prints (oldest first).
+
+    The band test (class_for_vol) decides one print; the breach rule
+    (ASSET_REGISTRY.md section 5) decides the registry class: an
+    asset in A moves to B only after TWO consecutive quarterly prints
+    above the 40% band; one print above keeps it in A on watch. An
+    asset in B moves back to A only after two consecutive prints at
+    or below the band; one print inside is not enough.
+    Returns (cls, status): ("A", "confirmed"), ("A", "watch"),
+    ("B", "reclassified") or ("B", "unchanged").
+    """
+    above = [p > CLASS_A_VOL_MAX for p in prints]
+    if current == "A":
+        if len(above) >= 2 and above[-1] and above[-2]:
+            return ("B", "reclassified")
+        if above and above[-1]:
+            return ("A", "watch")
+        return ("A", "confirmed")
+    if len(above) >= 2 and not above[-1] and not above[-2]:
+        return ("A", "restored")
+    return ("B", "unchanged")
 
 
 if __name__ == "__main__":
@@ -265,7 +327,8 @@ if __name__ == "__main__":
     # --------------------------------------- (g) first-asset deep dives
     print("\n== (g) First-asset deep dives, live 8 Dec 2026 closes "
           "(ASSET_REGISTRY.md sections 5-6) ==")
-    print("SPY US$ 724.36 | AAPL US$ 354.05 | BTC/USD US$ 47,500. "
+    print("SPY US$ 724.36 | AAPL US$ 354.05 | PETR4 R$ 40.59 | "
+          "VALE3 R$ 58.60 | USD/BRL 5.71 | BTC/USD US$ 47,500. "
           "Class A band: 90-day realized vol <= 40%.\n")
     for ticker, price, vol, vol_note in [
             ("mSPY", SPY_LIVE, 0.152, "15.2% ann. over last 252 sessions"),
@@ -283,6 +346,83 @@ if __name__ == "__main__":
             print(f"{ticker}: vol {vol_note} -> Class {cls} (reclassified from A); "
                   f"US$ 10,000 at Class B 210% = {btc_210:.6f} BTC "
                   f"(was {btc_to_lock(10_000.0, 1.80):.6f} BTC at 180%)")
+    # mPETR4: the third launch asset, and the first one whose 90-day
+    # realized vol prints ABOVE the Class A band. The breach rule
+    # (ASSET_REGISTRY.md section 5) needs two consecutive quarterly
+    # prints above 40% to reclassify, so one print keeps it in Class A
+    # on watch — the same position NVDA was in before its move to B.
+    # The dividend-adjusted vol (8 Dec close R$ 41.80 = 40.59 + the
+    # R$ 1.2104 ex-dividend) is 40.48%, still above the band: the
+    # breach is not a dividend artefact.
+    petr4_usd_live = 10_000.0 / USD_BRL_LIVE
+    petr4_shares = 10_000.0 / PETR4_LIVE
+    petr4_btc_180 = btc_to_lock(petr4_usd_live, 1.80)
+    petr4_btc_210 = btc_to_lock(petr4_usd_live, 2.10)
+    petr4_cls, petr4_status = review_class([PETR4_VOL_90D], "A")
+    print(f"mPETR4: R$ 10,000 = {petr4_shares:.4f} shares at R$ {PETR4_LIVE:.2f} "
+          f"= US$ {petr4_usd_live:,.2f} at USD/BRL {USD_BRL_LIVE:.2f}; "
+          f"Class A 180% collateral = {petr4_btc_180:.6f} BTC "
+          f"(Class B 210% would be {petr4_btc_210:.6f} BTC)")
+    print(f"   90-day realized vol {PETR4_VOL_90D*100:.2f}% "
+          f"(div-adjusted {PETR4_VOL_90D_DIV_ADJ*100:.2f}%) -> band test "
+          f"Class {class_for_vol(PETR4_VOL_90D)}, registry Class "
+          f"{petr4_cls} ({petr4_status}); next quarterly review Mar 2027")
+    # PETR4 window: 90-day return -15.60% (R$ 48.09 -> 40.59),
+    # max drawdown -32.05% (52-week high R$ 59.79, 23 Oct 2026, to
+    # the 8 Dec close; the window low is R$ 40.55). Worst single day
+    # -8.53% (27 Oct 2026), best +7.87% (6 Oct 2026).
+    petr4_dd = PETR4_LIVE / 59.79 - 1
+    print(f"   90-day return -15.60%; peak-to-trough 59.79 -> 40.59: "
+          f"{petr4_dd*100:.2f}% (1-year vol 32.68%, inside the band)")
+    # ADR cross-check (ratio 1 ADS = 2 shares, Petrobras IR / 20-F):
+    # PBRA (preferred ADR) US$ 14.59 on 8 Dec implies
+    # 14.59 x 5.71 / 2 = R$ 41.65, +2.62% above the B3 close; PBR
+    # (common ADR) US$ 16.35 implies PETR3 R$ 46.68, +1.61% above
+    # its R$ 45.94 close. Same-day agreement within FX-fix timing,
+    # not a settlement source: the oracle must pin the FX fix and
+    # the divergence tolerance (ASSET_REGISTRY.md section 6.3).
+    print(f"   ADR check: PBRA US$ 14.59 implies R$ {14.59 * USD_BRL_LIVE / 2:.2f} "
+          f"(+2.62% vs B3); PBR US$ 16.35 implies PETR3 R$ "
+          f"{16.35 * USD_BRL_LIVE / 2:.2f} (+1.61% vs R$ 45.94)")
+    # mVALE3: the fourth deep dive, and the first Phase 2 asset
+    # (ASSET_REGISTRY.md section 6.4). Unlike mPETR4 it is inside
+    # the Class A band on every window that matters — 90-day
+    # 31.39%, 1-year 30.17% — so Class A is confirmed with no
+    # watch entry, even though the 90-day window is a -25.84%
+    # slide (R$ 79.02 on 8 Sep to R$ 58.60 on 8 Dec) with a
+    # -30.23% maximum drawdown (R$ 79.10 on 9 Sep to R$ 55.19
+    # on 24 Nov). Worst single day -5.51% (24 Nov, R$ 58.41 ->
+    # 55.19), best +4.01% (26 Oct, R$ 61.90 -> 64.38). No
+    # ex-dividend fell inside the window, so no dividend
+    # adjustment applies to the vol print. A R$ 10,000 mint
+    # locks exactly the same BTC as mPETR4 — 0.066366 BTC at
+    # Class A 180% — because both are R$ 10,000 at the same
+    # USD/BRL 5.71; only the share count differs (170.6485
+    # VALE3 vs 246.3661 PETR4).
+    vale3_usd_live = 10_000.0 / USD_BRL_LIVE
+    vale3_shares = 10_000.0 / VALE3_LIVE
+    vale3_btc_180 = btc_to_lock(vale3_usd_live, 1.80)
+    vale3_btc_210 = btc_to_lock(vale3_usd_live, 2.10)
+    vale3_cls, vale3_status = review_class([VALE3_VOL_90D], "A")
+    print(f"mVALE3: R$ 10,000 = {vale3_shares:.4f} shares at R$ {VALE3_LIVE:.2f} "
+          f"= US$ {vale3_usd_live:,.2f} at USD/BRL {USD_BRL_LIVE:.2f}; "
+          f"Class A 180% collateral = {vale3_btc_180:.6f} BTC "
+          f"(Class B 210% would be {vale3_btc_210:.6f} BTC)")
+    print(f"   90-day realized vol {VALE3_VOL_90D*100:.2f}% "
+          f"(1-year {VALE3_VOL_1Y*100:.2f}%) -> band test "
+          f"Class {class_for_vol(VALE3_VOL_90D)}, registry Class "
+          f"{vale3_cls} ({vale3_status})")
+    vale3_dd = 55.19 / 79.10 - 1
+    print(f"   90-day return -25.84%; peak-to-trough 79.10 -> 55.19: "
+          f"{vale3_dd*100:.2f}% (worst day -5.51% on 24 Nov, "
+          f"best +4.01% on 26 Oct)")
+    # ADR cross-check (ratio 1 ADS = 1 VALE3 share — the ADR
+    # represents one ordinary share, not two as with Petrobras):
+    # VALE (NYSE) US$ 10.21 on 8 Dec implies 10.21 x 5.71 =
+    # R$ 58.30, -0.51% below the B3 close — agreement within
+    # FX-fix timing, tighter than the PETR4 ADR check (+2.62%).
+    print(f"   ADR check: VALE US$ 10.21 implies R$ {10.21 * USD_BRL_LIVE:.2f} "
+          f"(-0.51% vs B3)")
     # NVDA evidence: 52-week high US$ 243.37 (6 Oct 2026) to low
     # US$ 124.50 (20 Nov 2026) is a -48.84% peak-to-trough fall;
     # Gale Finance records a -47.5% maximum drawdown over the same
@@ -295,11 +435,39 @@ if __name__ == "__main__":
     assert abs(btc_to_lock(10_000.0, 1.80) - 0.3789473684) < 1e-9
     assert abs(btc_to_lock(10_000.0, 2.10) - 0.4421052632) < 1e-9
     assert abs(nvda_dd - (-0.4884)) < 1e-3
+    assert abs(10_000.0 / PETR4_LIVE - 246.3661) < 1e-3
+    assert abs(petr4_usd_live - 1_751.31) < 0.01
+    assert abs(petr4_btc_180 - 0.066366) < 1e-6
+    assert abs(petr4_btc_210 - 0.077426) < 1e-6
+    assert abs(petr4_dd - (-0.3211)) < 1e-3
+    assert abs(14.59 * USD_BRL_LIVE / 2 - 41.65) < 0.01  # PBRA-implied PETR4
+    assert abs(16.35 * USD_BRL_LIVE / 2 - 46.68) < 0.01  # PBR-implied PETR3
+    assert class_for_vol(PETR4_VOL_90D) == "B"          # band test: above 40%
+    assert class_for_vol(PETR4_VOL_90D_DIV_ADJ) == "B"  # still above, div-adjusted
+    assert review_class([PETR4_VOL_90D], "A") == ("A", "watch")
+    assert review_class([0.4216, 0.42], "A") == ("B", "reclassified")  # NVDA
+    assert review_class([0.40, 0.41], "A") == ("A", "watch")  # one print above
+    assert review_class([0.41, 0.39], "A") == ("A", "confirmed")  # back inside
+    assert review_class([0.39, 0.38], "B") == ("A", "restored")  # two inside: back to A
+    assert review_class([0.42, 0.39], "B") == ("B", "unchanged")  # one inside: stays B
     assert class_for_vol(0.152) == "A"    # SPY 252-session vol
     assert class_for_vol(0.2465) == "A"   # AAPL 90-day vol
     assert class_for_vol(0.40) == "A"     # exactly on the band: stays A
     assert class_for_vol(0.4216) == "B"   # NVDA 29 Aug 2026 print
     assert class_for_vol(0.533) == "B"    # NVDA 1-year vol
+    # mVALE3: same R$ 10,000 at the same USD/BRL as mPETR4, so the
+    # same BTC at either class — only the share count differs.
+    assert abs(10_000.0 / VALE3_LIVE - 170.6485) < 1e-3
+    assert abs(vale3_usd_live - 1_751.31) < 0.01
+    assert abs(vale3_btc_180 - 0.066366) < 1e-6
+    assert abs(vale3_btc_210 - 0.077426) < 1e-6
+    assert abs(vale3_btc_180 - petr4_btc_180) < 1e-9  # same R$ 10,000
+    assert abs(vale3_dd - (-0.3023)) < 1e-3
+    assert abs(58.60 / 79.02 - 1 - (-0.2584)) < 1e-3  # 90-day return
+    assert abs(10.21 * USD_BRL_LIVE - 58.30) < 0.01  # VALE-implied VALE3
+    assert class_for_vol(VALE3_VOL_90D) == "A"       # 31.39% inside band
+    assert class_for_vol(VALE3_VOL_1Y) == "A"        # 30.17% inside band
+    assert review_class([VALE3_VOL_90D], "A") == ("A", "confirmed")
 
     # --------------------------------------- (h) income: price only
     print("\n== (h) Income: the mirror pays none (WHITEPAPER.md 5.4) ==")
@@ -313,8 +481,43 @@ if __name__ == "__main__":
           f"US$ {spy_drag:.2f}/year, mirror holder gets US$ 0.00")
     print(f"mAAPL: US$ 10,000 = {aapl_shares:.4f} shares; real holder gets "
           f"US$ {aapl_drag:.2f}/year, mirror holder gets US$ 0.00")
+    # mPETR4 is the sharpest case of the rule so far: Petrobras pays
+    # quarterly, R$ 3.92257/share over the trailing 12 months
+    # (9.66% yield at the 8 Dec close). A R$ 10,000 mPETR4 holder
+    # forgoes R$ 966.39 a year — US$ 169.24 at USD/BRL 5.71 — and
+    # receives R$ 0.00 from the mirror. The 8 Dec ex-date alone
+    # (R$ 1.2104/share) is worth R$ 298.19 on the R$ 10,000 position.
+    petr4_drag_brl = petr4_shares * PETR4_DIV_TTM
+    petr4_drag_usd = petr4_drag_brl / USD_BRL_LIVE
+    petr4_exday_brl = petr4_shares * 1.21036
+    print(f"mPETR4: R$ 10,000 = {petr4_shares:.4f} shares; real holder gets "
+          f"R$ {petr4_drag_brl:.2f}/year (US$ {petr4_drag_usd:.2f}), "
+          f"mirror holder gets R$ 0.00")
+    print(f"   the 8 Dec 2026 ex-date alone (R$ 1.2104/share) is "
+          f"R$ {petr4_exday_brl:.2f} on this position")
+    # mVALE3 is the second-sharpest income drag, a hair below
+    # mPETR4: Vale pays semi-annually, R$ 5.61249/share over the
+    # trailing 12 months (9.58% yield at the 8 Dec close). A
+    # R$ 10,000 mVALE3 holder forgoes R$ 957.76 a year — US$ 167.73
+    # at USD/BRL 5.71 — and receives R$ 0.00 from the mirror.
+    # No ex-date fell inside the 90-day vol window (last ex-date
+    # 12 Aug 2026; next not yet announced on 8 Dec), so the
+    # oracle's corporate-action rule has no live VALE3 case yet —
+    # the next ex-date will be its first.
+    vale3_drag_brl = vale3_shares * VALE3_DIV_TTM
+    vale3_drag_usd = vale3_drag_brl / USD_BRL_LIVE
+    print(f"mVALE3: R$ 10,000 = {vale3_shares:.4f} shares; real holder gets "
+          f"R$ {vale3_drag_brl:.2f}/year (US$ {vale3_drag_usd:.2f}), "
+          f"mirror holder gets R$ 0.00")
     assert abs(spy_drag - 104.64) < 0.01
     assert abs(aapl_drag - 30.22) < 0.01
+    assert abs(petr4_drag_brl - 966.39) < 0.01
+    assert abs(petr4_drag_usd - 169.24) < 0.01
+    assert abs(petr4_exday_brl - 298.19) < 0.01
+    assert abs(PETR4_DIV_TTM / PETR4_LIVE - 0.0966) < 1e-3  # 9.66% yield
+    assert abs(vale3_drag_brl - 957.76) < 0.01
+    assert abs(vale3_drag_usd - 167.73) < 0.01
+    assert abs(VALE3_DIV_TTM / VALE3_LIVE - 0.0958) < 1e-3  # 9.58% yield
 
     print("\nAll rows match WHITEPAPER.md sections 3, 5.4, 7, 8, 9 and 10, "
           "and ASSET_REGISTRY.md sections 5-6.")

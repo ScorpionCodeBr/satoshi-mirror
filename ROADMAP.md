@@ -16,6 +16,30 @@
   defined at 40% 90-day realized vol (§5) and mNVDA reclassified
   A → B on measured evidence (§7); `simulate.py` section (g) +
   9 new tests (31 total).
+- mPETR4 deep-dive DONE 9 Dec 2026 (ASSET_REGISTRY.md §6.3): live
+  8 Dec 2026 close R$ 40.59, USD/BRL 5.71, 90-day realized vol
+  41.21% (div-adjusted 40.48%) — the first above-band print, so
+  mPETR4 stays Class A on watch (§8, new) pending the March 2027
+  quarterly review; breach rule implemented as `review_class()` in
+  `simulate.py`; sharpest income drag so far (R$ 966.39/year
+  forgone on R$ 10,000, 9.66% yield); ADR cross-check
+  (PBRA US$ 14.59 implies R$ 41.65, +2.62%) with the FX-fix and
+  tolerance pinned as an oracle requirement; 36 tests passing.
+  All three launch assets are now deep-dived.
+- mVALE3 deep-dive DONE 9 Dec 2026 (ASSET_REGISTRY.md §6.4): live
+  8 Dec 2026 close R$ 58.60, USD/BRL 5.71, 90-day realized vol
+  31.39% (1-year 30.17%, last-21-session 35.58% and rising) — Class
+  A confirmed with no watch entry, the first Brazilian deep dive
+  that needs no breach-rule machinery, even though the window is a
+  −25.84% slide with a −30.23% drawdown (a grind, not a gap);
+  income drag R$ 957.76/year forgone on R$ 10,000 (9.58% yield),
+  second-sharpest after mPETR4; ADR cross-check VALE US$ 10.21
+  implies R$ 58.30, −0.51% (ratio 1:1, not Petrobras's 2:1 — the
+  oracle must pin the ratio per asset); no ex-date fell inside
+  the vol window, so the corporate-action rule has no live VALE3
+  case yet. `simulate.py` sections (g)+(h) extended + 4 new tests
+  (40 total, all passing). Four of the first six Phase 2 assets
+  are now deep-dived; mMSFT and mQQQ remain.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
