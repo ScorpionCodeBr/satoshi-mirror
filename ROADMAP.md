@@ -2,11 +2,11 @@
 
 ## Phase 0 — Spec + simulation (now)
 
-- Manifesto, whitepaper (EN + PT), architecture, asset registry,
+- Manifesto, whitepaper (American English only), architecture, asset registry,
   oracle spec, quantum wrap spec, risks, roadmap.
 - `simulate.py`: collateral survival table + mint examples + cost
   comparison + insurance fund + AMM swaps + perpetual margin math.
-  `tests/test_simulate.py`: 22 unit tests. No funds, no testnet.
+  `tests/test_simulate.py`: 31 unit tests. No funds, no testnet.
 
 ## Phase 1 — qBTC wrap prototype on Signet
 
@@ -15,7 +15,7 @@
   volatilities and per-asset oracle-diversity reviews; Class A band
   defined at 40% 90-day realized vol (§5) and mNVDA reclassified
   A → B on measured evidence (§7); `simulate.py` section (g) +
-  7 new tests (29 total).
+  9 new tests (31 total).
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
@@ -25,6 +25,7 @@
   with the PQC authorisation verified.
 - Open decision to settle in this phase: the emergency-pause trigger
   policy (who attests a "credibly demonstrated" quantum computer).
+- L1 backing-gap research (QUANTUM_WRAP_SPEC.md §5.1): P2WSH vault prototype (key hidden until spend) and BitVM2 PQC-gated vault study — the Taproot vault exposes its aggregate key at lock time, so the PQC rollup does not protect the backing.
 
 ## Phase 2 — Threshold oracle + Mirror Chain testnet
 

@@ -43,8 +43,10 @@ mASSET tokens (on the Mirror Chain)
   1.00% of liquidated notional.
 - One vault family per asset. Vaults are independent: a crash in
   mNVDA does not touch a mPETR4 vault.
-- Fresh Taproot address per lock; public keys never exposed until
-  spend (quantum hygiene, see QUANTUM_WRAP_SPEC.md).
+- Fresh Taproot address per lock; one compromised key compromises one
+  vault, not all of them (blast-radius control, not hiding — a Taproot
+  vault's aggregate key is public from lock time; see the L1 backing
+  gap, QUANTUM_WRAP_SPEC.md §5.1).
 
 ### 2. qBTC wrap
 

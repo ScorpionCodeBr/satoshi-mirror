@@ -91,12 +91,14 @@ Bitcoin is locked on L1 in a Taproot MuSig2 vault and minted 1:1 as
 every 10 minutes, fees under US$ 0.01). Quantum resistance is hybrid
 and honestly scoped: ML-DSA-65 (NIST FIPS 204) for all wrap-mint/burn
 authorisations, ML-KEM-1024 (FIPS 203) for key exchange, SPHINCS+ for
-long-term vault keys, a fresh address per lock (public keys never
-exposed until spend), a published key-rotation schedule, and an
+long-term vault keys, a fresh address per lock (which limits a break
+to one vault — a Taproot vault's aggregate key is public from lock
+time, so this hides nothing; see QUANTUM_WRAP_SPEC.md §5.1), a
+published key-rotation schedule, and an
 emergency pause if a cryptographically relevant quantum computer is
 credibly demonstrated. PQC lives on the rollup and the authorisation
 layer, not in every L1 spend — full migration to PQC L1 addresses only
-when Bitcoin itself adopts them. See [QUANTUM_WRAP_SPEC.md](QUANTUM_WRAP_SPEC.md).
+when Bitcoin itself adopts them. The wrap is quantum-resistant; the L1 backing is not. See [QUANTUM_WRAP_SPEC.md](QUANTUM_WRAP_SPEC.md).
 
 ## Advantages, in short
 
@@ -157,7 +159,7 @@ covering a gap to CR 95% exactly on a US$ 1M supply, and the AMM swap
 | [ROADMAP.md](ROADMAP.md) | Phases 0–5 and hard gates |
 | [README.md](README.md) | This file |
 | [simulate.py](simulate.py) | Collateral + mint + cost simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (29 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (31 tests) |
 | [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md) | Bite-size issues for contributors |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |

@@ -278,10 +278,13 @@ system. The rules:
   of the same bitcoin from the L1 vault. Mint and burn are the only
   two crossings, and both require the vault authorisations in §4.3.
 - **Fresh address per lock.** Every lock uses a fresh Taproot address,
-  and public keys are never exposed until spend. This is not hygiene
-  theatre: it is the first line of quantum defense (§4.3), because a
-  quantum attacker who has never seen a public key cannot derive the
-  private key from it.
+  so one compromised key compromises one vault, not all of them. But
+  the claim this bullet used to carry — 'public keys are never
+  exposed until spend' — is wrong for Taproot and is struck here:
+  the vault's aggregate public key is committed on-chain at lock
+  time, and a quantum attacker who sees it can derive the private
+  key from it (§4.3, QUANTUM_WRAP_SPEC.md §5.1). Fresh addresses
+  limit the blast radius; they do not hide the key.
 
 ### 4.3 Quantum resistance: hybrid signatures, honestly scoped
 
@@ -292,7 +295,7 @@ plainly where each layer lives:
 
 | Layer | Mechanism | Where it lives |
 |---|---|---|
-| Address hygiene | Fresh address per lock; public keys never exposed until spend | L1 vaults, from day one |
+| Address hygiene | Fresh address per lock; limits a break to one vault — but a Taproot vault's aggregate key is public at lock time, so this is blast-radius control, not hiding | L1 vaults, from day one |
 | Wrap / burn authorisation | **ML-DSA-65** (Dilithium, NIST FIPS 204) hybrid-signed with Schnorr: every mint and burn needs both a Schnorr and an ML-DSA-65 signature | Rollup + vault authorisation layer |
 | Key exchange | **ML-KEM-1024** (NIST FIPS 203) for oracle and operator key exchange | Oracle set, rollup operators |
 | Long-term vault keys | **SPHINCS+** (hash-based, NIST FIPS 205) for the vault's long-term authorization keys | L1 vault authorisation |
@@ -304,8 +307,10 @@ adds signature size (~3.3 kB for ML-DSA-65) and verification cost, so
 it lives on the rollup and the vault authorisation layer, not in every
 L1 spend.** Bitcoin L1 itself still verifies ECDSA/Schnorr, and a
 fully post-quantum L1 spend is impossible until Bitcoin itself adopts
-post-quantum addresses. What the design buys today is: (a) no public
-key is ever exposed before it must be, (b) the *authorization* to move
+post-quantum addresses. What the design buys today is: (a) a break of one vault's key does
+not break the others (fresh addresses), but the Taproot aggregate
+key is public from lock time — the L1 backing gap, below, (b) the
+*authorization* to move
 wrapped bitcoin requires a quantum-resistant signature, so a quantum
 attacker who breaks Schnorr still cannot mint or burn qBTC, and
 (c) a migration path — when Bitcoin adopts PQC addresses, the vaults
@@ -313,6 +318,27 @@ migrate to them, and the SPHINCS+ long-term keys are already in place.
 "Quantum-resistant wrapping" means the wrap layer is quantum-resistant;
 it does not claim Bitcoin L1 is. Any document that claims otherwise is
 selling something.
+
+**The L1 backing gap (found 8 December 2026, by Álesson).** The
+layers above protect the rollup and the authorisation to move qBTC.
+They do not protect the bitcoin backing it. The L1 vault is a
+Taproot MuSig2 output: its aggregate public key is visible
+on-chain from the moment the lock is created. A cryptographically
+relevant quantum computer derives the vault's private key from
+that public key (Shor's algorithm) and spends the vault directly,
+bypassing the rollup entirely — the PQC signatures are never even
+consulted. The qBTC would keep existing on the rollup, unbacked.
+The 5% insurance fund cannot cover a total loss of backing, and
+the emergency pause only stops new minting; it cannot un-steal
+bitcoin already locked. Mitigations under research (Phase 1):
+P2WSH vaults, which hide the public key behind a hash until spend
+(at the cost of Taproot's privacy and aggregation, and still facing
+a race in the mempool at spend time); a BitVM2 PQC-gated vault, in
+which an L1 spend must present a valid ML-DSA signature verified
+through BitVM challenge-response; and, as the real fix, a Bitcoin
+soft fork adopting post-quantum addresses. Until one of those
+lands, 'quantum-resistant wrapped BTC' describes the wrap, not
+the backing — and this paper will not claim otherwise.
 
 ### 4.4 Why a dedicated chain, not an existing L2?
 
@@ -430,33 +456,47 @@ What the oracle still tracks, and what it does:
   lists, its value is not distributed — the mirror tracks the
   ex-spin-off price only.
 
-### 5.5 A possible income mechanism — researched, not promised
+### 5.5 The income mechanism that does not work here — checked and retired
 
-There is one known way to pay income on a synthetic, and it is
-borrowed from traditional finance: the CFD model. In a contract
-for difference, a long holder receives a dividend adjustment on the
-ex-date, and the short side pays it. Ported to the Mirror, that
-would mean: at each ex-date, long holders are credited in qBTC and
-inverse minters and hedge providers — the short side of the
-system — are debited the same amount. No money is created; the
-adjustment is a transfer, funded by the counterparty.
+Álesson challenged the CFD idea, and on checking it he is right —
+for this design. The textbook case for it runs like this: when a
+stock goes ex-dividend, its price falls by roughly the dividend, so
+a true short gains from the fall exactly what the dividend costs
+them, and charging the short is neutral, not a disadvantage. That
+reasoning is correct for a true short. It does not apply to the
+Mirror's counterparty as this paper defined it.
 
-It is not in v0.1, and this paper does not promise it, for three
-reasons. First, it needs a deep short side: if there are no shorts
-in size on the ex-date, there is nobody to fund the credit, and an
-adjustment minted from nothing would be unbacked issuance — the
-one thing the collateral tiers exist to prevent. Any future version
-would have to cap the credit at the short side's available
-collateral and defer the rest, never print it. Second, the
-withholding-tax treatment of a synthetic dividend is unresolved in
-every jurisdiction that matters, including Brazil and the US.
-Third, it changes the oracle's job from reporting prices to
-adjudicating cash — a larger trust surface. The alternative of
-tracking a total-return index instead of the price has the same
-funding problem in different clothes, plus the synthetic price
-would no longer match the quoted price. The mechanism is recorded
-here as an open decision (§14.8), not as a feature. Until it is
-decided and built, §5.4 is the rule: price only.
+Take AAPL at US$100, dividend US$2, price falling to US$98 on the
+ex-date. A true short holding −10 shares gains US$20 from the fall
+and pays US$20 of dividend — net zero from the event. A hedge
+provider gains US$0 from the fall, because their payoff is tied to
+bitcoin, not to AAPL — charging them US$20 is a pure loss of
+US$20. The collateral pool is no better: its 'gain' from the fall
+is only debt relief that mirrors the long holder's token loss, not
+a realizable profit, so paying the dividend out of it is also a
+pure loss. In both cases the counterparty bet only on the face
+value of the asset, and the imposed payment is an initial
+disadvantage — exactly as Álesson put it.
+
+The only leg to which the CFD logic genuinely applies is the
+inverse minters, who are true shorts and do capture the drop. But
+a transfer between matched long and short legs can only pay what
+the smaller leg holds: if long open interest exceeds short open
+interest — the normal case — the shorts cannot fund all longs'
+dividends, and the remainder has no funder at all. Minting the
+remainder from nothing would be unbacked issuance.
+
+So the mechanism is retired as a general solution. It is not a
+Phase 3 option waiting for a decision; it is a design that fails
+its own fairness test in this system, and §14.8 records it that
+way. The price-only rule of §5.4 is not a placeholder until income
+is built — it is the rule, because in this design there is no party
+that can fairly be made to pay the income. A dividend can only be
+paid by someone who received it, or who gained from the price drop
+that mirrors it, and in the Mirror neither party exists in the
+required form. The withholding-tax problem and the
+oracle-adjudication problem still stand, but they are no longer
+the deciding reasons — fairness is.
 
 ## 6. Asset listing and the registry
 
@@ -758,7 +798,7 @@ contact with a real market yet.
 | BTC crash + asset spike gap (CR < 100%) | Low–medium | Tiered CRs, partial liquidation, 5% insurance fund, pro-rata haircut as last resort |
 | A price source dies / goes stale (B3 after-hours, thin FII) | Medium | 2+ sources per asset, 5-min TWAP, delisting review, fix-based settlement |
 | Wrong split mirrored; ex-date price drop misread as a crash | Medium | Public corporate-action source required at listing; splits adjusted by ratio; ex-dates published with the price feed; challenge period |
-| Income drag: dividends, rents and coupons not paid (§5.4) | Certain | Long-term holders forgo the asset's yield (~1% a year on SPY); stated in §5.4/§5.5, not hidden; CFD-style adjustment is an open decision (§14.8) |
+| Income drag: dividends, rents and coupons not paid (§5.4) | Certain | Long-term holders forgo the asset's yield (~1% a year on SPY); stated in §5.4/§5.5, not hidden; CFD-style adjustment retired as a general solution (§5.5/§14.8) |
 | qBTC / Mirror Chain bug, sequencer censorship | Medium | Rollup holds no BTC; forced exit to L1 in 7 days; 2 audits before real BTC |
 | PQC migration risk (ML-DSA-65 key compromise, Bitcoin never adopts PQC) | Low–medium | Hybrid signatures, key rotation, emergency pause; honest scope in §4.3 |
 | Thin AMM pool for a new asset | Medium at launch | Mint/redeem backstop always available; pools launch in liquidity order |
@@ -813,11 +853,19 @@ public post-mortem.
    invite contributors. The same pattern fits here, with phased caps
    and audits before any real BTC.
 8. **Income on synthetics (§5.5):** price-only in v0.1 — no
-   dividends, rents or coupons. Whether to build the CFD-style
-   adjustment in Phase 3 (longs credited at ex-date, funded by the
-   short side, capped at the short side's available collateral), with
-   its unresolved withholding-tax treatment. Needs Álesson's
-   decision; until then §5.4 stands.
+   dividends, rents or coupons — and the CFD-style adjustment is
+   retired as a general solution, not pending a decision: charging
+   the dividend to the counterparty is an initial disadvantage,
+   because the counterparty (hedge provider, collateral pool) bets
+   only on face value and captures none of the ex-date price drop;
+   only matched inverse-short legs can fairly fund it, capped at
+   the smaller leg. §5.4 stands.
+9. **L1 quantum backing gap (§4.3, QUANTUM_WRAP_SPEC.md §5.1):**
+   the Taproot vault exposes its aggregate key at lock time, so a
+   CRQC steals the backing directly and the PQC rollup does not
+   protect it. Phase 1 research: P2WSH vault prototype (key hidden
+   until spend) and BitVM2 PQC-gated vault study. The real fix is a
+   Bitcoin PQC soft fork.
 
 ---
 
@@ -836,7 +884,7 @@ Shortfall at CR = (1 - CR) * supply   (when CR < 1)
 Perp margin = notional * CR_target / leverage
 Perp liquidation level = notional * CR_liquidation / leverage
 Listing bond = 0.01 BTC (slashed on spam/fraud)
-Income paid to mirror holders = 0 (price only, §5.4; CFD-style adjustment is §14.8, not a feature)
+Income paid to mirror holders = 0 (price only, §5.4; CFD-style adjustment retired as a general solution, §5.5/§14.8)
 Circuit breaker: halt mint/trade if |price move| > 10% in 5 min
   without a second source, or oracle disagreement > 1%
 ```

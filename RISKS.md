@@ -30,7 +30,8 @@ a real market yet.
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
 | Wrong split mirrored; ex-date price drop misread as a crash | Medium | Medium | Public corporate-action source required at listing; splits adjusted by ratio; ex-dates published with the price feed; 7-of-11 threshold on action reports |
-| Income drag: dividends, rents and coupons not paid (§5.4) | Certain | Medium over years | Stated in WHITEPAPER.md §5.4/§5.5, not hidden; CFD-style adjustment is an open decision, not a promise |
+| Income drag: dividends, rents and coupons not paid (§5.4) | Certain | Medium over years | Stated in WHITEPAPER.md §5.4/§5.5, not hidden; CFD-style adjustment retired as a general solution (WHITEPAPER.md §5.5), not a promise |
+| CRQC breaks secp256k1 — L1 vault bitcoin stolen despite the PQC rollup | Low | Critical | Taproot vault exposes its aggregate key at lock time; a direct L1 spend never consults the rollup's PQC signatures. Mitigations under research: P2WSH vaults (key hidden until spend), BitVM2 PQC-gated vault, emergency pause (stops new minting only). Insurance fund cannot cover a total loss of backing. Long-term fix: a Bitcoin PQC soft fork. |
 | Spin-off with no listed mirror | Medium | Low–medium | No value is distributed — the mirror tracks the ex-spin-off price only; spin-off treated as a new asset proposal |
 
 ## 4. Technical risks
