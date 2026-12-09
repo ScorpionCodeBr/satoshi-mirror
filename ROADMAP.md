@@ -73,6 +73,21 @@
   ex-date. `simulate.py` sections (g)+(h) extended + 6 new
   tests (54 total, all passing). Seven of the first twelve are
   now deep-dived; mITUB4 is next.
+- mITUB4 deep-dive DONE 9 Dec 2026 (ASSET_REGISTRY.md §6.8):
+  live 8 Dec 2026 close R$ 39.14, 90-day realized vol 46.20%
+  (dividend-adjusted 46.17%, 1-year 32.69%) — the second
+  above-band print and the highest 90-day print in the registry,
+  so mITUB4 joins mPETR4 on the watch list (§8); the breach is
+  driven by the October election round-trip (+10.37% on 5 Oct,
+  −13.66% on 26 Oct, the largest single-day fall in the
+  registry), not by distributions — the monthly JCP is ~0.045%
+  of the price, so the adjustment moves the print by 0.03 points
+  only; income drag R$ 737.18/year forgone on R$ 10,000 (7.37%
+  yield, dominated by the Dec 2025 extraordinary dividend —
+  recurring yield ~1.96%); ADR cross-check ITUB US$ 6.80 implies
+  R$ 38.83, −0.80% (ratio 1:1). `simulate.py` sections (g)+(h)
+  extended + 6 new tests (60 total, all passing). Eight of the
+  first twelve are now deep-dived; mBOVA11 is next.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

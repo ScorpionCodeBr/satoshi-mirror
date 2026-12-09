@@ -81,6 +81,21 @@ last-21-session 24.08%. Every window is inside the 40% band,
 yet mMXRF11 stays Class B on structural grounds — the first
 asset whose class the band does not decide (see
 ASSET_REGISTRY.md sections 5 and 6.7).
+ITUB4 R$ 39.14 (B3, 8 Dec 2026 close; stockanalysis prints
+R$ 39.03 for the same session — a different last trade, not the
+official close, the same pattern as mVALE3). 90-day realized
+volatility 46.20% computed here from Finnhub daily closes
+9 Sep-8 Dec 2026 (62 closes; base close 8 Sep R$ 42.43; daily
+log-return standard deviation 2.91% x sqrt(252)) — the
+dividend-adjusted figure, adding the three monthly JCPs inside
+the window back to closes on/after their ex-dates (R$ 0.01765
+gross ex 1 Oct, 3 Nov and 1 Dec 2026), is 46.17%: the breach is
+not a dividend artefact, the adjustment moves the print by 0.03
+points only. 1-year realized vol 32.69%, last-21-session
+35.12%. The 90-day print is above the 40% band, so mITUB4 is
+the second asset on the watch list (see ASSET_REGISTRY.md
+sections 6.8 and 8) — and the highest 90-day print in the
+registry, above NVDA's 42.16%.
 """
 
 # ---------------------------------------------------------------- rates
@@ -183,6 +198,30 @@ MXRF11_DIST_TTM = 1.185
 # registry says "B". The quarterly vol review cannot move it to
 # A on vol alone (ASSET_REGISTRY.md section 5).
 MXRF11_CLASS = "B"
+
+# Live close for the mITUB4 deep dive (section (g)), 8 Dec 2026.
+ITUB4_LIVE = 39.14
+# ITUB4 90-day realized volatility, annualized, 9 Sep-8 Dec 2026
+# (Finnhub daily closes, 62 closes; base close 8 Sep R$ 42.43;
+# the 8 Dec close is the B3 official close — the Finnhub series
+# ends 7 Dec — and the daily log-return standard deviation is
+# 2.91% x sqrt(252)), the dividend-adjusted figure (the three
+# monthly JCPs inside the window — R$ 0.01765 gross ex 1 Oct,
+# 3 Nov and 1 Dec 2026 — added back to closes on/after their
+# ex-dates), 1-year realized volatility (251 Finnhub closes,
+# 26 Nov 2025-7 Dec 2026), and last-21-session realized vol.
+ITUB4_VOL_90D = 0.4620
+ITUB4_VOL_90D_DIV_ADJ = 0.4617
+ITUB4_VOL_1Y = 0.3269
+ITUB4_VOL_21D = 0.3512
+# ITUB4 distributions, trailing 12 months (stockanalysis ex-date
+# table, listed amounts summed): R$ 2.11894 extraordinary
+# dividend (ex-date 10 Dec 2025) + R$ 0.28783 JCP (ex-date
+# 20 Mar 2026) + R$ 0.29855 JCP (ex-date 19 Jun 2026) + 12 x
+# R$ 0.015 monthly JCP (net; gross R$ 0.01765) = R$ 2.88532.
+# The extraordinary dividend is 73% of the total, so the 7.37%
+# yield is not the run-rate: ex-extraordinary the yield is 1.96%.
+ITUB4_DIV_TTM = 2.88532
 
 # Class A volatility band (ASSET_REGISTRY.md section 5): an asset
 # stays in Class A while its 90-day realized volatility, annualized,
@@ -417,7 +456,8 @@ if __name__ == "__main__":
           "(ASSET_REGISTRY.md sections 5-6) ==")
     print("SPY US$ 724.36 | AAPL US$ 354.05 | PETR4 R$ 40.59 | "
           "VALE3 R$ 58.60 | MSFT US$ 476.88 | QQQ US$ 649.73 | "
-          "MXRF11 R$ 8.73 | USD/BRL 5.71 | BTC/USD US$ 47,500. "
+          "MXRF11 R$ 8.73 | ITUB4 R$ 39.14 | USD/BRL 5.71 | "
+          "BTC/USD US$ 47,500. "
           "Class A band: 90-day realized vol <= 40%.\n")
     for ticker, price, vol, vol_note in [
             ("mSPY", SPY_LIVE, 0.152, "15.2% ann. over last 252 sessions"),
@@ -632,6 +672,55 @@ if __name__ == "__main__":
     print(f"   P/VP {8.73 / 9.16:.2f} (VP R$ 9.16, Oct 2026 informe); "
           f"market cap R$ {567_206_273 * MXRF11_LIVE / 1e9:.2f}bn on "
           f"567,206,273 shares; 1,617,116 cotistas (Oct 2026)")
+    # mITUB4: the eighth deep dive, and the second asset whose
+    # 90-day realized vol prints ABOVE the Class A band
+    # (ASSET_REGISTRY.md section 6.8). The print is 46.20% —
+    # the highest 90-day print in the registry, above NVDA's
+    # 42.16% — and the dividend-adjusted figure is 46.17%, so
+    # the breach is not a dividend artefact: the monthly JCP is
+    # ~0.045% of the price, and adding the three JCPs inside the
+    # window back moves the print by 0.03 points only. The
+    # breach rule needs two consecutive quarterly prints above
+    # 40% to reclassify, so one print keeps it in Class A on
+    # watch — the same position mPETR4 is in. The longer windows
+    # are inside the band — 1-year 32.69%, last-21-session
+    # 35.12% — and the window is dominated by one event: the
+    # October election round-trip, +10.37% on 5 Oct (R$ 44.83
+    # -> 49.48) and -13.66% on 26 Oct (R$ 48.30 -> 41.70), a
+    # -23.74% maximum drawdown (R$ 50.47 on 9 Oct to R$ 38.49
+    # on 3 Nov). A R$ 10,000 mint locks exactly the same BTC as
+    # mPETR4, mVALE3 and mMXRF11 at Class A — 0.066366 BTC —
+    # because all four are R$ 10,000 at the same USD/BRL 5.71.
+    itub4_usd_live = 10_000.0 / USD_BRL_LIVE
+    itub4_shares = 10_000.0 / ITUB4_LIVE
+    itub4_btc_180 = btc_to_lock(itub4_usd_live, 1.80)
+    itub4_btc_210 = btc_to_lock(itub4_usd_live, 2.10)
+    itub4_cls, itub4_status = review_class([ITUB4_VOL_90D], "A")
+    print(f"mITUB4: R$ 10,000 = {itub4_shares:.4f} shares at R$ {ITUB4_LIVE:.2f} "
+          f"= US$ {itub4_usd_live:,.2f} at USD/BRL {USD_BRL_LIVE:.2f}; "
+          f"Class A 180% collateral = {itub4_btc_180:.6f} BTC "
+          f"(Class B 210% would be {itub4_btc_210:.6f} BTC)")
+    print(f"   90-day realized vol {ITUB4_VOL_90D*100:.2f}% "
+          f"(div-adjusted {ITUB4_VOL_90D_DIV_ADJ*100:.2f}%, 1-year "
+          f"{ITUB4_VOL_1Y*100:.2f}%, 21-session {ITUB4_VOL_21D*100:.2f}%) "
+          f"-> band test Class {class_for_vol(ITUB4_VOL_90D)}, "
+          f"registry Class {itub4_cls} ({itub4_status}); next quarterly "
+          f"review Mar 2027")
+    itub4_dd = 38.49 / 50.47 - 1
+    print(f"   90-day return -7.75%; peak-to-trough 50.47 -> 38.49: "
+          f"{itub4_dd*100:.2f}% (worst day -13.66% on 26 Oct, "
+          f"best +10.37% on 5 Oct)")
+    # ADR cross-check (ratio 1 ADS = 1 ITUB4 preferred share —
+    # one ADS stands for one preferred share, per the 20-F and
+    # the depositary terms): ITUB (NYSE) US$ 6.80 on 8 Dec
+    # implies 6.80 x 5.71 = R$ 38.83, -0.80% below the B3 close
+    # — tighter than the PETR4 ADR check (+2.62%) and the second-
+    # tightest Brazilian ADR check after VALE3 (-0.51%). The ADR
+    # fell further than the B3 share on 26 Oct (-20.37% to
+    # US$ 7.70, against -13.66% in reais) because the real fell
+    # with the share that day.
+    print(f"   ADR check: ITUB US$ 6.80 implies R$ {6.80 * USD_BRL_LIVE:.2f} "
+          f"(-0.80% vs B3)")
     # NVDA evidence: 52-week high US$ 243.37 (6 Oct 2026) to low
     # US$ 124.50 (20 Nov 2026) is a -48.84% peak-to-trough fall;
     # Gale Finance records a -47.5% maximum drawdown over the same
@@ -727,6 +816,24 @@ if __name__ == "__main__":
     # vol review cannot move it to A on vol alone.
     assert abs(8.73 / 9.16 - 0.95) < 0.01  # P/VP 0.95 at the 8 Dec close
     assert abs(567_206_273 * MXRF11_LIVE / 1e9 - 4.95) < 0.01  # market cap
+    # mITUB4: the same R$ 10,000 at the same USD/BRL as mPETR4,
+    # mVALE3 and mMXRF11, so the same BTC at either class — only
+    # the share count differs (255.4931 ITUB4 vs 246.3661 PETR4).
+    assert abs(10_000.0 / ITUB4_LIVE - 255.4931) < 1e-3
+    assert abs(itub4_usd_live - 1_751.31) < 0.01
+    assert abs(itub4_btc_180 - 0.066366) < 1e-6
+    assert abs(itub4_btc_210 - 0.077426) < 1e-6
+    assert abs(itub4_btc_180 - petr4_btc_180) < 1e-9  # same R$ 10,000
+    assert abs(itub4_dd - (-0.2374)) < 1e-3
+    assert abs(39.14 / 42.43 - 1 - (-0.0775)) < 1e-3  # 90-day return
+    assert abs(41.70 / 48.30 - 1 - (-0.1366)) < 1e-3  # worst day, 26 Oct
+    assert abs(49.48 / 44.83 - 1 - 0.1037) < 1e-3     # best day, 5 Oct
+    assert abs(6.80 * USD_BRL_LIVE - 38.83) < 0.01  # ITUB-implied ITUB4
+    assert class_for_vol(ITUB4_VOL_90D) == "B"       # 46.20% above band
+    assert class_for_vol(ITUB4_VOL_90D_DIV_ADJ) == "B"  # 46.17% div-adjusted
+    assert class_for_vol(ITUB4_VOL_1Y) == "A"        # 32.69% inside band
+    assert class_for_vol(ITUB4_VOL_21D) == "A"       # 35.12% inside band
+    assert review_class([ITUB4_VOL_90D], "A") == ("A", "watch")
 
     # --------------------------------------- (h) income: price only
     print("\n== (h) Income: the mirror pays none (WHITEPAPER.md 5.4) ==")
@@ -811,6 +918,25 @@ if __name__ == "__main__":
           f"mirror holder gets R$ 0.00")
     print(f"   the Dec 2026 distribution alone (R$ 0.095/share) is "
           f"R$ {mxrf11_dec_brl:.2f} on this position")
+    # mITUB4 is the fourth income-drag case in reais, and the
+    # one whose headline yield most overstates the run-rate:
+    # Itaú distributes monthly JCP (R$ 0.01765 gross, R$ 0.015
+    # net a share) plus larger semiannual JCPs, and in December
+    # 2025 it paid an extraordinary dividend of R$ 2.11894 a
+    # share — 73% of the R$ 2.88532 trailing-12-month total. A
+    # R$ 10,000 mITUB4 holder forgoes R$ 737.18 a year — US$
+    # 129.10 at USD/BRL 5.71, or R$ 61.43 a month — and receives
+    # R$ 0.00 from the mirror. Ex-extraordinary the drag is
+    # R$ 195.80 a year on the same position (1.96% yield), so
+    # the March 2027 review will show a much smaller drag once
+    # the extraordinary dividend rolls out of the trailing
+    # 12 months. Next ex-date: 4 Jan 2027 (R$ 0.01818 gross,
+    # record 30 Dec 2026, payable 1 Feb 2027).
+    itub4_drag_brl = itub4_shares * ITUB4_DIV_TTM
+    itub4_drag_usd = itub4_drag_brl / USD_BRL_LIVE
+    print(f"mITUB4: R$ 10,000 = {itub4_shares:.4f} shares; real holder gets "
+          f"R$ {itub4_drag_brl:.2f}/year (US$ {itub4_drag_usd:.2f}), "
+          f"mirror holder gets R$ 0.00")
     assert abs(spy_drag - 104.64) < 0.01
     assert abs(aapl_drag - 30.22) < 0.01
     assert abs(petr4_drag_brl - 966.39) < 0.01
@@ -834,6 +960,15 @@ if __name__ == "__main__":
     assert abs(MXRF11_DIST_TTM / MXRF11_LIVE - 0.1357) < 1e-3  # 13.57% yield
     assert abs(MXRF11_VOL_90D - MXRF11_VOL_90D_DIST_ADJ - 0.0159) < 1e-3
     # 1.59 pts: the largest distribution-adjustment gap in the registry.
+    assert abs(ITUB4_DIV_TTM - (2.11894 + 0.28783 + 0.29855 + 12 * 0.015)) < 1e-9
+    assert abs(itub4_drag_brl - 737.18) < 0.01
+    assert abs(itub4_drag_usd - 129.10) < 0.01
+    assert abs(itub4_drag_brl / 12 - 61.43) < 0.01
+    assert abs(ITUB4_DIV_TTM / ITUB4_LIVE - 0.0737) < 1e-3  # 7.37% yield
+    assert abs((ITUB4_DIV_TTM - 2.11894) / ITUB4_LIVE - 0.0196) < 1e-3  # 1.96% run-rate
+    assert abs(ITUB4_VOL_90D - ITUB4_VOL_90D_DIV_ADJ - 0.0003) < 1e-3
+    # 0.03 pts: the smallest distribution-adjustment gap in the registry —
+    # the monthly JCP is ~0.045% of the price (MXRF11's gap is 1.59 pts).
 
     print("\nAll rows match WHITEPAPER.md sections 3, 5.4, 7, 8, 9 and 10, "
           "and ASSET_REGISTRY.md sections 5-6.")

@@ -152,14 +152,14 @@ covering a gap to CR 95% exactly on a US$ 1M supply, and the AMM swap
 | [MANIFESTO.md](MANIFESTO.md) | Why this exists, in plain language |
 | [WHITEPAPER.md](WHITEPAPER.md) | Full design, American English |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Vaults, oracle, rollup, qBTC, DEX |
-| [ASSET_REGISTRY.md](ASSET_REGISTRY.md) | First 12 assets + proposal template + volatility bands + mSPY/mAAPL/mPETR4/mVALE3/mMSFT/mQQQ/mMXRF11 deep dives (8–9 Dec 2026) + watch list |
+| [ASSET_REGISTRY.md](ASSET_REGISTRY.md) | First 12 assets + proposal template + volatility bands + mSPY/mAAPL/mPETR4/mVALE3/mMSFT/mQQQ/mMXRF11/mITUB4 deep dives (8–9 Dec 2026) + watch list |
 | [ORACLE_SPEC.md](ORACLE_SPEC.md) | Oracle set, TWAPs, fixes, circuit breaker |
 | [QUANTUM_WRAP_SPEC.md](QUANTUM_WRAP_SPEC.md) | qBTC wrap + post-quantum design |
 | [RISKS.md](RISKS.md) | Full risk register |
 | [ROADMAP.md](ROADMAP.md) | Phases 0–5 and hard gates |
 | [README.md](README.md) | This file |
 | [simulate.py](simulate.py) | Collateral + mint + cost simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (54 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (60 tests) |
 | [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md) | Bite-size issues for contributors |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |

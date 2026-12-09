@@ -18,6 +18,12 @@ from simulate import (  # noqa: E402
     CLASS_A_VOL_MAX,
     CLASSES,
     INSURANCE_TARGET,
+    ITUB4_DIV_TTM,
+    ITUB4_LIVE,
+    ITUB4_VOL_1Y,
+    ITUB4_VOL_21D,
+    ITUB4_VOL_90D,
+    ITUB4_VOL_90D_DIV_ADJ,
     MINT_FEE,
     MSFT_DIV_TTM,
     MSFT_LIVE,
@@ -427,6 +433,80 @@ class TestDeepDives(unittest.TestCase):
         self.assertAlmostEqual(567_206_273 * MXRF11_LIVE / 1e9, 4.95,
                                places=2)
 
+    def test_itub4_live_close_and_mint(self):
+        self.assertEqual(ITUB4_LIVE, 39.14)
+        # R$ 10,000 = 255.4931 shares = US$ 1,751.31 at USD/BRL 5.71 —
+        # the same BTC as mPETR4, mVALE3 and mMXRF11 at Class A,
+        # because all four are R$ 10,000 at the same FX; only the
+        # share count differs.
+        self.assertAlmostEqual(10_000.0 / ITUB4_LIVE, 255.4931, places=4)
+        self.assertAlmostEqual(10_000.0 / USD_BRL_LIVE, 1_751.31, places=2)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 1.80),
+                               0.066366, places=6)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 2.10),
+                               0.077426, places=6)
+
+    def test_itub4_vol_above_band_first_print_watch(self):
+        # 90-day 46.20% (Finnhub closes 9 Sep-8 Dec 2026, 62 closes;
+        # base close 8 Sep R$ 42.43), dividend-adjusted 46.17%
+        # (three monthly JCPs inside the window added back),
+        # 1-year 32.69%, 21-session 35.12%: above the 40% band on
+        # the 90-day print only — the second above-band print in
+        # the registry, and the highest 90-day print of all eight
+        # deep dives (above NVDA's 42.16%).
+        self.assertEqual(ITUB4_VOL_90D, 0.4620)
+        self.assertEqual(ITUB4_VOL_90D_DIV_ADJ, 0.4617)
+        self.assertEqual(ITUB4_VOL_1Y, 0.3269)
+        self.assertEqual(ITUB4_VOL_21D, 0.3512)
+        self.assertEqual(class_for_vol(ITUB4_VOL_90D), "B")
+        self.assertEqual(class_for_vol(ITUB4_VOL_90D_DIV_ADJ), "B")
+        self.assertEqual(class_for_vol(ITUB4_VOL_1Y), "A")
+        self.assertEqual(class_for_vol(ITUB4_VOL_21D), "A")
+        # One print above the band: stays Class A on watch, the
+        # same position mPETR4 is in (ASSET_REGISTRY.md section 8).
+        self.assertEqual(review_class([ITUB4_VOL_90D], "A"), ("A", "watch"))
+
+    def test_itub4_drawdown_and_best_worst_days(self):
+        # 90-day window: R$ 42.43 (8 Sep 2026) to R$ 39.14 (8 Dec),
+        # a -7.75% slide; max drawdown -23.74% (R$ 50.47 on 9 Oct
+        # to R$ 38.49 on 3 Nov) — the October election round-trip.
+        self.assertAlmostEqual(39.14 / 42.43 - 1, -0.0775, places=3)
+        self.assertAlmostEqual(38.49 / 50.47 - 1, -0.2374, places=3)
+        # Worst day -13.66% (26 Oct, R$ 48.30 -> 41.70, 147.1m
+        # shares) — the largest single-day fall in the registry;
+        # best +10.37% (5 Oct, R$ 44.83 -> 49.48).
+        self.assertAlmostEqual(41.70 / 48.30 - 1, -0.1366, places=3)
+        self.assertAlmostEqual(49.48 / 44.83 - 1, 0.1037, places=3)
+
+    def test_itub4_ex_date_drops_are_negligible(self):
+        # The three ex-dates inside the vol window, simple returns:
+        # 1 Oct -0.29% (R$ 44.28 -> 44.15), 3 Nov -0.52% (38.69 ->
+        # 38.49), 1 Dec -3.38% (43.82 -> 42.34). The mechanical part
+        # is the monthly JCP over the prior close: ~0.04%, ~0.05%
+        # and ~0.04% — so all three days are essentially real moves,
+        # and the 1 Dec -3.38% is a real move in full. Contrast
+        # mMXRF11, where the distribution is ~1.07% of the price.
+        self.assertAlmostEqual(44.15 / 44.28 - 1, -0.0029, places=3)
+        self.assertAlmostEqual(38.49 / 38.69 - 1, -0.0052, places=3)
+        self.assertAlmostEqual(42.34 / 43.82 - 1, -0.0338, places=3)
+        self.assertAlmostEqual(0.01765 / 44.28, 0.0004, places=3)
+        self.assertAlmostEqual(0.01765 / 38.69, 0.0005, places=3)
+        self.assertAlmostEqual(0.01765 / 43.82, 0.0004, places=3)
+
+    def test_itub4_scale_and_adr(self):
+        # Largest private bank in Brazil and Latin America; 11.02bn
+        # shares outstanding (stockanalysis), 5.40bn preferred;
+        # PN class worth R$ 211.36bn at the 8 Dec close; total
+        # market cap R$ 471.97bn (Finnhub; stockanalysis
+        # R$ 454.17bn — the spread is noted, the dive uses Finnhub).
+        self.assertAlmostEqual(5.40 * ITUB4_LIVE, 211.36, places=2)
+        # ADR cross-check at the 1:1 ratio (1 ADS = 1 ITUB4
+        # preferred share): ITUB US$ 6.80 implies R$ 38.83, -0.80%
+        # vs the B3 close — tighter than PETR4 (+2.62%).
+        self.assertAlmostEqual(6.80 * USD_BRL_LIVE, 38.83, places=2)
+        self.assertAlmostEqual(6.80 * USD_BRL_LIVE / ITUB4_LIVE - 1,
+                               -0.0080, places=3)
+
     def test_vale3_peak_to_trough_fall_and_adr(self):
         # 90-day window: R$ 79.10 (9 Sep 2026) to R$ 55.19 (24 Nov),
         # a -30.23% drawdown; 90-day return -25.84% (79.02 -> 58.60).
@@ -516,6 +596,27 @@ class TestIncomeDrag(unittest.TestCase):
                                places=2)
         self.assertAlmostEqual(MXRF11_DIST_TTM / MXRF11_LIVE, 0.1357,
                                places=3)
+
+    def test_itub4_holder_forgoes_737_18_brl_a_year(self):
+        # R$ 2.88532/share trailing 12 months (R$ 2.11894
+        # extraordinary dividend ex 10 Dec 2025 + R$ 0.28783 JCP
+        # ex 20 Mar 2026 + R$ 0.29855 JCP ex 19 Jun 2026 + 12 x
+        # R$ 0.015 monthly JCP) on 255.4931 shares — the fourth
+        # income drag in the registry, 7.37% yield at the 8 Dec
+        # close. But the extraordinary dividend is 73% of the
+        # total: ex-extraordinary the drag is R$ 195.80 a year
+        # (1.96% yield), so the March 2027 review shows a much
+        # smaller drag once it rolls out of the trailing 12 months.
+        drag_brl = (10_000.0 / ITUB4_LIVE) * ITUB4_DIV_TTM
+        self.assertAlmostEqual(ITUB4_DIV_TTM,
+                               2.11894 + 0.28783 + 0.29855 + 12 * 0.015,
+                               places=9)
+        self.assertAlmostEqual(drag_brl, 737.18, places=2)
+        self.assertAlmostEqual(drag_brl / USD_BRL_LIVE, 129.10, places=2)
+        self.assertAlmostEqual(drag_brl / 12, 61.43, places=2)
+        self.assertAlmostEqual(ITUB4_DIV_TTM / ITUB4_LIVE, 0.0737, places=3)
+        self.assertAlmostEqual((ITUB4_DIV_TTM - 2.11894) / ITUB4_LIVE,
+                               0.0196, places=3)
 
     def test_vale3_holder_forgoes_957_76_brl_a_year(self):
         # R$ 5.61249/share trailing 12 months (R$ 2.03072 ex 12 Aug

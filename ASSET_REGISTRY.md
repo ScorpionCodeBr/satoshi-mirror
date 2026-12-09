@@ -77,6 +77,11 @@ Notes:
   fund-share NAV opacity, credit concentration, monthly
   distribution mechanics and no cross-market oracle leg. The
   first asset whose class the band does not decide.
+- **mITUB4 is on watch (§8):** its first quarterly 90-day
+  volatility print (46.20%, 8 December 2026) sits above the Class A
+  band — the second above-band print after mPETR4, and the highest
+  90-day print in the registry; a second consecutive print above
+  40% at the March 2027 review reclassifies it to Class B.
 
 ## 2. Phase 2 candidates (not proposed yet)
 
@@ -162,10 +167,10 @@ band" without ever defining it.
   `tests/test_simulate.py` (boundary: exactly 40% stays A, 40.01%
   moves to B).
 
-## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ and mMXRF11
+## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ, mMXRF11 and mITUB4
 
 The three Phase 1/Phase 3 launch assets, reviewed in full on
-8–9 December 2026, plus mVALE3, mMSFT, mQQQ and mMXRF11 — the
+8–9 December 2026, plus mVALE3, mMSFT, mQQQ, mMXRF11 and mITUB4 — the
 Phase 2 assets, reviewed 9 December 2026. All figures are dated
 8 December 2026; prices are closes, not live quotes. Mint math
 is verified by `simulate.py` section (g).
@@ -720,7 +725,146 @@ is verified by `simulate.py` section (g).
   mSPY, mAAPL, mPETR4, mVALE3, mMSFT and mQQQ done, seven of
   the first twelve are now deep-dived; mITUB4 is next.
 
-### 6.8 What the deep dives changed
+### 6.8 mITUB4 — Itaú Unibanco PN (B3)
+
+- **Scale:** Itaú Unibanco is the largest private bank in Brazil
+  and in Latin America — total market capitalisation R$ 471.97
+  billion (Finnhub, 8 December 2026; stockanalysis prints
+  R$ 454.17 billion — the two disagree by ~4%, so the dive uses
+  Finnhub's figure and notes the spread, the same pattern as
+  mMSFT), on 11.02 billion shares outstanding (stockanalysis),
+  of which the preferred class is 5.40 billion shares × R$ 39.14
+  = R$ 211.36 billion. P/E 9.88 (trailing 12 months, Finnhub;
+  stockanalysis 9.10), beta 1.20, annual EPS R$ 4.009. The bank's
+  loan book is ~R$ 1.5 trillion, and its return on equity was
+  24.8% in the first quarter of 2026. Control rests with a holding
+  company of the controlling families — the political-risk overlay
+  no US launch asset carries, and the reason the October
+  election moved this share more than any other deep-dived asset.
+  A 3% bonus share issue (103:100) took effect 26 December 2025,
+  and the board approved a buyback of up to ~3.74% of the
+  free-float preferred shares by August 2027 — the share count
+  moves by corporate action, not by trading, and the oracle must
+  track it. Third-quarter 2026 results were reported after the
+  B3 close on 3 November 2026.
+- **Liquidity:** average daily volume ~33.4 million shares over
+  the 90-day window (Finnhub daily closes), ~R$ 1.45 billion a
+  day in traded value; Finnhub's own average-daily-traded-value
+  figure is R$ 1.24 billion (a different window). On 8 December
+  itself 32.40 million shares traded (stockanalysis, R$ 1.27
+  billion); cotab3 prints 40.24 million shares (R$ 1.57 billion)
+  for the same session — the two disagree by ~24%, so the dive
+  uses stockanalysis and notes the spread. The R$ 500k/day B3
+  listing threshold in §1 is cleared by a factor of ~2,900.
+- **Price:** R$ 39.14 close on 8 December 2026 (B3/COTAHIST;
+  stockanalysis prints R$ 39.03 for the same session — a
+  different last-trade print, not the official close; the dive
+  uses the B3 close, the same pattern as mVALE3). R$ 39.79 on
+  7 December. 52-week range R$ 37.35 (20 August 2026) –
+  R$ 50.85 (6 October 2026, intraday high); the record close is
+  R$ 50.47 (9 October 2026). R$ 10,000 of mITUB4 = 255.4931
+  shares = US$ 1,751.31 at USD/BRL 5.71; at the Class A target
+  of 180% the mint locks 0.066366 BTC — exactly the same BTC as
+  mPETR4, mVALE3 and mMXRF11 at Class A, because all four are
+  R$ 10,000 at the same USD/BRL; only the share count differs
+  (0.077426 BTC at Class B 210%).
+- **Volatility — the second above-band print, and the highest
+  90-day print in the registry:** 90-day realized volatility
+  46.20%, computed from Finnhub daily closes 9 September –
+  8 December 2026 (62 closes; base close 8 September R$ 42.43;
+  daily log-return standard deviation 2.91% × √252 — the 8
+  December close is the B3 official close, the Finnhub series
+  ends 7 December). That is above the 40% Class A band in §5
+  by 6.2 points — further above than mPETR4's 41.21% and above
+  NVDA's 42.16% (29 August 2026), so mITUB4 holds the highest
+  90-day print in the registry. The dividend-adjusted figure —
+  adding the three monthly JCPs inside the window back to closes
+  on or after their ex-dates (R$ 0.01765 gross ex 1 October,
+  3 November and 1 December 2026) — is 46.17%, so the breach is
+  not a dividend artefact: the adjustment moves the print by
+  0.03 points only, the smallest adjustment gap in the registry
+  (mMXRF11's is 1.59 points), because the monthly JCP is
+  ~0.045% of the price. But the breach rule needs **two**
+  consecutive quarterly prints above 40% to reclassify, so
+  mITUB4 **stays Class A, on watch** (§8) — the second asset on
+  the watch list. The longer windows are inside the band —
+  1-year volatility 32.69% (251 Finnhub closes, 26 November
+  2025 – 7 December 2026; the 3% bonus shares of 26 December
+  2025 are split-adjusted out of the Finnhub series, so the
+  print is clean), last-21-session 35.12% — and the 90-day
+  window is dominated by one event: the October election
+  round-trip. The share rose +10.37% on 5 October (R$ 44.83 →
+  49.48, the Monday after the first round) and fell −13.66% on
+  26 October (R$ 48.30 → 41.70, the Monday after the second
+  round, which Lula won), on 147.1 million shares — about 3.7×
+  the 19-session average — the largest single-day fall in the
+  registry (mPETR4's worst day is −8.53%). The window's maximum
+  drawdown is −23.74% (R$ 50.47 on 9 October to R$ 38.49 on
+  3 November), and the 90-day return is −7.75% (R$ 42.43 →
+  39.14). The next quarterly review (March 2027) decides: a
+  second print above 40% moves mITUB4 to Class B.
+- **Distributions — not paid (WHITEPAPER.md §5.4), and the
+  headline yield most overstates the run-rate:** monthly JCP
+  (juros sobre capital próprio), R$ 0.01765 gross (R$ 0.015 net)
+  a share, plus larger semiannual JCPs — and one extraordinary
+  dividend. The trailing 12 months total R$ 2.88532 a share:
+  R$ 2.11894 extraordinary dividend (ex-date 10 December 2025),
+  R$ 0.28783 JCP (ex-date 20 March 2026), R$ 0.29855 JCP
+  (ex-date 19 June 2026) and 12 × R$ 0.015 monthly JCP — a
+  7.37% yield at the 8 December close. A real ITUB4 holder
+  receives that income; a mITUB4 holder receives none of it —
+  R$ 10,000 of mITUB4 forgoes R$ 737.18 a year (US$ 129.10 at
+  USD/BRL 5.71), or R$ 61.43 a month, verified in `simulate.py`
+  §(h). That is the fourth income drag in the registry, below
+  mVALE3's R$ 957.76 — but the extraordinary dividend is 73% of
+  the total, so the 7.37% yield is not the run-rate: without it
+  the trailing total is R$ 0.76638 a share, a 1.96% yield, and
+  the drag is R$ 195.80 a year on the same position. The March
+  2027 review will show a much smaller drag once the
+  extraordinary dividend rolls out of the trailing 12 months —
+  the first deep dive whose income-drag ranking is set to fall
+  on a known date. The three ex-dates inside the vol window
+  (1 October, 3 November, 1 December) are also the proof that
+  the monthly JCP barely moves the price: the JCP is ~0.045%
+  of the price, so the −0.29%, −0.52% and −3.38% closes on those
+  days are essentially real moves — the oracle's ex-date
+  adjustment matters twenty times less here than for mMXRF11,
+  where the distribution is ~1.07% of the price. Next ex-date:
+  4 January 2027 (R$ 0.01818 gross, record 30 December 2026,
+  payable 1 February 2027).
+- **Oracle-diversity review (Phase 1):** three genuinely
+  independent legs — (1) B3 official data / COTAHIST close and
+  the B3 closing auction (primary, settlement fix); (2) an
+  independent vendor close (e.g. Refinitiv); (3) the NYSE ADR
+  as a same-day cross-check in a different market and currency:
+  ITUB closed US$ 6.80 on 8 December, and at the 1:1 ratio
+  (one ADS = one ITUB4 preferred share, per the 20-F and the
+  depositary terms — the simplest ADR ratio in the registry,
+  against Petrobras's 2:1) it implies R$ 38.83 at USD/BRL 5.71
+  — −0.80% below the B3 close, the second-tightest Brazilian
+  ADR check after VALE3's −0.51%. The ADR fell further than the
+  B3 share on 26 October (−20.37% to US$ 7.70, against −13.66%
+  in reais) because the real fell with the share that day — the
+  ADR leg carries the currency move as well as the equity move,
+  so the oracle must pin the FX fix (PTAX) and the divergence
+  tolerance it accepts, the same requirement as for mPETR4 and
+  mVALE3. Corporate-action source: B3 corporate-action data,
+  corroborated by the company's CVM filings and its own
+  shareholder-remuneration notices — twelve ex-dates a year,
+  plus bonus issues and buybacks (the 3% bonus of December 2025
+  and the buyback approved February 2026 both move the share
+  count the oracle tracks).
+- **Why mITUB4 is eighth:** it is the first bank, the first
+  asset whose breach is a political event rather than an
+  earnings or commodity move, and the second asset on the watch
+  list — so it is also the second live test of the breach rule
+  in §5, and the first test of whether two Brazilian watch-list
+  assets move together at the March 2027 review. It completes
+  the first eight deep dives; with mSPY, mAAPL, mPETR4, mVALE3,
+  mMSFT, mQQQ and mMXRF11 done, eight of the first twelve are
+  now deep-dived; mBOVA11 is next.
+
+### 6.9 What the deep dives changed
 
 - The Class A band is now defined (§5) instead of referenced.
 - mSPY and mAAPL are confirmed Class A with measured volatilities
@@ -785,8 +929,27 @@ is verified by `simulate.py` section (g).
   adjustment gap in the registry, and its worst day (−4.62% on
   3 November) is itself an ex-date — the oracle must split the
   mechanical ~1.07% from the real ~−3.55% on the same day.
+- mITUB4 is the eighth deep dive and the second asset whose
+  90-day realized volatility prints above the Class A band
+  (46.20%, dividend-adjusted 46.17%) — the highest 90-day print
+  in the registry, above NVDA's 42.16% — so it joins mPETR4 on
+  the watch list (§8). The breach is a political event, not a
+  distribution: the October election round-trip (+10.37% on
+  5 October, −13.66% on 26 October) drives the print, and the
+  monthly JCP is ~0.045% of the price, so the dividend
+  adjustment moves it by 0.03 points only — the smallest
+  adjustment gap in the registry.
+- mITUB4 is the fourth income-drag case in reais: R$ 737.18 a
+  year forgone on a R$ 10,000 position (7.37% yield) — but the
+  yield is dominated by a one-off extraordinary dividend
+  (R$ 2.11894 of the R$ 2.88532 trailing total), so the run-rate
+  yield is ~1.96% and the March 2027 review will show a much
+  smaller drag. Its ADR ratio is 1:1, the simplest in the
+  registry, and its ADR cross-check is the second-tightest
+  Brazilian one (−0.80%, after VALE3's −0.51%).
 - All six of the first six Phase 2 assets are now deep-dived, and
-  mMXRF11 with them — seven of the first twelve; mITUB4 is next.
+  mMXRF11 and mITUB4 with them — eight of the first twelve;
+  mBOVA11 is next.
 - The illustrative prices in `simulate.py` (SPY US$ 680, AAPL
   US$ 270) are now stale against the live 8 December closes
   (US$ 724.36 and US$ 354.05), and the illustrative PETR4
@@ -813,3 +976,4 @@ A watch entry is cleared by a quarterly print at or below 40%.
 | Since | Asset | Class now | Evidence |
 |---|---|---|---|
 | 2026-12-08 | mPETR4 | A (180% / 150%), on watch | 90-day realized vol 41.21% (Finnhub daily closes 9 Sep – 8 Dec 2026, 62 sessions); dividend-adjusted 40.48% — still above the band, so the breach is not a dividend artefact; 1-year vol 32.68% inside the band; the window is dominated by the Oct–Nov crash (−32.05% max drawdown). Next quarterly review March 2027: a second print above 40% reclassifies mPETR4 to Class B (210% / 170%), which would raise the collateral on a R$ 10,000 mint from 0.066366 BTC to 0.077426 BTC. See §6.3. |
+| 2026-12-09 | mITUB4 | A (180% / 150%), on watch | 90-day realized vol 46.20% (Finnhub daily closes 9 Sep – 8 Dec 2026, 62 closes; base close 8 Sep R$ 42.43); dividend-adjusted 46.17% — still above the band, so the breach is not a dividend artefact; 1-year vol 32.69% inside the band; the window is dominated by the October election round-trip (−23.74% max drawdown, worst day −13.66% on 26 Oct). Next quarterly review March 2027: a second print above 40% reclassifies mITUB4 to Class B (210% / 170%), which would raise the collateral on a R$ 10,000 mint from 0.066366 BTC to 0.077426 BTC. See §6.8. |
