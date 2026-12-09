@@ -25,6 +25,13 @@ from simulate import (  # noqa: E402
     MSFT_VOL_90D,
     MSFT_VOL_90D_DIV_ADJ,
     MXRF11_BRL,
+    MXRF11_CLASS,
+    MXRF11_DIST_TTM,
+    MXRF11_LIVE,
+    MXRF11_VOL_1Y,
+    MXRF11_VOL_21D,
+    MXRF11_VOL_90D,
+    MXRF11_VOL_90D_DIST_ADJ,
     PETR4_BRL,
     PETR4_DIV_TTM,
     PETR4_LIVE,
@@ -351,6 +358,75 @@ class TestDeepDives(unittest.TestCase):
         self.assertAlmostEqual(647.05 / 691.95 - 1, -0.0649, places=3)
         self.assertAlmostEqual(651.03 / 608.45 - 1, 0.0700, places=3)
 
+    def test_mxrf11_live_close_and_mint(self):
+        self.assertEqual(MXRF11_LIVE, 8.73)
+        # R$ 10,000 = 1,145.4754 shares = US$ 1,751.31 at USD/BRL 5.71 —
+        # the same BTC as mPETR4 and mVALE3 at either class, because
+        # all three are R$ 10,000 at the same FX; only the share
+        # count differs.
+        self.assertAlmostEqual(10_000.0 / MXRF11_LIVE, 1145.4754, places=4)
+        self.assertAlmostEqual(10_000.0 / USD_BRL_LIVE, 1_751.31, places=2)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 2.10),
+                               0.077426, places=6)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 1.80),
+                               0.066366, places=6)
+        # The structural Class B costs 0.011061 BTC more collateral
+        # per R$ 10,000 minted than Class A would.
+        self.assertAlmostEqual(
+            btc_to_lock(10_000.0 / USD_BRL_LIVE, 2.10)
+            - btc_to_lock(10_000.0 / USD_BRL_LIVE, 1.80),
+            0.011061, places=6)
+
+    def test_mxrf11_vol_band_says_a_but_registry_stays_b(self):
+        # 90-day 21.38% (Finnhub closes 9 Sep-8 Dec 2026, 62 closes;
+        # base close 8 Sep R$ 9.19), distribution-adjusted 19.79%
+        # (three monthly distributions inside the window added back),
+        # 1-year 13.23%, 21-session 24.08%: inside the 40% band on
+        # every window — yet the registry keeps mMXRF11 in Class B
+        # on structural grounds (ASSET_REGISTRY.md section 6.7).
+        # The band is not the whole classification (section 5).
+        self.assertEqual(MXRF11_VOL_90D, 0.2138)
+        self.assertEqual(MXRF11_VOL_90D_DIST_ADJ, 0.1979)
+        self.assertEqual(MXRF11_VOL_1Y, 0.1323)
+        self.assertEqual(MXRF11_VOL_21D, 0.2408)
+        self.assertEqual(class_for_vol(MXRF11_VOL_90D), "A")
+        self.assertEqual(class_for_vol(MXRF11_VOL_90D_DIST_ADJ), "A")
+        self.assertEqual(class_for_vol(MXRF11_VOL_1Y), "A")
+        self.assertEqual(class_for_vol(MXRF11_VOL_21D), "A")
+        self.assertEqual(MXRF11_CLASS, "B")
+
+    def test_mxrf11_drawdown_and_best_worst_days(self):
+        # 90-day window: R$ 9.19 (8 Sep 2026) to R$ 8.73 (8 Dec),
+        # a -5.01% slide; max drawdown -12.24% (R$ 9.48 on 22 Oct
+        # to R$ 8.32 on 23 Nov).
+        self.assertAlmostEqual(8.73 / 9.19 - 1, -0.0501, places=3)
+        self.assertAlmostEqual(8.32 / 9.48 - 1, -0.1224, places=3)
+        # Worst day -4.62% (3 Nov, R$ 8.88 -> 8.47) — itself an
+        # ex-date (R$ 0.095 distribution, ~1.07% of the prior
+        # close); best +3.11% (27 Nov, R$ 8.69 -> 8.96).
+        self.assertAlmostEqual(8.47 / 8.88 - 1, -0.0462, places=3)
+        self.assertAlmostEqual(8.96 / 8.69 - 1, 0.0311, places=3)
+
+    def test_mxrf11_ex_date_drops_are_partly_mechanical(self):
+        # The three ex-dates inside the vol window, simple returns:
+        # 1 Oct -0.87% (R$ 9.17 -> 9.09), 3 Nov -4.62% (8.88 ->
+        # 8.47), 1 Dec -1.79% (8.96 -> 8.80). The mechanical part
+        # is the distribution over the prior close: ~1.09%,
+        # ~1.07% and ~1.06% — so on 3 Nov most of the -4.62% is a
+        # real move, not the distribution.
+        self.assertAlmostEqual(9.09 / 9.17 - 1, -0.0087, places=3)
+        self.assertAlmostEqual(8.80 / 8.96 - 1, -0.0179, places=3)
+        self.assertAlmostEqual(0.100 / 9.17, 0.0109, places=3)
+        self.assertAlmostEqual(0.095 / 8.88, 0.0107, places=3)
+        self.assertAlmostEqual(0.095 / 8.96, 0.0106, places=3)
+
+    def test_mxrf11_pvp_and_market_cap(self):
+        # P/VP 0.95 at the 8 Dec close (VP R$ 9.16, October 2026
+        # informe); market cap R$ 4.95bn on 567,206,273 shares.
+        self.assertAlmostEqual(8.73 / 9.16, 0.95, places=2)
+        self.assertAlmostEqual(567_206_273 * MXRF11_LIVE / 1e9, 4.95,
+                               places=2)
+
     def test_vale3_peak_to_trough_fall_and_adr(self):
         # 90-day window: R$ 79.10 (9 Sep 2026) to R$ 55.19 (24 Nov),
         # a -30.23% drawdown; 90-day return -25.84% (79.02 -> 58.60).
@@ -421,6 +497,25 @@ class TestIncomeDrag(unittest.TestCase):
         # 0.48% yield at the 8 Dec close — the second-smallest drag
         # in the registry, after mAAPL (0.31%).
         self.assertAlmostEqual(QQQ_DIV_TTM / QQQ_LIVE, 0.0048, places=3)
+
+    def test_mxrf11_holder_forgoes_1357_39_brl_a_year(self):
+        # R$ 1.185/share trailing 12 months (nine months at
+        # R$ 0.100 and three at R$ 0.095 — Apr, Nov and Dec 2026)
+        # on 1,145.4754 shares: the sharpest income drag in the
+        # registry, 13.57% yield at the 8 Dec close — against
+        # 9.66% for mPETR4 and 0.31% for mAAPL.
+        drag_brl = (10_000.0 / MXRF11_LIVE) * MXRF11_DIST_TTM
+        self.assertAlmostEqual(MXRF11_DIST_TTM, 9 * 0.100 + 3 * 0.095,
+                               places=9)
+        self.assertAlmostEqual(drag_brl, 1357.39, places=2)
+        self.assertAlmostEqual(drag_brl / USD_BRL_LIVE, 237.72, places=2)
+        self.assertAlmostEqual(drag_brl / 12, 113.12, places=2)
+        # The Dec 2026 distribution alone (R$ 0.095/share, record
+        # 30 Nov, payable 14 Dec 2026).
+        self.assertAlmostEqual((10_000.0 / MXRF11_LIVE) * 0.095, 108.82,
+                               places=2)
+        self.assertAlmostEqual(MXRF11_DIST_TTM / MXRF11_LIVE, 0.1357,
+                               places=3)
 
     def test_vale3_holder_forgoes_957_76_brl_a_year(self):
         # R$ 5.61249/share trailing 12 months (R$ 2.03072 ex 12 Aug
