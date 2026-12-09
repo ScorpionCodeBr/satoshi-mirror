@@ -14,6 +14,13 @@ from simulate import (  # noqa: E402
     AAPL_LIVE,
     AAPL_USD,
     AMM_FEE,
+    BOVA11_CLASS,
+    BOVA11_DIST_TTM,
+    BOVA11_LIVE,
+    BOVA11_VOL_1Y,
+    BOVA11_VOL_21D,
+    BOVA11_VOL_90D,
+    BOVA11_VOL_90D_FH_ONLY,
     BTC_USD,
     CLASS_A_VOL_MAX,
     CLASSES,
@@ -507,6 +514,104 @@ class TestDeepDives(unittest.TestCase):
         self.assertAlmostEqual(6.80 * USD_BRL_LIVE / ITUB4_LIVE - 1,
                                -0.0080, places=3)
 
+    def test_bova11_live_close_and_mint(self):
+        self.assertEqual(BOVA11_LIVE, 165.10)
+        # R$ 10,000 = 60.5694 shares = US$ 1,751.31 at USD/BRL 5.71 —
+        # the same BTC as every other Brazilian deep dive at Class A,
+        # because all of them are R$ 10,000 at the same FX; only the
+        # share count differs.
+        self.assertAlmostEqual(10_000.0 / BOVA11_LIVE, 60.5694, places=4)
+        self.assertAlmostEqual(10_000.0 / USD_BRL_LIVE, 1_751.31, places=2)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 1.80),
+                               0.066366, places=6)
+        self.assertAlmostEqual(btc_to_lock(10_000.0 / USD_BRL_LIVE, 2.10),
+                               0.077426, places=6)
+
+    def test_bova11_vol_above_band_first_print_watch(self):
+        # 90-day 41.04% (Finnhub closes 9 Sep-8 Dec 2026, 62 closes;
+        # base close 8 Sep R$ 184.79; the 8 Dec close is the B3
+        # official close — the Finnhub series ends 7 Dec), 1-year
+        # 26.74%, 21-session 28.62%: above the 40% band on the
+        # 90-day print only — the third above-band print in the
+        # registry, after mPETR4 (41.21%) and mITUB4 (46.20%), and
+        # a hair below mPETR4's print. The Finnhub-only figure
+        # through 7 Dec is 41.37%, so the breach survives either
+        # source convention. There is no distribution adjustment:
+        # BOVA11 distributes nothing, so the raw print IS the
+        # adjusted print and the adjustment gap is 0.00.
+        self.assertEqual(BOVA11_VOL_90D, 0.4104)
+        self.assertEqual(BOVA11_VOL_90D_FH_ONLY, 0.4137)
+        self.assertEqual(BOVA11_VOL_1Y, 0.2674)
+        self.assertEqual(BOVA11_VOL_21D, 0.2862)
+        self.assertEqual(class_for_vol(BOVA11_VOL_90D), "B")
+        self.assertEqual(class_for_vol(BOVA11_VOL_90D_FH_ONLY), "B")
+        self.assertEqual(class_for_vol(BOVA11_VOL_1Y), "A")
+        self.assertEqual(class_for_vol(BOVA11_VOL_21D), "A")
+        self.assertEqual(BOVA11_CLASS, "A")
+        # One print above the band: stays Class A on watch, the
+        # same position mPETR4 and mITUB4 are in (ASSET_REGISTRY.md
+        # section 8). A second consecutive print above the band
+        # at the March 2027 review reclassifies it to Class B.
+        self.assertEqual(review_class([BOVA11_VOL_90D], "A"), ("A", "watch"))
+        self.assertEqual(review_class([BOVA11_VOL_90D, BOVA11_VOL_90D], "A"),
+                         ("B", "reclassified"))
+
+    def test_bova11_drawdown_and_best_worst_days(self):
+        # 90-day window: R$ 184.79 (8 Sep 2026) to R$ 165.10 (8 Dec),
+        # a -10.66% slide; max drawdown -21.44% (R$ 205.55 on 9 Oct
+        # to R$ 161.49 on 24 Nov) — the October election round-trip.
+        self.assertAlmostEqual(165.10 / 184.79 - 1, -0.1066, places=3)
+        self.assertAlmostEqual(161.49 / 205.55 - 1, -0.2144, places=3)
+        # Worst day -14.51% (26 Oct, R$ 201.69 -> 172.42) — the
+        # largest single-day fall in the registry, larger than
+        # mITUB4's -13.66% the same day; best +7.55% (5 Oct,
+        # R$ 190.00 -> 204.35). Both dates match mITUB4's worst
+        # and best days: the index fell with its largest bank
+        # holding.
+        self.assertAlmostEqual(172.42 / 201.69 - 1, -0.1451, places=3)
+        self.assertAlmostEqual(204.35 / 190.00 - 1, 0.0755, places=3)
+
+    def test_bova11_scale_and_index_crosscheck(self):
+        # Patrimônio R$ 16.31bn (7 Dec 2026 informe, dadosb3),
+        # 98,050,000 cotas, 124,094 cotistas; market cap
+        # R$ 16.19bn at the 8 Dec close. NAV per share
+        # R$ 166.3322 (7 Dec) against a R$ 166.36 close: a +0.02%
+        # premium — the price tracks the NAV to two hundredths
+        # of a percent.
+        self.assertAlmostEqual(98_050_000 * BOVA11_LIVE / 1e9, 16.19,
+                               places=2)
+        self.assertAlmostEqual((166.36 / 166.3322 - 1) * 100, 0.02,
+                               places=2)
+        # Index cross-check (no ADR, no second listing — the
+        # cross-check is the index itself): the Ibovespa closed
+        # 167,726 on 8 Dec, so BOVA11 is 0.98434 x IBOV/1000.
+        self.assertAlmostEqual(BOVA11_LIVE / 167.726, 0.9843, places=4)
+        # Top three holdings — VALE3 9.09%, ITUB4 8.79%, PETR4
+        # 7.53% — are all three already deep-dived (sections
+        # 6.3, 6.4, 6.8), the same overlap as mQQQ.
+        self.assertAlmostEqual(9.09 + 8.79 + 7.53, 25.41, places=2)
+        # 52-week range on closes: R$ 154.18 (5 Dec 2025) to
+        # R$ 205.55 (9 Oct 2026); intraday extremes run wider —
+        # R$ 152.04 (9 Dec 2025) to R$ 207.00 (5 Oct 2026).
+        self.assertAlmostEqual(205.55 / 154.18 - 1, 0.3331, places=3)
+
+    def test_bova11_liquidity_clears_threshold(self):
+        # Average daily traded value R$ 1.01bn over the window
+        # (Finnhub candles, ~5.59m shares a day); the B3's own
+        # 6-month average is R$ 773.5m a day, Finnhub's own
+        # figure R$ 833.71m. The R$ 500k/day B3 listing
+        # threshold in section 1 is cleared by a factor of
+        # ~1,500-2,000 on any of the three — below mPETR4,
+        # mVALE3 and mITUB4 in absolute terms, but the deepest
+        # index-mirror liquidity in the registry.
+        self.assertGreater(1_012_215_969 / 500_000, 2000)
+        self.assertGreater(773_502_638 / 500_000, 1500)
+        self.assertGreater(833_710_000 / 500_000, 1600)
+        # On 8 Dec itself 9,918,924 shares traded (stockanalysis),
+        # R$ 1.64bn — above even the window average.
+        self.assertAlmostEqual(9_918_924 * BOVA11_LIVE / 1e9, 1.64,
+                               places=2)
+
     def test_vale3_peak_to_trough_fall_and_adr(self):
         # 90-day window: R$ 79.10 (9 Sep 2026) to R$ 55.19 (24 Nov),
         # a -30.23% drawdown; 90-day return -25.84% (79.02 -> 58.60).
@@ -617,6 +722,24 @@ class TestIncomeDrag(unittest.TestCase):
         self.assertAlmostEqual(ITUB4_DIV_TTM / ITUB4_LIVE, 0.0737, places=3)
         self.assertAlmostEqual((ITUB4_DIV_TTM - 2.11894) / ITUB4_LIVE,
                                0.0196, places=3)
+
+    def test_bova11_holder_forgoes_nothing(self):
+        # R$ 0.00/share trailing 12 months on 60.5694 shares: the
+        # fund reinvests the dividends its 80 holdings pay (it
+        # tracks the total-return Ibovespa), so a real BOVA11
+        # holder receives no distribution and a mirror holder
+        # forgoes nothing — the first zero-drag asset in the
+        # registry, and the first where WHITEPAPER.md section 5.4
+        # is vacuous. The only income-side difference runs the
+        # other way: the real holder pays the 0.13% expense ratio
+        # through the NAV (~R$ 13.00 a year on R$ 10,000), and
+        # the mirror holder pays none of it.
+        drag_brl = (10_000.0 / BOVA11_LIVE) * BOVA11_DIST_TTM
+        self.assertEqual(BOVA11_DIST_TTM, 0.0)
+        self.assertAlmostEqual(drag_brl, 0.00, places=2)
+        self.assertAlmostEqual(BOVA11_DIST_TTM / BOVA11_LIVE, 0.0000,
+                               places=4)
+        self.assertAlmostEqual(0.0013 * 10_000.0, 13.00, places=2)
 
     def test_vale3_holder_forgoes_957_76_brl_a_year(self):
         # R$ 5.61249/share trailing 12 months (R$ 2.03072 ex 12 Aug

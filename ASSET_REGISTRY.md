@@ -82,6 +82,15 @@ Notes:
   band — the second above-band print after mPETR4, and the highest
   90-day print in the registry; a second consecutive print above
   40% at the March 2027 review reclassifies it to Class B.
+- **mBOVA11 is on watch (§8):** its first quarterly 90-day
+  volatility print (41.04%, 9 December 2026) sits above the Class A
+  band — the third above-band print after mPETR4 and mITUB4, and a
+  hair below mPETR4's 41.21%; a second consecutive print above
+  40% at the March 2027 review reclassifies it to Class B.
+  The Finnhub-only print through 7 December is 41.37%, so the
+  breach survives either source convention, and there is no
+  distribution adjustment to rule out — BOVA11 distributes
+  nothing, so the raw print IS the adjusted print.
 
 ## 2. Phase 2 candidates (not proposed yet)
 
@@ -167,11 +176,11 @@ band" without ever defining it.
   `tests/test_simulate.py` (boundary: exactly 40% stays A, 40.01%
   moves to B).
 
-## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ, mMXRF11 and mITUB4
+## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ, mMXRF11, mITUB4 and mBOVA11
 
 The three Phase 1/Phase 3 launch assets, reviewed in full on
-8–9 December 2026, plus mVALE3, mMSFT, mQQQ, mMXRF11 and mITUB4 — the
-Phase 2 assets, reviewed 9 December 2026. All figures are dated
+8–9 December 2026, plus mVALE3, mMSFT, mQQQ, mMXRF11, mITUB4 and
+mBOVA11 — the Phase 2 assets, reviewed 9 December 2026. All figures are dated
 8 December 2026; prices are closes, not live quotes. Mint math
 is verified by `simulate.py` section (g).
 
@@ -862,9 +871,145 @@ is verified by `simulate.py` section (g).
   assets move together at the March 2027 review. It completes
   the first eight deep dives; with mSPY, mAAPL, mPETR4, mVALE3,
   mMSFT, mQQQ and mMXRF11 done, eight of the first twelve are
-  now deep-dived; mBOVA11 is next.
+  now deep-dived; mBOVA11 follows in §6.9.
 
-### 6.9 What the deep dives changed
+### 6.9 mBOVA11 — iShares Ibovespa ETF (B3)
+
+- **Scale:** the iShares Ibovespa fund is the largest ETF in
+  Brazil — patrimônio líquido R$ 16.31 billion (R$ 16,308.87
+  million, 7 December 2026 informe, dadosb3/B3 FNET), on
+  98,050,000 cotas, a NAV of R$ 166.33 a share. Market
+  capitalisation at the 8 December close: 98,050,000 ×
+  R$ 165.10 = R$ 16.19 billion. 124,094 cotistas (7 December
+  informe). Managed by BlackRock (iShares) since inception on
+  28 November 2008; administrator Banco BNP Paribas Brasil
+  (B3 cadastro). Expense ratio 0.13%. The portfolio holds 80
+  assets tracking the Ibovespa (total-return, gross); the top
+  five positions are 34.67% of the portfolio and the top ten
+  51.68% — VALE3 9.09%, ITUB4 8.79%, PETR4 7.53%, PETR3 4.72%,
+  AXIA3 4.54% (8 December 2026). The 12-month return by NAV
+  is +7.9% to 7 December 2026 (dadosb3); Finnhub's 1-year
+  price return is +6.33%.
+- **Liquidity:** average daily traded value ~R$ 1.01 billion
+  over the 90-day window (Finnhub candles, ~5.59 million
+  shares a day); Finnhub's own average-daily-traded-value
+  figure is R$ 833.71 million, and the B3's own 6-month
+  average is R$ 773,502,638 a day on 50,593 trades a day. On
+  8 December itself 9,918,924 shares traded (stockanalysis,
+  R$ 1.64 billion). The R$ 500k/day B3 listing threshold in
+  §1 is cleared by a factor of ~1,500–2,000 on any of the
+  three figures — below mPETR4, mVALE3 and mITUB4 in absolute
+  terms, but the deepest index-mirror liquidity in the
+  registry.
+- **Price:** R$ 165.10 close on 8 December 2026 (B3/COTAHIST;
+  dadosb3 and stockanalysis agree; Finnhub's latest-price
+  field that session reads R$ 165.88 — a different print, not
+  the official close, the same pattern as mVALE3 and mMXRF11;
+  the dive uses the B3 close). R$ 166.36 on 7 December.
+  52-week range R$ 152.04 (intraday low, 9 December 2025) –
+  R$ 207.00 (intraday high, 5 October 2026); on closes,
+  R$ 154.18 (5 December 2025) – R$ 205.55 (9 October 2026).
+  R$ 10,000 of mBOVA11 = 60.5694 shares = US$ 1,751.31 at
+  USD/BRL 5.71; at the Class A target of 180% the mint locks
+  0.066366 BTC — exactly the same BTC as every other Brazilian
+  deep dive at Class A, because all of them are R$ 10,000 at
+  the same USD/BRL; only the share count differs (0.077426
+  BTC at Class B 210%).
+- **Volatility — the third above-band print:** 90-day realized
+  volatility 41.04%, computed from Finnhub daily closes
+  9 September – 8 December 2026 (62 closes; base close
+  8 September R$ 184.79; daily log-return standard deviation
+  2.59% × √252 — the 8 December close is the B3 official
+  close, the Finnhub series ends 7 December, as with
+  mITUB4). That is above the 40% Class A band in §5 by 1.04
+  points — a hair below mPETR4's 41.21% — and the Finnhub-only
+  figure through 7 December is 41.37%, so the breach survives
+  either source convention. There is no distribution
+  adjustment to rule out: BOVA11 distributes nothing, so the
+  raw print IS the adjusted print and the adjustment gap is
+  0.00 — the opposite end of the registry from mMXRF11, whose
+  gap is 1.59 points. But the breach rule needs **two**
+  consecutive quarterly prints above 40% to reclassify, so
+  mBOVA11 **stays Class A, on watch** (§8) — the third asset
+  on the watch list. The longer windows are inside the band —
+  1-year volatility 26.74% (251 Finnhub closes, 26 November
+  2025 – 7 December 2026), last-21-session 28.62% — and the
+  90-day window is dominated by one event: the October
+  election round-trip. The share rose +7.55% on 5 October
+  (R$ 190.00 → 204.35, the Monday after the first round) and
+  fell −14.51% on 26 October (R$ 201.69 → 172.42, the Monday
+  after the second round) — the largest single-day fall in the
+  registry, larger than mITUB4's −13.66% the same day, and
+  both dates match mITUB4's best and worst days: the index
+  fell with its largest bank holding. The window's maximum
+  drawdown is −21.44% (R$ 205.55 on 9 October to R$ 161.49 on
+  24 November), and the 90-day return is −10.66% (R$ 184.79 →
+  165.10). The next quarterly review (March 2027) decides: a
+  second print above 40% moves mBOVA11 to Class B — and with
+  three Brazilian assets now on watch, March 2027 is the
+  first review where the breach rule could move more than one
+  asset at once.
+- **Distributions — none (WHITEPAPER.md §5.4 is vacuous
+  here), the first zero-drag asset in the registry:** the
+  fund reinvests the dividends its 80 holdings pay — it
+  tracks the total-return Ibovespa — so the trailing
+  12 months total R$ 0.00 a share, a 0.00% yield at the
+  8 December close. A real BOVA11 holder receives no
+  distribution; a mBOVA11 holder forgoes R$ 0.00 a year on a
+  R$ 10,000 position, verified in `simulate.py` §(h). That is
+  the first deep dive where the price-only rule costs the
+  mirror holder nothing on income — against R$ 1,357.39 for
+  mMXRF11, R$ 966.39 for mPETR4 and US$ 30.22 for mAAPL. The
+  only income-side difference runs the other way: the real
+  holder pays the 0.13% expense ratio through the NAV
+  (~R$ 13.00 a year on R$ 10,000), and the mirror holder pays
+  none of it. There is also no ex-date for the oracle to
+  track — the corporate-action feed has nothing to adjust for
+  mBOVA11, so the price series needs no distribution
+  adjustment at all, ever. **Price-only, stated explicitly:**
+  the mirror holder has no vote at fund assemblies, no
+  redemption right against the fund and no claim on any of
+  the 80 stocks — the mirror is a number that tracks the
+  ex-distribution price, and here the ex-distribution price
+  is the whole price, because nothing is ever distributed.
+- **Oracle-diversity review (Phase 1):** three genuinely
+  independent legs — (1) B3 official data / COTAHIST close
+  and the B3 closing auction (primary, settlement fix);
+  (2) an independent vendor close (e.g. BlackRock iShares /
+  B3 fund data); (3) the Ibovespa index itself, plus the
+  fund's published NAV per share, as the independent check:
+  the index closed 167,726 on 8 December, so BOVA11 at
+  R$ 165.10 is 0.98434 × IBOV/1000, and the NAV was
+  R$ 166.3322 on 7 December against a R$ 166.36 close, a
+  +0.02% premium — the price tracks the NAV to two hundredths
+  of a percent. The NAV here is a market computation from 80
+  traded holdings, like the SPY/QQQ NAVs, not a
+  manager computation from illiquid valuations like the
+  MXRF11 NAV — so the third leg is genuinely independent.
+  No ADR, no second listing: this is the first B3 ETF dive
+  whose cross-check leg is the index itself rather than an
+  ADR, and the overlap is the extra check — the top three
+  holdings are VALE3 (9.09%), ITUB4 (8.79%) and PETR4
+  (7.53%), all three already deep-dived in §6.3, §6.4 and
+  §6.8, so a bad BOVA11 print shows up against its three
+  largest constituents, and a bad print on any of the three
+  shows up against the index mirror, the same overlap as
+  mQQQ. Corporate-action source: B3 corporate-action data
+  and the fund's documents — with nothing to adjust, the
+  feed is a standing confirmation, not a monthly task.
+- **Why mBOVA11 is ninth:** it is the first Brazilian index
+  mirror, the first ETF whose income drag is zero, and the
+  third asset on the watch list — so it is also the third live
+  test of the breach rule in §5, and the first review where
+  the rule could move three assets at once. It completes the
+  first nine deep dives and proves the index leg of the
+  oracle against the index itself instead of an ADR. With
+  mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ, mMXRF11 and
+  mITUB4 done, nine of the first twelve are now deep-dived;
+  mXAU and mEWZ remain (mNVDA has a §7 reclassification
+  record but no full §6 dive yet).
+
+### 6.10 What the deep dives changed
 
 - The Class A band is now defined (§5) instead of referenced.
 - mSPY and mAAPL are confirmed Class A with measured volatilities
@@ -947,9 +1092,28 @@ is verified by `simulate.py` section (g).
   smaller drag. Its ADR ratio is 1:1, the simplest in the
   registry, and its ADR cross-check is the second-tightest
   Brazilian one (−0.80%, after VALE3's −0.51%).
+- mBOVA11 is the ninth deep dive and the third asset whose
+  90-day realized volatility prints above the Class A band
+  (41.04%, Finnhub-only 41.37%) — a hair below mPETR4's
+  41.21% — so it joins mPETR4 and mITUB4 on the watch list
+  (§8). The breach is the same October election round-trip
+  that drives mITUB4's print, and its worst day (−14.51% on
+  26 October) is the largest single-day fall in the registry.
+  There is no distribution adjustment to rule out: BOVA11
+  distributes nothing, so the raw print IS the adjusted print.
+- mBOVA11 is also the first zero-drag asset in the registry:
+  R$ 0.00 a year forgone on a R$ 10,000 position (0.00%
+  yield), because the fund reinvests its holdings' dividends
+  — the price-only rule costs the mirror holder nothing on
+  income, against R$ 1,357.39 for mMXRF11. Its cross-check leg
+  is the Ibovespa itself (0.98434 × IBOV/1000 on 8 December)
+  plus a NAV that tracks the close to +0.02%, and its top
+  three holdings — VALE3, ITUB4, PETR4 — are all already
+  deep-dived, the same overlap as mQQQ.
 - All six of the first six Phase 2 assets are now deep-dived, and
-  mMXRF11 and mITUB4 with them — eight of the first twelve;
-  mBOVA11 is next.
+  mMXRF11, mITUB4 and mBOVA11 with them — nine of the first twelve;
+  mXAU and mEWZ remain (mNVDA has a §7 reclassification record but
+  no full §6 dive yet).
 - The illustrative prices in `simulate.py` (SPY US$ 680, AAPL
   US$ 270) are now stale against the live 8 December closes
   (US$ 724.36 and US$ 354.05), and the illustrative PETR4
@@ -977,3 +1141,4 @@ A watch entry is cleared by a quarterly print at or below 40%.
 |---|---|---|---|
 | 2026-12-08 | mPETR4 | A (180% / 150%), on watch | 90-day realized vol 41.21% (Finnhub daily closes 9 Sep – 8 Dec 2026, 62 sessions); dividend-adjusted 40.48% — still above the band, so the breach is not a dividend artefact; 1-year vol 32.68% inside the band; the window is dominated by the Oct–Nov crash (−32.05% max drawdown). Next quarterly review March 2027: a second print above 40% reclassifies mPETR4 to Class B (210% / 170%), which would raise the collateral on a R$ 10,000 mint from 0.066366 BTC to 0.077426 BTC. See §6.3. |
 | 2026-12-09 | mITUB4 | A (180% / 150%), on watch | 90-day realized vol 46.20% (Finnhub daily closes 9 Sep – 8 Dec 2026, 62 closes; base close 8 Sep R$ 42.43); dividend-adjusted 46.17% — still above the band, so the breach is not a dividend artefact; 1-year vol 32.69% inside the band; the window is dominated by the October election round-trip (−23.74% max drawdown, worst day −13.66% on 26 Oct). Next quarterly review March 2027: a second print above 40% reclassifies mITUB4 to Class B (210% / 170%), which would raise the collateral on a R$ 10,000 mint from 0.066366 BTC to 0.077426 BTC. See §6.8. |
+| 2026-12-09 | mBOVA11 | A (180% / 150%), on watch | 90-day realized vol 41.04% (Finnhub daily closes 9 Sep – 8 Dec 2026, 62 closes; base close 8 Sep R$ 184.79); Finnhub-only 41.37% through 7 Dec — still above the band, so the breach survives either source convention; there is no distribution adjustment, because BOVA11 distributes nothing (the raw print IS the adjusted print); 1-year vol 26.74% inside the band; the window is dominated by the October election round-trip (−21.44% max drawdown, worst day −14.51% on 26 Oct, the largest single-day fall in the registry). Next quarterly review March 2027: a second print above 40% reclassifies mBOVA11 to Class B (210% / 170%), which would raise the collateral on a R$ 10,000 mint from 0.066366 BTC to 0.077426 BTC. See §6.9. |

@@ -223,6 +223,38 @@ ITUB4_VOL_21D = 0.3512
 # yield is not the run-rate: ex-extraordinary the yield is 1.96%.
 ITUB4_DIV_TTM = 2.88532
 
+# Live close for the mBOVA11 deep dive (section (g)), 8 Dec 2026.
+BOVA11_LIVE = 165.10
+# BOVA11 90-day realized volatility, annualized, 9 Sep-8 Dec 2026
+# (Finnhub daily closes, 62 closes; base close 8 Sep R$ 184.79 —
+# the 8 Dec close is the B3 official close, the Finnhub series
+# ends 7 Dec, as with mITUB4 — and the daily log-return standard
+# deviation is 2.59% x sqrt(252)), the Finnhub-only figure
+# (through 7 Dec, 41.37% — the breach survives either source
+# convention), 1-year realized volatility (251 Finnhub closes,
+# 26 Nov 2025-7 Dec 2026), and last-21-session realized vol.
+# BOVA11 distributes nothing — the fund reinvests portfolio
+# income — so there is no distribution-adjusted print: the raw
+# print IS the adjusted print, and the adjustment gap is 0.00.
+BOVA11_VOL_90D = 0.4104
+BOVA11_VOL_90D_FH_ONLY = 0.4137
+BOVA11_VOL_1Y = 0.2674
+BOVA11_VOL_21D = 0.2862
+# BOVA11 distributions, trailing 12 months: R$ 0.00. The fund
+# reinvests the dividends its 80 holdings pay (it tracks the
+# total-return Ibovespa), so a real BOVA11 holder receives no
+# distribution either — the first asset in the registry with a
+# zero income drag, and the first where WHITEPAPER.md section
+# 5.4 is vacuous. The 0.13% expense ratio is embedded in the NAV,
+# not distributed: a real holder pays ~R$ 13.00 a year on
+# R$ 10,000 through the NAV, and a mirror holder pays none of it.
+BOVA11_DIST_TTM = 0.0
+# Registry class for mBOVA11 (ASSET_REGISTRY.md section 6.9):
+# "A" on watch — the first 90-day print above the band (41.04%)
+# keeps it in Class A under the breach rule (section 5), which
+# needs two consecutive quarterly prints above 40% to reclassify.
+BOVA11_CLASS = "A"
+
 # Class A volatility band (ASSET_REGISTRY.md section 5): an asset
 # stays in Class A while its 90-day realized volatility, annualized,
 # is at or below 40%. Above it for two consecutive quarterly reviews
@@ -456,7 +488,8 @@ if __name__ == "__main__":
           "(ASSET_REGISTRY.md sections 5-6) ==")
     print("SPY US$ 724.36 | AAPL US$ 354.05 | PETR4 R$ 40.59 | "
           "VALE3 R$ 58.60 | MSFT US$ 476.88 | QQQ US$ 649.73 | "
-          "MXRF11 R$ 8.73 | ITUB4 R$ 39.14 | USD/BRL 5.71 | "
+          "MXRF11 R$ 8.73 | ITUB4 R$ 39.14 | BOVA11 R$ 165.10 | "
+          "USD/BRL 5.71 | "
           "BTC/USD US$ 47,500. "
           "Class A band: 90-day realized vol <= 40%.\n")
     for ticker, price, vol, vol_note in [
@@ -721,6 +754,76 @@ if __name__ == "__main__":
     # with the share that day.
     print(f"   ADR check: ITUB US$ 6.80 implies R$ {6.80 * USD_BRL_LIVE:.2f} "
           f"(-0.80% vs B3)")
+    # mBOVA11: the ninth deep dive, and the third asset whose
+    # 90-day realized vol prints ABOVE the Class A band
+    # (ASSET_REGISTRY.md section 6.9). The print is 41.04% —
+    # just above the band, a hair below mPETR4's 41.21% — and
+    # the Finnhub-only figure through 7 Dec is 41.37%, so the
+    # breach is not an artefact of mixing the B3 official close
+    # into the Finnhub series. There is no distribution
+    # adjustment to rule out either: BOVA11 distributes
+    # nothing, so the raw print IS the adjusted print and the
+    # adjustment gap is 0.00. The breach rule needs two
+    # consecutive quarterly prints above 40% to reclassify, so
+    # one print keeps it in Class A on watch — the same position
+    # mPETR4 and mITUB4 are in. The longer windows are inside
+    # the band — 1-year 26.74%, last-21-session 28.62% — and the
+    # window is dominated by one event: the October election
+    # round-trip, +7.55% on 5 Oct (R$ 190.00 -> 204.35) and
+    # -14.51% on 26 Oct (R$ 201.69 -> 172.42), a -21.44%
+    # maximum drawdown (R$ 205.55 on 9 Oct to R$ 161.49 on
+    # 24 Nov). The 26 Oct fall is the largest single-day fall
+    # in the registry — larger than mITUB4's -13.66% the same
+    # day — and the two moves share their dates with mITUB4's
+    # best and worst days: the index fell with its largest bank
+    # holding. A R$ 10,000 mint locks exactly the same BTC as
+    # every other Brazilian deep dive at Class A — 0.066366 BTC
+    # — because all of them are R$ 10,000 at the same USD/BRL 5.71.
+    bova11_usd_live = 10_000.0 / USD_BRL_LIVE
+    bova11_shares = 10_000.0 / BOVA11_LIVE
+    bova11_btc_180 = btc_to_lock(bova11_usd_live, 1.80)
+    bova11_btc_210 = btc_to_lock(bova11_usd_live, 2.10)
+    bova11_cls, bova11_status = review_class([BOVA11_VOL_90D], "A")
+    print(f"mBOVA11: R$ 10,000 = {bova11_shares:.4f} shares at R$ {BOVA11_LIVE:.2f} "
+          f"= US$ {bova11_usd_live:,.2f} at USD/BRL {USD_BRL_LIVE:.2f}; "
+          f"Class A 180% collateral = {bova11_btc_180:.6f} BTC "
+          f"(Class B 210% would be {bova11_btc_210:.6f} BTC)")
+    print(f"   90-day realized vol {BOVA11_VOL_90D*100:.2f}% "
+          f"(Finnhub-only {BOVA11_VOL_90D_FH_ONLY*100:.2f}%, 1-year "
+          f"{BOVA11_VOL_1Y*100:.2f}%, 21-session {BOVA11_VOL_21D*100:.2f}%) "
+          f"-> band test Class {class_for_vol(BOVA11_VOL_90D)}, "
+          f"registry Class {bova11_cls} ({bova11_status}); next quarterly "
+          f"review Mar 2027")
+    bova11_dd = 161.49 / 205.55 - 1
+    print(f"   90-day return -10.66%; peak-to-trough 205.55 -> 161.49: "
+          f"{bova11_dd*100:.2f}% (worst day -14.51% on 26 Oct, "
+          f"best +7.55% on 5 Oct)")
+    # Index cross-check (no ADR, no second listing — the
+    # cross-check is the index itself): the Ibovespa closed
+    # 167,726 on 8 Dec, so BOVA11 at R$ 165.10 is 0.98434 x
+    # IBOV/1000; the fund's NAV per share was R$ 166.3322 on
+    # 7 Dec against a R$ 166.36 close, a +0.02% premium — the
+    # price tracks the NAV to two hundredths of a percent. The
+    # NAV here is a market computation from 80 traded holdings,
+    # like the SPY/QQQ NAVs, not a manager computation from
+    # illiquid valuations like the MXRF11 NAV — so the third leg
+    # is genuinely independent. The top three holdings are
+    # VALE3 (9.09%), ITUB4 (8.79%) and PETR4 (7.53%), all three
+    # already deep-dived (sections 6.3, 6.4, 6.8), so a bad
+    # BOVA11 print shows up against its three largest
+    # constituents, and a bad print on any of the three shows up
+    # against the index mirror — the same overlap as mQQQ.
+    # Liquidity: R$ 1.01bn a day on average over the window
+    # (Finnhub candles, ~5.59m shares a day); the B3's own
+    # 6-month average is R$ 773.5m a day, Finnhub's own figure
+    # R$ 833.71m — the R$ 500k/day threshold is cleared by a
+    # factor of ~1,500-2,000 on any of the three. On 8 Dec
+    # itself 9,918,924 shares traded (R$ 1.64bn).
+    print(f"   Index check: IBOV 167,726 on 8 Dec; BOVA11 R$ 165.10 is "
+          f"{BOVA11_LIVE / 167.726:.5f} x IBOV/1000; NAV R$ 166.3322 on "
+          f"7 Dec vs close R$ 166.36 (+0.02% premium)")
+    print(f"   Liquidity: R$ 1.01bn/day avg over the window "
+          f"(~5.59m shares/day); 8 Dec: 9,918,924 shares (R$ 1.64bn)")
     # NVDA evidence: 52-week high US$ 243.37 (6 Oct 2026) to low
     # US$ 124.50 (20 Nov 2026) is a -48.84% peak-to-trough fall;
     # Gale Finance records a -47.5% maximum drawdown over the same
@@ -937,6 +1040,22 @@ if __name__ == "__main__":
     print(f"mITUB4: R$ 10,000 = {itub4_shares:.4f} shares; real holder gets "
           f"R$ {itub4_drag_brl:.2f}/year (US$ {itub4_drag_usd:.2f}), "
           f"mirror holder gets R$ 0.00")
+    # mBOVA11 is the first asset in the registry with a ZERO
+    # income drag: the fund reinvests the dividends its 80
+    # holdings pay (it tracks the total-return Ibovespa), so a
+    # real BOVA11 holder receives R$ 0.00 in distributions and a
+    # mirror holder forgoes R$ 0.00 — WHITEPAPER.md section 5.4
+    # is vacuous here. The only income-side difference runs the
+    # other way: the real holder pays the 0.13% expense ratio
+    # through the NAV (~R$ 13.00 a year on R$ 10,000), and the
+    # mirror holder pays none of it. The mirror still pays
+    # nothing else: no vote, no redemption against the fund, no
+    # claim on the 80 stocks — price-only, like every mirror,
+    # but here the price-only rule costs the holder nothing.
+    bova11_drag_brl = bova11_shares * BOVA11_DIST_TTM
+    print(f"mBOVA11: R$ 10,000 = {bova11_shares:.4f} shares; real holder gets "
+          f"R$ {bova11_drag_brl:.2f}/year, mirror holder gets R$ 0.00 "
+          f"(no distributions — the fund reinvests them)")
     assert abs(spy_drag - 104.64) < 0.01
     assert abs(aapl_drag - 30.22) < 0.01
     assert abs(petr4_drag_brl - 966.39) < 0.01
@@ -969,6 +1088,17 @@ if __name__ == "__main__":
     assert abs(ITUB4_VOL_90D - ITUB4_VOL_90D_DIV_ADJ - 0.0003) < 1e-3
     # 0.03 pts: the smallest distribution-adjustment gap in the registry —
     # the monthly JCP is ~0.045% of the price (MXRF11's gap is 1.59 pts).
+    assert abs(BOVA11_DIST_TTM - 0.0) < 1e-9
+    assert abs(bova11_drag_brl - 0.00) < 0.01
+    assert abs(BOVA11_DIST_TTM / BOVA11_LIVE - 0.0000) < 1e-4  # 0.00% yield
+    # The first zero-drag asset: no distributions to forgo. The
+    # 0.13% expense ratio (~R$ 13.00 a year on R$ 10,000) runs the
+    # other way — the real holder pays it through the NAV, the
+    # mirror holder pays none of it.
+    assert abs(0.0013 * 10_000.0 - 13.00) < 0.01
+    assert abs(BOVA11_VOL_90D - BOVA11_VOL_90D_FH_ONLY - (-0.0033)) < 1e-3
+    # Finnhub-only 41.37% vs mixed 41.04%: the breach survives
+    # either source convention, 0.33 points apart.
 
     print("\nAll rows match WHITEPAPER.md sections 3, 5.4, 7, 8, 9 and 10, "
           "and ASSET_REGISTRY.md sections 5-6.")

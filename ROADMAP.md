@@ -87,7 +87,26 @@
   recurring yield ~1.96%); ADR cross-check ITUB US$ 6.80 implies
   R$ 38.83, −0.80% (ratio 1:1). `simulate.py` sections (g)+(h)
   extended + 6 new tests (60 total, all passing). Eight of the
-  first twelve are now deep-dived; mBOVA11 is next.
+  first twelve are now deep-dived at that point; mBOVA11 follows below.
+- mBOVA11 deep-dive DONE 9 Dec 2026 (ASSET_REGISTRY.md §6.9):
+  live 8 Dec 2026 close R$ 165.10, USD/BRL 5.71, 90-day realized vol
+  41.04% (Finnhub-only 41.37% through 7 Dec, 1-year 26.74%) — the
+  third above-band print and the third asset on the watch list
+  (§8), a hair below mPETR4's 41.21%; the breach is the same
+  October election round-trip that drives mITUB4's print, and the
+  worst day (−14.51% on 26 Oct) is the largest single-day fall in
+  the registry. No distribution adjustment exists to rule out:
+  BOVA11 distributes nothing, so the raw print IS the adjusted
+  print — and the income drag is R$ 0.00 a year on R$ 10,000,
+  the first zero-drag asset in the registry (the real holder pays
+  only the 0.13% expense ratio through the NAV, ~R$ 13.00 a year,
+  which the mirror holder does not pay). Cross-check leg is the
+  Ibovespa itself (0.98434 × IBOV/1000 on 8 Dec) plus a NAV that
+  tracks the close to +0.02%; top three holdings (VALE3, ITUB4,
+  PETR4) are all already deep-dived. `simulate.py` sections (g)+(h)
+  extended + 6 new tests (66 total, all passing). Nine of the
+  first twelve are now deep-dived; mXAU and mEWZ remain (mNVDA has
+  a §7 reclassification record but no full §6 dive yet).
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
