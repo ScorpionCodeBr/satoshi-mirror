@@ -56,6 +56,21 @@ Notes:
   printed above the Class A band in two consecutive quarterly
   reviews, so the rule in §5 moved it. A Class B mNVDA mint locks
   0.442105 BTC per US$ 10,000 instead of 0.378947 BTC at Class A.
+- **mMSFT is confirmed Class A (§6.5):** its first quarterly
+  90-day volatility print (30.12%, 8 December 2026) sits inside
+  the Class A band on every window — 1-year 34.10%,
+  last-21-session 31.76% — so no watch entry and no breach-rule
+  machinery is needed. The second US single name that confirms
+  outright.
+- **mQQQ is confirmed Class A (§6.6):** its first quarterly
+  90-day volatility print (32.00%, 8 December 2026) sits inside
+  the Class A band — 1-year 23.75% — so no watch entry either.
+  The one flag is the last-21-session print, 41.92%, above the
+  band on the short window only: the November selloff is still
+  inside that window at the 8 December review, so the March
+  2027 quarterly review is a real test, not a formality. The
+  quarterly rule (§5) uses the 90-day print, so this is a flag,
+  not a watch entry.
 
 ## 2. Phase 2 candidates (not proposed yet)
 
@@ -133,12 +148,13 @@ band" without ever defining it.
   `tests/test_simulate.py` (boundary: exactly 40% stays A, 40.01%
   moves to B).
 
-## 6. First-asset deep dives: mSPY, mAAPL, mPETR4 and mVALE3
+## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT and mQQQ
 
 The three Phase 1/Phase 3 launch assets, reviewed in full on
-8 December 2026, plus mVALE3 — the first Phase 2 asset, reviewed
-9 December 2026. All figures are dated that day; prices are closes,
-not live quotes. Mint math is verified by `simulate.py` section (g).
+8–9 December 2026, plus mVALE3, mMSFT and mQQQ — the Phase 2
+assets, reviewed 9 December 2026. All figures are dated
+8 December 2026; prices are closes, not live quotes. Mint math
+is verified by `simulate.py` section (g).
 
 ### 6.1 mSPY — SPDR S&P 500 ETF Trust (NYSE Arca)
 
@@ -403,9 +419,161 @@ not live quotes. Mint math is verified by `simulate.py` section (g).
   pair: an oil name and a mining name, whose risks do not move
   together, so a bad print on one shows up against the other.
   With mSPY, mAAPL, mPETR4 and mVALE3 done, four of the first
-  six Phase 2 assets are now deep-dived; mMSFT and mQQQ remain.
+  six Phase 2 assets are deep-dived; mMSFT and mQQQ follow in
+  §6.5–6.6.
 
-### 6.5 What the deep dives changed
+### 6.5 mMSFT — Microsoft Corp. (Nasdaq)
+
+- **Scale:** market capitalisation ~US$ 3.34 trillion (Finnhub,
+  8 December 2026; MarketBeat prints US$ 3.54 trillion — the
+  two disagree by ~6%, so the dive uses Finnhub's figure and
+  notes the spread), ~7.00 billion shares outstanding, the
+  second-largest listed company after Apple. P/E 23.43
+  (trailing 12 months), beta 1.07, annual EPS US$ 17.95
+  (fiscal year ended 30 June 2026).
+- **Liquidity:** average daily volume ~24.9 million shares over
+  the 90-day window (Finnhub daily closes), ~US$ 14.19 billion
+  a day in traded value. On 8 December itself 27.3 million
+  shares traded (~US$ 13.0 billion). The US$ 1M/day listing
+  threshold in §1 is cleared by a factor of ~14,000.
+- **Price:** US$ 476.88 close on 8 December 2026 (US$ 458.57 on
+  7 December, +3.99% on the day — the largest rise among the
+  heaviest S&P 500 weights that session). 52-week range
+  US$ 349.20 (25 June 2026) – US$ 559.15 (4 November 2026).
+  US$ 10,000 of mMSFT = 20.9696 shares; at the Class A target
+  of 180% the mint locks 0.378947 BTC — the same BTC as mSPY
+  and mAAPL, because collateral depends on the dollar value
+  minted, not on the share price.
+- **Volatility — Class A confirmed, no watch entry:** 90-day
+  realized volatility 30.12%, computed from Finnhub daily closes
+  10 September – 8 December 2026 (62 sessions; base close
+  10 September US$ 492.44; daily log-return standard deviation
+  1.90% × √252). That is inside the 40% Class A band in §5 with
+  ~10 points of headroom, and the longer windows agree — 1-year
+  realized volatility 34.10%, last-21-session 31.76%. The
+  US$ 0.98 ex-dividend of 19 November 2026 falls inside the
+  window, so the print is dividend-adjusted here — adding the
+  dividend back to closes on/after the ex-date gives 30.05%,
+  a move of 0.07 points only, because the dividend is 0.2% of
+  the price: the classification is not a dividend artefact in
+  either direction. The window itself is a shallow slide with
+  a sharp round trip: 90-day return −3.16% (US$ 492.44 →
+  476.88), maximum drawdown −19.04% (US$ 555.80 on 4 November
+  to US$ 450.00 on 4 December) — the high prints inside the
+  window, so the drawdown is a November round trip, not a slow
+  bleed — best single day +6.68% (4 November, US$ 520.99 →
+  555.80) and worst −3.67% (4 December, US$ 467.11 → 450.00).
+  The next quarterly review (March 2027) is a formality unless
+  the November pattern repeats.
+- **Dividends — not paid (WHITEPAPER.md §5.4):** quarterly,
+  US$ 3.71 a share over the trailing 12 months — US$ 0.98
+  (ex-date 19 November 2026, the September 2026 raise from
+  US$ 0.91) + US$ 0.91 (20 August 2026) + US$ 0.91 (21 May
+  2026) + US$ 0.91 (19 February 2026) — a 0.78% yield at the
+  8 December close. A real MSFT holder receives that income; a
+  mMSFT holder receives none — US$ 10,000 of mMSFT forgoes
+  US$ 77.80 a year (verified in `simulate.py` §(h)). That is
+  the third-smallest drag in the registry, after mAAPL
+  (US$ 30.22) and mQQQ (US$ 47.56) — and, like mAAPL, the
+  oracle must still track ex-dates so the price drop is not
+  misread as a crash. Next ex-date: 18 February 2027
+  (US$ 0.98, payable 11 March 2027).
+- **Oracle-diversity review (Phase 1):** (1) Nasdaq official
+  close (primary listing venue); (2) the consolidated tape
+  (SIP) last sale; (3) an independent vendor close. Same honest
+  limit as mSPY and mAAPL: the tape and the exchange close
+  record the same trades, so the third leg must be a genuinely
+  separate computation, not a second front-end for the same
+  feed. Settlement fix: Nasdaq official close.
+  Corporate-action source: Nasdaq corporate-action data,
+  corroborated by the company's SEC filings.
+- **Why mMSFT is fifth:** it is the second US single name, the
+  second-largest listed company, and it completes the US
+  single-name trio with mAAPL and mNVDA — the three largest
+  Nasdaq names, whose oracle prints cross-check each other.
+  It is also mQQQ's third-largest holding (~6.0%), so its
+  print cross-checks against the index mirror's NAV in §6.6.
+
+### 6.6 mQQQ — Invesco QQQ Trust, Series 1 (Nasdaq)
+
+- **Scale:** net assets ~US$ 462.44 billion (Invesco-reported;
+  aggregators range US$ 453–501 billion on the same date — the
+  dive uses the issuer's figure and notes the spread),
+  ~711.7 million shares outstanding, ~100–101 holdings
+  (the Nasdaq-100), expense ratio 0.18%, inception
+  10 March 1999. The second-largest ETF on Earth after SPY,
+  and the second index mirror in the registry.
+- **Liquidity:** average daily volume ~45.7 million shares over
+  the 90-day window (Finnhub daily closes), ~US$ 32.18 billion
+  a day in traded value; on 8 December itself ~32.4 million
+  shares traded (~US$ 21.5 billion). The US$ 1M/day listing
+  threshold in §1 is cleared by a factor of ~32,000 — the
+  second-deepest liquidity in the registry after mSPY.
+- **Price:** US$ 649.73 close on 8 December 2026 (US$ 644.16 on
+  7 December, +0.86% on the day). 52-week range US$ 555.60
+  (30 March 2026) – US$ 762.86 (6 October 2026) — a 27.1%
+  peak-to-trough span. US$ 10,000 of mQQQ = 15.3910 shares;
+  at the Class A target of 180% the mint locks 0.378947 BTC —
+  the same BTC as mSPY, mAAPL and mMSFT.
+- **Volatility — Class A confirmed, no watch entry, one
+  short-window flag:** 90-day realized volatility 32.00%,
+  computed from Finnhub daily closes 10 September – 8 December
+  2026 (62 sessions; base close 10 September US$ 708.69;
+  daily log-return standard deviation 2.01% × √252). That is
+  inside the 40% Class A band in §5 with ~8 points of
+  headroom, and the 1-year window agrees — 23.75%. But the
+  last-21-session print is 41.92%, above the band on the short
+  window only: the November selloff is still inside the
+  21-session window at the 8 December review, so the March
+  2027 quarterly review is a real test, not a formality — the
+  same shape as mVALE3's rising 21-session figure, but above
+  the band rather than approaching it. The quarterly rule in
+  §5 uses the 90-day print, so this is a flag, not a watch
+  entry (§8 lists quarterly 90-day prints only). The US$ 0.7514
+  ex-distribution of 21 September 2026 falls inside the window,
+  so the print is dividend-adjusted here — adding the
+  distribution back to closes on/after the ex-date leaves it
+  at 32.00% to two decimals. The window itself is a −8.32%
+  slide (US$ 708.69 → 649.73), maximum drawdown −19.90%
+  (US$ 759.66 on 6 October to US$ 608.45 on 20 November),
+  worst single day −6.49% (5 November, US$ 691.95 → 647.05)
+  and best +7.00% (23 November, US$ 608.45 → 651.03).
+- **Distributions — not paid (WHITEPAPER.md §5.4):** quarterly,
+  US$ 3.09 a share over the trailing 12 months — US$ 0.7514
+  (ex-date 21 September 2026) + US$ 0.8135 (22 June 2026) +
+  US$ 0.7328 (23 March 2026) + US$ 0.7941 (22 December 2025) —
+  a 0.48% yield at the 8 December close. A real QQQ holder
+  receives that income; a mQQQ holder receives none — US$ 10,000
+  of mQQQ forgoes US$ 47.56 a year (verified in `simulate.py`
+  §(h)). That is the second-smallest drag in the registry, after
+  mAAPL (US$ 30.22). Next ex-date: 21 December 2026, amount not
+  yet declared at the 8 December review (the last four payments
+  ranged US$ 0.73–0.81).
+- **Oracle-diversity review (Phase 1):** three genuinely
+  independent legs — (1) Nasdaq official close and NAV published
+  by Invesco (the issuer, primary source); (2) the consolidated
+  tape (SIP) last sale; (3) an independent vendor close. Same
+  honest limit as mSPY: legs (1) and (2) ultimately record the
+  same underlying trades, so the review treats them as one
+  market-data leg plus the issuer's NAV as the independent
+  check — the NAV is computed from ~100 holdings, not from
+  QQQ's own tape, which is what makes it independent. The
+  overlap is the extra check: the three largest holdings are
+  NVDA (~8.5%), AAPL (~7.4%) and MSFT (~6.0%) — the three
+  single names already deep-dived in §6.2, §6.5 and §7 — so a
+  bad QQQ print shows up against its three largest constituents,
+  and a bad print on any of the three shows up against QQQ.
+  Settlement fix: Nasdaq official close.
+- **Why mQQQ is sixth:** it is the second ETF, and it completes
+  the first six — the Nasdaq-100 index mirror whose top three
+  holdings are already deep-dived single names. With mSPY it
+  gives the registry two index mirrors: the broad market and
+  the tech-heavy Nasdaq-100, whose volatilities (15.2% and
+  32.00%) bracket the index leg. All six of the first six Phase
+  2 assets are now deep-dived; mMXRF11 is next, as the FII and
+  corporate-action proof.
+
+### 6.7 What the deep dives changed
 
 - The Class A band is now defined (§5) instead of referenced.
 - mSPY and mAAPL are confirmed Class A with measured volatilities
@@ -435,8 +603,25 @@ not live quotes. Mint math is verified by `simulate.py` section (g).
   forgone on a R$ 10,000 position (9.58% yield). The two Brazilian
   mirrors now bracket the ranking at ~9.6% a year, against ~1.05%
   for mSPY and ~0.31% for mAAPL.
-- Four of the first six Phase 2 assets are now deep-dived; mMSFT
-  and mQQQ remain.
+- mMSFT is the second US single name that confirms Class A
+  outright — 90-day realized volatility 30.12% (dividend-adjusted
+  30.05%), 1-year 34.10% — with no watch entry. Its US$ 0.98
+  ex-dividend of 19 November 2026 falls inside the vol window,
+  so the print is dividend-adjusted here; the adjustment moves it
+  by 0.07 points only. Its income drag is US$ 77.80 a year on
+  US$ 10,000 (0.78% yield), the third-smallest in the registry.
+- mQQQ is the second ETF and the sixth deep dive — 90-day realized
+  volatility 32.00% (dividend-adjusted 32.00%), 1-year 23.75% —
+  Class A confirmed with no watch entry, but the last-21-session
+  print, 41.92%, is above the band on the short window only: the
+  November selloff is still inside that window, so the March 2027
+  quarterly review is a real test. Its income drag is US$ 47.56 a
+  year on US$ 10,000 (0.48% yield), the second-smallest in the
+  registry. Its top three holdings — NVDA (~8.5%), AAPL (~7.4%),
+  MSFT (~6.0%) — are the three single names already deep-dived,
+  so its NAV cross-checks against them.
+- All six of the first six Phase 2 assets are now deep-dived;
+  mMXRF11 is next, as the FII and corporate-action proof.
 - The illustrative prices in `simulate.py` (SPY US$ 680, AAPL
   US$ 270) are now stale against the live 8 December closes
   (US$ 724.36 and US$ 354.05), and the illustrative PETR4

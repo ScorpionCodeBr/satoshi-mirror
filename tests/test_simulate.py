@@ -19,12 +19,23 @@ from simulate import (  # noqa: E402
     CLASSES,
     INSURANCE_TARGET,
     MINT_FEE,
+    MSFT_DIV_TTM,
+    MSFT_LIVE,
+    MSFT_VOL_1Y,
+    MSFT_VOL_90D,
+    MSFT_VOL_90D_DIV_ADJ,
     MXRF11_BRL,
     PETR4_BRL,
     PETR4_DIV_TTM,
     PETR4_LIVE,
     PETR4_VOL_90D,
     PETR4_VOL_90D_DIV_ADJ,
+    QQQ_DIV_TTM,
+    QQQ_LIVE,
+    QQQ_VOL_1Y,
+    QQQ_VOL_21D,
+    QQQ_VOL_90D,
+    QQQ_VOL_90D_DIV_ADJ,
     REDEEM_FEE,
     SPY_LIVE,
     SPY_USD,
@@ -262,6 +273,84 @@ class TestDeepDives(unittest.TestCase):
         self.assertEqual(review_class([VALE3_VOL_90D], "A"),
                          ("A", "confirmed"))
 
+    def test_msft_live_close_and_mint(self):
+        self.assertEqual(MSFT_LIVE, 476.88)
+        # US$ 10,000 = 20.9696 shares; Class A 180% locks the same
+        # BTC as mSPY, mAAPL and mQQQ — collateral depends on the
+        # dollar value minted, not on the share price.
+        self.assertAlmostEqual(10_000.0 / MSFT_LIVE, 20.9696, places=4)
+        self.assertAlmostEqual(btc_to_lock(10_000.0, 1.80),
+                               0.3789473684, places=9)
+
+    def test_msft_vol_inside_band_confirmed_a(self):
+        # 90-day 30.12% (Finnhub closes 10 Sep-8 Dec 2026, 62
+        # sessions; base close 10 Sep US$ 492.44), dividend-adjusted
+        # 30.05% (US$ 0.98 ex-dividend of 19 Nov 2026 added back to
+        # closes on/after that date), 1-year 34.10%: inside the 40%
+        # band on every window, so Class A is confirmed with no
+        # watch entry — the second US single name that needs no
+        # breach-rule machinery.
+        self.assertEqual(MSFT_VOL_90D, 0.3012)
+        self.assertEqual(MSFT_VOL_90D_DIV_ADJ, 0.3005)
+        self.assertEqual(MSFT_VOL_1Y, 0.3410)
+        self.assertEqual(class_for_vol(MSFT_VOL_90D), "A")
+        self.assertEqual(class_for_vol(MSFT_VOL_90D_DIV_ADJ), "A")
+        self.assertEqual(class_for_vol(MSFT_VOL_1Y), "A")
+        self.assertEqual(review_class([MSFT_VOL_90D], "A"),
+                         ("A", "confirmed"))
+
+    def test_msft_drawdown_and_best_worst_days(self):
+        # 90-day window: US$ 492.44 (10 Sep 2026) to US$ 476.88
+        # (8 Dec), a -3.16% slide; max drawdown -19.04% (US$ 555.80
+        # on 4 Nov to US$ 450.00 on 4 Dec) — the high prints inside
+        # the window, so the drawdown is a November round trip.
+        self.assertAlmostEqual(476.88 / 492.44 - 1, -0.0316, places=3)
+        self.assertAlmostEqual(450.00 / 555.80 - 1, -0.1904, places=3)
+        # Best day +6.68% (4 Nov, US$ 520.99 -> 555.80), worst
+        # -3.67% (4 Dec, US$ 467.11 -> 450.00).
+        self.assertAlmostEqual(555.80 / 520.99 - 1, 0.0668, places=3)
+        self.assertAlmostEqual(450.00 / 467.11 - 1, -0.0366, places=3)
+
+    def test_qqq_live_close_and_mint(self):
+        self.assertEqual(QQQ_LIVE, 649.73)
+        # US$ 10,000 = 15.3910 shares; Class A 180% locks the same
+        # BTC as mSPY, mAAPL and mMSFT.
+        self.assertAlmostEqual(10_000.0 / QQQ_LIVE, 15.3910, places=4)
+        self.assertAlmostEqual(btc_to_lock(10_000.0, 1.80),
+                               0.3789473684, places=9)
+
+    def test_qqq_vol_inside_band_confirmed_a(self):
+        # 90-day 32.00% (Finnhub closes 10 Sep-8 Dec 2026, 62
+        # sessions; base close 10 Sep US$ 708.69), dividend-adjusted
+        # 32.00% (US$ 0.7514 ex-distribution of 21 Sep 2026 added
+        # back — unchanged to two decimals), 1-year 23.75%: inside
+        # the 40% band, so Class A is confirmed with no watch entry.
+        # The 21-session print, 41.92%, is above the band on the
+        # short window only — a flag for the March 2027 review, not
+        # a watch entry, because the quarterly rule uses the 90-day
+        # print.
+        self.assertEqual(QQQ_VOL_90D, 0.3200)
+        self.assertEqual(QQQ_VOL_90D_DIV_ADJ, 0.3200)
+        self.assertEqual(QQQ_VOL_1Y, 0.2375)
+        self.assertEqual(QQQ_VOL_21D, 0.4192)
+        self.assertEqual(class_for_vol(QQQ_VOL_90D), "A")
+        self.assertEqual(class_for_vol(QQQ_VOL_90D_DIV_ADJ), "A")
+        self.assertEqual(class_for_vol(QQQ_VOL_1Y), "A")
+        self.assertEqual(class_for_vol(QQQ_VOL_21D), "B")
+        self.assertEqual(review_class([QQQ_VOL_90D], "A"),
+                         ("A", "confirmed"))
+
+    def test_qqq_drawdown_and_best_worst_days(self):
+        # 90-day window: US$ 708.69 (10 Sep 2026) to US$ 649.73
+        # (8 Dec), a -8.32% slide; max drawdown -19.90% (US$ 759.66
+        # on 6 Oct to US$ 608.45 on 20 Nov).
+        self.assertAlmostEqual(649.73 / 708.69 - 1, -0.0832, places=3)
+        self.assertAlmostEqual(608.45 / 759.66 - 1, -0.1990, places=3)
+        # Worst day -6.49% (5 Nov, US$ 691.95 -> 647.05), best
+        # +7.00% (23 Nov, US$ 608.45 -> 651.03).
+        self.assertAlmostEqual(647.05 / 691.95 - 1, -0.0649, places=3)
+        self.assertAlmostEqual(651.03 / 608.45 - 1, 0.0700, places=3)
+
     def test_vale3_peak_to_trough_fall_and_adr(self):
         # 90-day window: R$ 79.10 (9 Sep 2026) to R$ 55.19 (24 Nov),
         # a -30.23% drawdown; 90-day return -25.84% (79.02 -> 58.60).
@@ -307,6 +396,31 @@ class TestIncomeDrag(unittest.TestCase):
                                places=2)
         # 9.66% yield at the 8 Dec close — the sharpest drag so far.
         self.assertAlmostEqual(PETR4_DIV_TTM / PETR4_LIVE, 0.0966, places=3)
+
+    def test_msft_holder_forgoes_77_80_a_year(self):
+        # US$ 3.71/share trailing 12 months (US$ 0.98 ex 19 Nov
+        # 2026 + US$ 0.91 ex 20 Aug + US$ 0.91 ex 21 May + US$ 0.91
+        # ex 19 Feb 2026) on 20.9696 shares.
+        drag = (10_000.0 / MSFT_LIVE) * MSFT_DIV_TTM
+        self.assertAlmostEqual(MSFT_DIV_TTM, 0.98 + 0.91 + 0.91 + 0.91,
+                               places=9)
+        self.assertAlmostEqual(drag, 77.80, places=2)
+        # 0.78% yield at the 8 Dec close — the third-smallest drag
+        # in the registry, after mAAPL (0.31%) and mQQQ (0.48%).
+        self.assertAlmostEqual(MSFT_DIV_TTM / MSFT_LIVE, 0.0078, places=3)
+
+    def test_qqq_holder_forgoes_47_56_a_year(self):
+        # US$ 3.09/share trailing 12 months (US$ 0.7514 ex 21 Sep
+        # 2026 + US$ 0.8135 ex 22 Jun + US$ 0.7328 ex 23 Mar
+        # + US$ 0.7941 ex 22 Dec 2025) on 15.3910 shares.
+        drag = (10_000.0 / QQQ_LIVE) * QQQ_DIV_TTM
+        self.assertAlmostEqual(QQQ_DIV_TTM,
+                               0.7514 + 0.8135 + 0.7328 + 0.7941,
+                               places=2)  # 3.09 is the published TTM figure, rounded
+        self.assertAlmostEqual(drag, 47.56, places=2)
+        # 0.48% yield at the 8 Dec close — the second-smallest drag
+        # in the registry, after mAAPL (0.31%).
+        self.assertAlmostEqual(QQQ_DIV_TTM / QQQ_LIVE, 0.0048, places=3)
 
     def test_vale3_holder_forgoes_957_76_brl_a_year(self):
         # R$ 5.61249/share trailing 12 months (R$ 2.03072 ex 12 Aug

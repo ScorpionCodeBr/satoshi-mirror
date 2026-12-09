@@ -56,6 +56,18 @@ VALE3 31.39% computed here from Finnhub daily closes 9 Sep-8 Dec
 2026 (62 sessions; daily log-return std 1.98% x sqrt(252)) — no
 ex-dividend fell inside the window (last ex-date 12 Aug 2026), so
 no dividend adjustment applies; 1-year realized vol 30.17%.
+MSFT 30.12% computed here from Finnhub daily closes 10 Sep-8 Dec
+2026 (62 sessions; base close 10 Sep US$ 492.44) — the dividend-
+adjusted figure, adding the US$ 0.98 ex-dividend of 19 Nov 2026
+back to closes on/after that date, is 30.05%; 1-year realized vol
+34.10%, last-21-session 31.76%.
+QQQ 32.00% computed here from Finnhub daily closes 10 Sep-8 Dec
+2026 (62 sessions; base close 10 Sep US$ 708.69) — the dividend-
+adjusted figure, adding the US$ 0.7514 ex-distribution of 21 Sep
+2026 back to closes on/after that date, is 32.00% (unchanged to
+two decimals); 1-year realized vol 23.75%, last-21-session 41.92%
+— above the band on the short window, the one short-window flag
+in this round (see ASSET_REGISTRY.md section 6.6).
 """
 
 # ---------------------------------------------------------------- rates
@@ -95,6 +107,40 @@ VALE3_VOL_1Y = 0.3017
 # + R$ 3.58177 (ex-date 12 Dec 2025: R$ 1.2441 + R$ 0.7681
 # + R$ 1.5695, per ADVFN/stockanalysis ex-date tables).
 VALE3_DIV_TTM = 5.61249
+
+# Live closes for the mMSFT and mQQQ deep dives (section (g)),
+# 8 Dec 2026.
+MSFT_LIVE = 476.88
+QQQ_LIVE = 649.73
+# MSFT 90-day realized volatility, annualized, 10 Sep-8 Dec 2026
+# (Finnhub daily closes, 62 sessions; base close 10 Sep
+# US$ 492.44), the dividend-adjusted figure (US$ 0.98 ex-dividend
+# of 19 Nov 2026 added back to closes on/after that date), and
+# 1-year realized volatility over the 252-session Finnhub series.
+MSFT_VOL_90D = 0.3012
+MSFT_VOL_90D_DIV_ADJ = 0.3005
+MSFT_VOL_1Y = 0.3410
+# MSFT dividends, trailing 12 months: US$ 0.98 (ex-date 19 Nov
+# 2026) + US$ 0.91 (20 Aug 2026) + US$ 0.91 (21 May 2026)
+# + US$ 0.91 (19 Feb 2026) — the September 2026 raise, from
+# US$ 0.91 to US$ 0.98 a quarter, is the first of the four.
+MSFT_DIV_TTM = 3.71
+# QQQ 90-day realized volatility, annualized, 10 Sep-8 Dec 2026
+# (Finnhub daily closes, 62 sessions; base close 10 Sep
+# US$ 708.69), the dividend-adjusted figure (US$ 0.7514
+# ex-distribution of 21 Sep 2026 added back to closes on/after
+# that date — unchanged to two decimals), 1-year realized
+# volatility, and last-21-session realized volatility (above the
+# 40% band on the short window only; the quarterly rule in
+# ASSET_REGISTRY.md section 5 uses the 90-day print).
+QQQ_VOL_90D = 0.3200
+QQQ_VOL_90D_DIV_ADJ = 0.3200
+QQQ_VOL_1Y = 0.2375
+QQQ_VOL_21D = 0.4192
+# QQQ distributions, trailing 12 months: US$ 0.7514 (ex-date
+# 21 Sep 2026) + US$ 0.8135 (22 Jun 2026) + US$ 0.7328
+# (23 Mar 2026) + US$ 0.7941 (22 Dec 2025).
+QQQ_DIV_TTM = 3.09
 
 # Class A volatility band (ASSET_REGISTRY.md section 5): an asset
 # stays in Class A while its 90-day realized volatility, annualized,
@@ -328,7 +374,8 @@ if __name__ == "__main__":
     print("\n== (g) First-asset deep dives, live 8 Dec 2026 closes "
           "(ASSET_REGISTRY.md sections 5-6) ==")
     print("SPY US$ 724.36 | AAPL US$ 354.05 | PETR4 R$ 40.59 | "
-          "VALE3 R$ 58.60 | USD/BRL 5.71 | BTC/USD US$ 47,500. "
+          "VALE3 R$ 58.60 | MSFT US$ 476.88 | QQQ US$ 649.73 | "
+          "USD/BRL 5.71 | BTC/USD US$ 47,500. "
           "Class A band: 90-day realized vol <= 40%.\n")
     for ticker, price, vol, vol_note in [
             ("mSPY", SPY_LIVE, 0.152, "15.2% ann. over last 252 sessions"),
@@ -423,6 +470,74 @@ if __name__ == "__main__":
     # FX-fix timing, tighter than the PETR4 ADR check (+2.62%).
     print(f"   ADR check: VALE US$ 10.21 implies R$ {10.21 * USD_BRL_LIVE:.2f} "
           f"(-0.51% vs B3)")
+    # mMSFT: the fifth deep dive, and the second US single name
+    # (ASSET_REGISTRY.md section 6.5). Like mVALE3 it confirms
+    # Class A outright — 90-day realized vol 30.12%, dividend-
+    # adjusted 30.05%, 1-year 34.10%, last-21-session 31.76% —
+    # with no watch entry and no breach-rule machinery needed.
+    # The 90-day window is a -3.16% slide (US$ 492.44 on 10 Sep
+    # to US$ 476.88 on 8 Dec) with a -19.04% maximum drawdown
+    # (US$ 555.80 on 4 Nov to US$ 450.00 on 4 Dec): the high
+    # prints inside the window, so the drawdown is a November
+    # round trip, not a slow bleed. Best single day +6.68%
+    # (4 Nov, US$ 520.99 -> 555.80), worst -3.67% (4 Dec,
+    # US$ 467.11 -> 450.00). The US$ 0.98 ex-dividend of
+    # 19 Nov 2026 falls inside the window, so the vol print
+    # is dividend-adjusted here — the adjustment moves it by
+    # 0.07 points only, because the dividend is 0.2% of the
+    # price; the breach is not a dividend artefact in either
+    # direction. A US$ 10,000 mint locks 0.378947 BTC at
+    # Class A 180% — the same BTC as mSPY and mAAPL, because
+    # collateral depends on the dollar value minted, not on
+    # the share price.
+    msft_shares = 10_000.0 / MSFT_LIVE
+    msft_btc_180 = btc_to_lock(10_000.0, 1.80)
+    msft_cls, msft_status = review_class([MSFT_VOL_90D], "A")
+    print(f"mMSFT: US$ 10,000 = {msft_shares:.4f} shares at US$ {MSFT_LIVE:.2f}; "
+          f"Class A 180% collateral = {msft_btc_180:.6f} BTC")
+    print(f"   90-day realized vol {MSFT_VOL_90D*100:.2f}% "
+          f"(div-adjusted {MSFT_VOL_90D_DIV_ADJ*100:.2f}%, 1-year "
+          f"{MSFT_VOL_1Y*100:.2f}%) -> band test "
+          f"Class {class_for_vol(MSFT_VOL_90D)}, registry Class "
+          f"{msft_cls} ({msft_status})")
+    msft_dd = 450.00 / 555.80 - 1
+    print(f"   90-day return -3.16%; peak-to-trough 555.80 -> 450.00: "
+          f"{msft_dd*100:.2f}% (best day +6.68% on 4 Nov, "
+          f"worst -3.67% on 4 Dec)")
+    # mQQQ: the sixth deep dive, and the second ETF
+    # (ASSET_REGISTRY.md section 6.6). It confirms Class A
+    # outright too — 90-day realized vol 32.00%, dividend-
+    # adjusted 32.00% (unchanged to two decimals), 1-year
+    # 23.75% — with no watch entry. The one flag is the
+    # last-21-session print, 41.92%, above the band on the
+    # short window only: the November selloff is still inside
+    # the 21-session window at the 8 Dec review, so the March
+    # 2027 quarterly review is a real test, not a formality —
+    # the same shape as mVALE3's rising 21-session figure, but
+    # above the band rather than approaching it. The 90-day
+    # window is a -8.32% slide (US$ 708.69 on 10 Sep to
+    # US$ 649.73 on 8 Dec) with a -19.90% maximum drawdown
+    # (US$ 759.66 on 6 Oct to US$ 608.45 on 20 Nov), worst
+    # single day -6.49% (5 Nov, US$ 691.95 -> 647.05) and best
+    # +7.00% (23 Nov, US$ 608.45 -> 651.03). The US$ 0.7514
+    # ex-distribution of 21 Sep 2026 falls inside the window,
+    # so the vol print is dividend-adjusted here as well. A
+    # US$ 10,000 mint locks 0.378947 BTC at Class A 180% —
+    # the same BTC as mSPY, mAAPL and mMSFT.
+    qqq_shares = 10_000.0 / QQQ_LIVE
+    qqq_btc_180 = btc_to_lock(10_000.0, 1.80)
+    qqq_cls, qqq_status = review_class([QQQ_VOL_90D], "A")
+    print(f"mQQQ: US$ 10,000 = {qqq_shares:.4f} shares at US$ {QQQ_LIVE:.2f}; "
+          f"Class A 180% collateral = {qqq_btc_180:.6f} BTC")
+    print(f"   90-day realized vol {QQQ_VOL_90D*100:.2f}% "
+          f"(div-adjusted {QQQ_VOL_90D_DIV_ADJ*100:.2f}%, 1-year "
+          f"{QQQ_VOL_1Y*100:.2f}%, 21-session {QQQ_VOL_21D*100:.2f}%) "
+          f"-> band test Class {class_for_vol(QQQ_VOL_90D)}, "
+          f"registry Class {qqq_cls} ({qqq_status})")
+    qqq_dd = 608.45 / 759.66 - 1
+    print(f"   90-day return -8.32%; peak-to-trough 759.66 -> 608.45: "
+          f"{qqq_dd*100:.2f}% (worst day -6.49% on 5 Nov, "
+          f"best +7.00% on 23 Nov)")
     # NVDA evidence: 52-week high US$ 243.37 (6 Oct 2026) to low
     # US$ 124.50 (20 Nov 2026) is a -48.84% peak-to-trough fall;
     # Gale Finance records a -47.5% maximum drawdown over the same
@@ -468,6 +583,34 @@ if __name__ == "__main__":
     assert class_for_vol(VALE3_VOL_90D) == "A"       # 31.39% inside band
     assert class_for_vol(VALE3_VOL_1Y) == "A"        # 30.17% inside band
     assert review_class([VALE3_VOL_90D], "A") == ("A", "confirmed")
+    # mMSFT: same US$ 10,000 at Class A 180% locks the same BTC as
+    # mSPY, mAAPL and mQQQ — collateral depends on the dollar value
+    # minted, not on the share price.
+    assert abs(10_000.0 / MSFT_LIVE - 20.9696) < 1e-3
+    assert abs(msft_btc_180 - 0.378947) < 1e-6
+    assert abs(msft_dd - (-0.1904)) < 1e-3
+    assert abs(476.88 / 492.44 - 1 - (-0.0316)) < 1e-3  # 90-day return
+    assert abs(555.80 / 520.99 - 1 - 0.0668) < 1e-3    # best day, 4 Nov
+    assert abs(450.00 / 467.11 - 1 - (-0.0366)) < 1e-3  # worst day, 4 Dec
+    assert class_for_vol(MSFT_VOL_90D) == "A"         # 30.12% inside band
+    assert class_for_vol(MSFT_VOL_90D_DIV_ADJ) == "A"  # 30.05% div-adjusted
+    assert class_for_vol(MSFT_VOL_1Y) == "A"          # 34.10% inside band
+    assert review_class([MSFT_VOL_90D], "A") == ("A", "confirmed")
+    # mQQQ: the same US$ 10,000 mint as the other US assets.
+    assert abs(10_000.0 / QQQ_LIVE - 15.3910) < 1e-3
+    assert abs(qqq_btc_180 - 0.378947) < 1e-6
+    assert abs(qqq_dd - (-0.1990)) < 1e-3
+    assert abs(649.73 / 708.69 - 1 - (-0.0832)) < 1e-3  # 90-day return
+    assert abs(647.05 / 691.95 - 1 - (-0.0649)) < 1e-3  # worst day, 5 Nov
+    assert abs(651.03 / 608.45 - 1 - 0.0700) < 1e-3    # best day, 23 Nov
+    assert class_for_vol(QQQ_VOL_90D) == "A"          # 32.00% inside band
+    assert class_for_vol(QQQ_VOL_90D_DIV_ADJ) == "A"   # 32.00% div-adjusted
+    assert class_for_vol(QQQ_VOL_1Y) == "A"           # 23.75% inside band
+    assert class_for_vol(QQQ_VOL_21D) == "B"  # 41.92%: above the band on
+    # the 21-session window only — the quarterly rule uses the 90-day
+    # print, so this is a flag for the March 2027 review, not a watch
+    # entry (ASSET_REGISTRY.md section 6.6).
+    assert review_class([QQQ_VOL_90D], "A") == ("A", "confirmed")
 
     # --------------------------------------- (h) income: price only
     print("\n== (h) Income: the mirror pays none (WHITEPAPER.md 5.4) ==")
@@ -509,6 +652,26 @@ if __name__ == "__main__":
     print(f"mVALE3: R$ 10,000 = {vale3_shares:.4f} shares; real holder gets "
           f"R$ {vale3_drag_brl:.2f}/year (US$ {vale3_drag_usd:.2f}), "
           f"mirror holder gets R$ 0.00")
+    # mMSFT: Microsoft pays quarterly, US$ 3.71/share over the
+    # trailing 12 months — US$ 0.98 (ex-date 19 Nov 2026, the
+    # September 2026 raise from US$ 0.91) + US$ 0.91 (20 Aug
+    # 2026) + US$ 0.91 (21 May 2026) + US$ 0.91 (19 Feb 2026) —
+    # a 0.78% yield at the 8 Dec close. A US$ 10,000 mMSFT holder
+    # forgoes US$ 77.80 a year and receives US$ 0.00 from the
+    # mirror. Next ex-date: 18 Feb 2027 (US$ 0.98).
+    msft_drag = msft_shares * MSFT_DIV_TTM
+    print(f"mMSFT: US$ 10,000 = {msft_shares:.4f} shares; real holder gets "
+          f"US$ {msft_drag:.2f}/year, mirror holder gets US$ 0.00")
+    # mQQQ: the trust distributes quarterly, US$ 3.09/share over
+    # the trailing 12 months — US$ 0.7514 (ex-date 21 Sep 2026)
+    # + US$ 0.8135 (22 Jun 2026) + US$ 0.7328 (23 Mar 2026)
+    # + US$ 0.7941 (22 Dec 2025) — a 0.48% yield at the 8 Dec
+    # close. A US$ 10,000 mQQQ holder forgoes US$ 47.56 a year
+    # and receives US$ 0.00 from the mirror. Next ex-date:
+    # 21 Dec 2026, amount not yet declared at the 8 Dec review.
+    qqq_drag = qqq_shares * QQQ_DIV_TTM
+    print(f"mQQQ: US$ 10,000 = {qqq_shares:.4f} shares; real holder gets "
+          f"US$ {qqq_drag:.2f}/year, mirror holder gets US$ 0.00")
     assert abs(spy_drag - 104.64) < 0.01
     assert abs(aapl_drag - 30.22) < 0.01
     assert abs(petr4_drag_brl - 966.39) < 0.01
@@ -518,6 +681,12 @@ if __name__ == "__main__":
     assert abs(vale3_drag_brl - 957.76) < 0.01
     assert abs(vale3_drag_usd - 167.73) < 0.01
     assert abs(VALE3_DIV_TTM / VALE3_LIVE - 0.0958) < 1e-3  # 9.58% yield
+    assert abs(MSFT_DIV_TTM - (0.98 + 0.91 + 0.91 + 0.91)) < 1e-9
+    assert abs(msft_drag - 77.80) < 0.01
+    assert abs(MSFT_DIV_TTM / MSFT_LIVE - 0.0078) < 1e-3  # 0.78% yield
+    assert abs(QQQ_DIV_TTM - (0.7514 + 0.8135 + 0.7328 + 0.7941)) < 0.01  # 3.09 is the published TTM figure, rounded
+    assert abs(qqq_drag - 47.56) < 0.01
+    assert abs(QQQ_DIV_TTM / QQQ_LIVE - 0.0048) < 1e-3  # 0.48% yield
 
     print("\nAll rows match WHITEPAPER.md sections 3, 5.4, 7, 8, 9 and 10, "
           "and ASSET_REGISTRY.md sections 5-6.")

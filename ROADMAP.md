@@ -40,6 +40,24 @@
   case yet. `simulate.py` sections (g)+(h) extended + 4 new tests
   (40 total, all passing). Four of the first six Phase 2 assets
   are now deep-dived; mMSFT and mQQQ remain.
+- mMSFT + mQQQ deep-dives DONE 9 Dec 2026 (ASSET_REGISTRY.md
+  §6.5–6.6): live 8 Dec 2026 closes MSFT US$ 476.88 and QQQ
+  US$ 649.73, 90-day realized vols 30.12% and 32.00%
+  (dividend-adjusted 30.05% and 32.00% — both ex-dates fall
+  inside the vol window, so both prints are adjusted) — Class A
+  confirmed for both, no watch entry. QQQ's last-21-session
+  print, 41.92%, is above the band on the short window only, so
+  the March 2027 quarterly review is a real test; the quarterly
+  rule uses the 90-day print, so it is a flag, not a watch entry.
+  Income drags US$ 77.80/year (mMSFT, 0.78% yield) and
+  US$ 47.56/year (mQQQ, 0.48% yield) on US$ 10,000 — the
+  third- and second-smallest in the registry. QQQ's top three
+  holdings (NVDA ~8.5%, AAPL ~7.4%, MSFT ~6.0%) are the three
+  single names already deep-dived, so its NAV cross-checks
+  against them. `simulate.py` sections (g)+(h) extended + 8 new
+  tests (48 total, all passing). All six of the first six Phase 2
+  assets are now deep-dived; mMXRF11 is next, as the FII and
+  corporate-action proof.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
