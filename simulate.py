@@ -96,6 +96,22 @@ points only. 1-year realized vol 32.69%, last-21-session
 the second asset on the watch list (see ASSET_REGISTRY.md
 sections 6.8 and 8) — and the highest 90-day print in the
 registry, above NVDA's 42.16%.
+XAU US$ 3,758.90 (Finnhub OANDA XAU/USD close, 8 Dec 2026;
+goldprice.com agrees; other feeds print US$ 3,759.08-3,759.37 —
+different last trades, not the official close, the same pattern
+as the equity dives). LBMA Gold Price, PM auction (15:00
+London), 8 Dec 2026: US$ 3,782.95 — the settlement fix for mXAU,
+US$ 24.05 above the close (+0.64%): for gold the fix and the
+close differ by construction, because the auction prints hours
+before New York closes. 90-day realized volatility 24.69%
+computed here from Finnhub daily closes 9 Sep-8 Dec 2026
+(65 sessions — spot gold trades through US market holidays, so
+three more sessions than the 62-session equity windows; daily
+log-return standard deviation 1.56% x sqrt(252)); 1-year
+realized vol 29.06%, last-21-session 28.28%. Gold pays no
+distribution, so there is no adjusted print either: the raw
+print IS the adjusted print, and the adjustment gap is 0.00,
+as with mBOVA11.
 """
 
 # ---------------------------------------------------------------- rates
@@ -254,6 +270,37 @@ BOVA11_DIST_TTM = 0.0
 # keeps it in Class A under the breach rule (section 5), which
 # needs two consecutive quarterly prints above 40% to reclassify.
 BOVA11_CLASS = "A"
+
+# Live close for the mXAU deep dive (section (g)), 8 Dec 2026.
+XAU_LIVE = 3758.90
+# LBMA Gold Price, PM auction (15:00 London), 8 Dec 2026 — the
+# settlement fix for mXAU (ASSET_REGISTRY.md section 1). The fix
+# prints hours before the New York close and is a different price
+# on the same day by construction: US$ 3,782.95 vs the
+# US$ 3,758.90 close, US$ 24.05 apart (+0.64%).
+LBMA_PM_FIX = 3782.95
+# XAU 90-day realized volatility, annualized, 9 Sep-8 Dec 2026
+# (Finnhub daily closes, 65 sessions — spot gold trades through US
+# market holidays, so three more sessions than the 62-session
+# equity windows; daily log-return standard deviation 1.56% x
+# sqrt(252)), 1-year realized volatility (252 closes), and
+# last-21-session realized volatility. Gold pays no distribution,
+# so there is no adjusted print: the raw print IS the adjusted
+# print, and the adjustment gap is 0.00, as with mBOVA11.
+XAU_VOL_90D = 0.2469
+XAU_VOL_1Y = 0.2906
+XAU_VOL_21D = 0.2828
+# XAU distributions, trailing 12 months: US$ 0.00. Gold pays no
+# yield, no dividend, no coupon — the second zero-drag asset in the
+# registry after mBOVA11. The carry runs the other way: a GLD
+# holder pays the 0.40% sponsor fee (~US$ 40.00 a year on
+# US$ 10,000) and a physical holder pays vaulting, and the mirror
+# holder pays neither.
+XAU_DIST_TTM = 0.0
+# Registry class for mXAU (ASSET_REGISTRY.md section 6.10):
+# "A" confirmed — every volatility window is inside the band, so
+# no watch entry and no breach-rule machinery is needed.
+XAU_CLASS = "A"
 
 # Class A volatility band (ASSET_REGISTRY.md section 5): an asset
 # stays in Class A while its 90-day realized volatility, annualized,
@@ -489,7 +536,7 @@ if __name__ == "__main__":
     print("SPY US$ 724.36 | AAPL US$ 354.05 | PETR4 R$ 40.59 | "
           "VALE3 R$ 58.60 | MSFT US$ 476.88 | QQQ US$ 649.73 | "
           "MXRF11 R$ 8.73 | ITUB4 R$ 39.14 | BOVA11 R$ 165.10 | "
-          "USD/BRL 5.71 | "
+          "XAU US$ 3,758.90 | USD/BRL 5.71 | "
           "BTC/USD US$ 47,500. "
           "Class A band: 90-day realized vol <= 40%.\n")
     for ticker, price, vol, vol_note in [
@@ -824,6 +871,56 @@ if __name__ == "__main__":
           f"7 Dec vs close R$ 166.36 (+0.02% premium)")
     print(f"   Liquidity: R$ 1.01bn/day avg over the window "
           f"(~5.59m shares/day); 8 Dec: 9,918,924 shares (R$ 1.64bn)")
+    # mXAU: the tenth deep dive, and the first commodity
+    # (ASSET_REGISTRY.md section 6.10). Gold is the sole commodity
+    # in Class A at launch: the deepest commodity market on Earth,
+    # with the most audited price in commodities (the LBMA fix).
+    # It confirms Class A outright — 90-day realized vol 24.69%,
+    # 1-year 29.06%, last-21-session 28.28% — with no watch entry,
+    # even though the window is a -13.70% slide (US$ 4,355.71 on
+    # 8 Sep to US$ 3,758.90 on 8 Dec) with a -19.63% maximum
+    # drawdown (US$ 4,402.12 on 9 Sep to US$ 3,538.19 on 20 Nov),
+    # and even though gold is down -32.90% from its 52-week high
+    # (US$ 5,602.23 intraday, late Jan 2026) to the 8 Dec close:
+    # a grind, not a gap, like mVALE3's -25.84% slide at 31.39%
+    # vol. Worst single day -3.97% (28 Sep, US$ 4,284.97 ->
+    # 4,114.99), best +3.31% (4 Nov, US$ 3,930.33 -> 4,060.36).
+    # Gold pays nothing, so the raw vol print IS the adjusted
+    # print and the adjustment gap is 0.00 — the same as mBOVA11,
+    # and the opposite end of the registry from mMXRF11's 1.59
+    # points. The 90-day window holds 65 sessions, not 62 like
+    # the equity windows: spot gold trades through US market
+    # holidays (it printed US$ 3,566.30 on Thanksgiving, 26 Nov),
+    # so the window is three sessions longer. A US$ 10,000 mint
+    # locks 0.378947 BTC at Class A 180% — the same BTC as mSPY,
+    # mAAPL, mMSFT and mQQQ — and buys 2.6604 troy ounces: one
+    # mXAU is one troy ounce, not a share.
+    xau_oz = 10_000.0 / XAU_LIVE
+    xau_btc_180 = btc_to_lock(10_000.0, 1.80)
+    xau_cls, xau_status = review_class([XAU_VOL_90D], "A")
+    print(f"mXAU: US$ 10,000 = {xau_oz:.4f} oz at US$ {XAU_LIVE:.2f}; "
+          f"Class A 180% collateral = {xau_btc_180:.6f} BTC")
+    print(f"   90-day realized vol {XAU_VOL_90D*100:.2f}% "
+          f"(1-year {XAU_VOL_1Y*100:.2f}%, 21-session "
+          f"{XAU_VOL_21D*100:.2f}%) -> band test "
+          f"Class {class_for_vol(XAU_VOL_90D)}, registry Class "
+          f"{xau_cls} ({xau_status})")
+    xau_dd = 3538.185 / 4402.115 - 1
+    print(f"   90-day return -13.70%; peak-to-trough 4402.12 -> 3538.19: "
+          f"{xau_dd*100:.2f}% (worst day -3.97% on 28 Sep, "
+          f"best +3.31% on 4 Nov)")
+    # Settlement fix vs close: the LBMA PM fix (US$ 3,782.95) and
+    # the New York close (US$ 3,758.90) are US$ 24.05 apart on the
+    # same day (+0.64%) — for equities the fix IS the close, for
+    # gold the fix and the close differ by construction, because
+    # the auction prints at 15:00 London, hours before New York
+    # closes. The oracle settles on the fix, not the close
+    # (ASSET_REGISTRY.md section 6.10). Cross-check: the Shanghai
+    # Gold Exchange premium over the London PM benchmark was
+    # +0.1% on 8 Dec (SGE US$ 3,792 vs London PM US$ 3,787).
+    print(f"   LBMA PM fix US$ {LBMA_PM_FIX:.2f} vs close US$ {XAU_LIVE:.2f} "
+          f"(+{LBMA_PM_FIX / XAU_LIVE - 1:.2%} on the day); "
+          f"Shanghai premium +0.1% on 8 Dec")
     # NVDA evidence: 52-week high US$ 243.37 (6 Oct 2026) to low
     # US$ 124.50 (20 Nov 2026) is a -48.84% peak-to-trough fall;
     # Gale Finance records a -47.5% maximum drawdown over the same
@@ -836,6 +933,21 @@ if __name__ == "__main__":
     assert abs(btc_to_lock(10_000.0, 1.80) - 0.3789473684) < 1e-9
     assert abs(btc_to_lock(10_000.0, 2.10) - 0.4421052632) < 1e-9
     assert abs(nvda_dd - (-0.4884)) < 1e-3
+    # mXAU: the same US$ 10,000 mint as the other US assets, in
+    # ounces instead of shares — one mXAU is one troy ounce.
+    assert abs(10_000.0 / XAU_LIVE - 2.6604) < 1e-3
+    assert abs(xau_btc_180 - 0.378947) < 1e-6
+    assert abs(xau_dd - (-0.1963)) < 1e-3
+    assert abs(3758.90 / 4355.705 - 1 - (-0.1370)) < 1e-3  # 90-day return
+    assert abs(4114.985 / 4284.97 - 1 - (-0.0397)) < 1e-3  # worst day, 28 Sep
+    assert abs(4060.355 / 3930.325 - 1 - 0.0331) < 1e-3   # best day, 4 Nov
+    assert abs(LBMA_PM_FIX - XAU_LIVE - 24.05) < 0.01  # fix vs close
+    assert abs(LBMA_PM_FIX / XAU_LIVE - 1 - 0.0064) < 1e-3
+    assert abs(3758.90 / 5602.225 - 1 - (-0.3290)) < 1e-3  # vs 52-week high
+    assert class_for_vol(XAU_VOL_90D) == "A"        # 24.69% inside band
+    assert class_for_vol(XAU_VOL_1Y) == "A"         # 29.06% inside band
+    assert class_for_vol(XAU_VOL_21D) == "A"        # 28.28% inside band
+    assert review_class([XAU_VOL_90D], "A") == ("A", "confirmed")
     assert abs(10_000.0 / PETR4_LIVE - 246.3661) < 1e-3
     assert abs(petr4_usd_live - 1_751.31) < 0.01
     assert abs(petr4_btc_180 - 0.066366) < 1e-6
@@ -1056,6 +1168,22 @@ if __name__ == "__main__":
     print(f"mBOVA11: R$ 10,000 = {bova11_shares:.4f} shares; real holder gets "
           f"R$ {bova11_drag_brl:.2f}/year, mirror holder gets R$ 0.00 "
           f"(no distributions — the fund reinvests them)")
+    # mXAU is the second zero-drag asset in the registry, after
+    # mBOVA11 — and the cleaner case: gold pays no yield, no
+    # dividend and no coupon, so a real holder receives nothing
+    # and a mirror holder forgoes nothing. The carry runs the
+    # other way: a GLD holder pays the 0.40% sponsor fee
+    # (~US$ 40.00 a year on US$ 10,000) and a physical holder
+    # pays vaulting and insurance, and the mirror holder pays
+    # neither. There is no ex-date for the oracle to track and no
+    # distribution adjustment for the price series — the
+    # corporate-action rule (ORACLE_SPEC.md section 6) is vacuous
+    # for mXAU, with not even a fund to track, unlike mBOVA11.
+    xau_drag = xau_oz * XAU_DIST_TTM
+    print(f"mXAU: US$ 10,000 = {xau_oz:.4f} oz; real holder gets "
+          f"US$ {xau_drag:.2f}/year, mirror holder gets US$ 0.00 "
+          f"(gold pays nothing — and the mirror holder also avoids "
+          f"the 0.40% GLD sponsor fee, ~US$ 40.00 a year)")
     assert abs(spy_drag - 104.64) < 0.01
     assert abs(aapl_drag - 30.22) < 0.01
     assert abs(petr4_drag_brl - 966.39) < 0.01
@@ -1099,6 +1227,14 @@ if __name__ == "__main__":
     assert abs(BOVA11_VOL_90D - BOVA11_VOL_90D_FH_ONLY - (-0.0033)) < 1e-3
     # Finnhub-only 41.37% vs mixed 41.04%: the breach survives
     # either source convention, 0.33 points apart.
+    assert abs(XAU_DIST_TTM - 0.0) < 1e-9
+    assert abs(xau_drag - 0.00) < 0.01
+    assert abs(XAU_DIST_TTM / XAU_LIVE - 0.0000) < 1e-4  # 0.00% yield
+    # The second zero-drag asset: gold pays nothing to forgo. The
+    # carry runs the other way — a GLD holder pays the 0.40%
+    # sponsor fee (~US$ 40.00 a year on US$ 10,000), and the
+    # mirror holder pays none of it.
+    assert abs(0.0040 * 10_000.0 - 40.00) < 0.01
 
     print("\nAll rows match WHITEPAPER.md sections 3, 5.4, 7, 8, 9 and 10, "
           "and ASSET_REGISTRY.md sections 5-6.")

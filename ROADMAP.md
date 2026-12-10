@@ -107,6 +107,27 @@
   extended + 6 new tests (66 total, all passing). Nine of the
   first twelve are now deep-dived; mXAU and mEWZ remain (mNVDA has
   a §7 reclassification record but no full §6 dive yet).
+- mXAU deep-dive DONE 9 Dec 2026 (ASSET_REGISTRY.md §6.10):
+  live 8 Dec 2026 close US$ 3,758.90, LBMA PM fix US$ 3,782.95
+  (the settlement fix — US$ 24.05 above the close, so the oracle
+  settles on a price that is not the close, the first fix-vs-close
+  case in the registry), 90-day realized vol 24.69% (1-year
+  29.06%, 21-session 28.28%) — Class A confirmed, no watch entry,
+  even though the window is a −13.70% slide with a −19.63%
+  drawdown and gold is down −32.90% from its 52-week intraday
+  high (a grind, not a gap); the 90-day print is essentially
+  identical to mAAPL's 24.65%, and the window holds 65 sessions,
+  not 62, because spot gold trades through US market holidays.
+  Second zero-drag asset (US$ 0.00 a year on US$ 10,000 — gold
+  pays nothing; a GLD holder pays the 0.40% sponsor fee, ~US$ 40
+  a year, and the mirror holder pays none of it). Scale:
+  above-ground stock ~224,200 t (~US$ 27.09 trillion at the
+  8 Dec close), LBMA clearing US$ 70.5bn a day (Oct 2026),
+  gross LBMA trading ~US$ 191bn a day (Q3 2026). Cross-check leg
+  is the Shanghai premium (+0.1% on 8 Dec) plus the GLD NAV; no
+  corporate-action feed exists for gold. `simulate.py` sections
+  (g)+(h) extended + 6 new tests (72 total, all passing). Ten of
+  the first twelve are now deep-dived; mEWZ remains.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

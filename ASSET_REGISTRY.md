@@ -91,6 +91,15 @@ Notes:
   breach survives either source convention, and there is no
   distribution adjustment to rule out — BOVA11 distributes
   nothing, so the raw print IS the adjusted print.
+- **mXAU is confirmed Class A (§6.10):** its first quarterly
+  90-day volatility print (24.69%, 8 December 2026) sits inside
+  the Class A band on every window — 1-year 29.06%,
+  last-21-session 28.28% — so no watch entry and no breach-rule
+  machinery is needed. Gold pays nothing, so the raw print IS
+  the adjusted print, and the LBMA PM fix (US$ 3,782.95) and the
+  New York close (US$ 3,758.90) are different prices on the same
+  day by construction — the oracle settles on the fix, not the
+  close.
 
 ## 2. Phase 2 candidates (not proposed yet)
 
@@ -176,12 +185,12 @@ band" without ever defining it.
   `tests/test_simulate.py` (boundary: exactly 40% stays A, 40.01%
   moves to B).
 
-## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ, mMXRF11, mITUB4 and mBOVA11
+## 6. First-asset deep dives: mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ, mMXRF11, mITUB4, mBOVA11 and mXAU
 
 The three Phase 1/Phase 3 launch assets, reviewed in full on
-8–9 December 2026, plus mVALE3, mMSFT, mQQQ, mMXRF11, mITUB4 and
-mBOVA11 — the Phase 2 assets, reviewed 9 December 2026. All figures are dated
-8 December 2026; prices are closes, not live quotes. Mint math
+8–9 December 2026, plus mVALE3, mMSFT, mQQQ, mMXRF11, mITUB4,
+mBOVA11 and mXAU — the Phase 2 assets, reviewed 9 December 2026. All figures are dated
+8 December 2026; prices are closes, not live quotes — except gold, whose settlement fix is the LBMA PM auction and whose close is the New York spot close, two different prices on the same day (§6.10). Mint math
 is verified by `simulate.py` section (g).
 
 ### 6.1 mSPY — SPDR S&P 500 ETF Trust (NYSE Arca)
@@ -1009,7 +1018,171 @@ is verified by `simulate.py` section (g).
   mXAU and mEWZ remain (mNVDA has a §7 reclassification
   record but no full §6 dive yet).
 
-### 6.10 What the deep dives changed
+### 6.10 mXAU — Gold, spot (LBMA / OTC)
+
+- **Scale:** the above-ground stock is ~224,200 tonnes
+  (World Gold Council, end September 2026): jewellery 98,700 t
+  (44%), bars and coins 48,100 t (21%), central banks 39,300 t
+  (18%), ETFs 4,300 t, OTC holdings 10,000 t, other uses 23,800 t.
+  At the 8 December close that stock is worth ~US$ 27.09 trillion
+  — the largest single-commodity stock on Earth, and one with no
+  issuer, no shares and no float to corner. A year's reported
+  supply (5,226.5 tonnes, October 2025 – September 2026: 3,929.7 t
+  newly mined + 1,374.2 t recycled, less 77.4 t as miners closed
+  out hedges) is 2.33% of the stock: gold is a stock market, not a
+  flow market. Known reserves below ground are ~61,000 tonnes
+  (WGC) / ~66,000 tonnes (US Geological Survey). London vaults
+  held 9,821 tonnes at the end of September 2026, ~US$ 1.3
+  trillion at the third-quarter average PM price. The demand
+  anchor is official: central banks bought a net 675 tonnes in
+  January–September 2026 (+6% year on year), 321 tonnes in the
+  third quarter alone (+42%, ~30% of the quarter's newly mined
+  output); the People's Bank of China had bought for 24
+  consecutive months to October 2026 (reserves 2,435 tonnes,
+  ~8.1% of its foreign-exchange reserves), and in the WGC's
+  June 2026 survey 89% of reserve managers expected global
+  official gold holdings to rise over the next 12 months. Gold
+  is ~27% of global official reserves at the end of 2025 — the
+  second-largest reserve asset after the dollar, ahead of the
+  euro (~16%). Total demand in Q3 2026 was 1,369 tonnes, with
+  the LBMA PM price averaging US$ 4,262 an ounce.
+- **Liquidity:** LBMA net clearing, October 2026 — 17.2 million
+  ounces a day, US$ 70.5 billion a day, 6,161 transfers, ~2,455
+  ounces per transfer (LBMA's own figures, published
+  1 December 2026). Gross LBMA trading in Q3 2026 ran 44.9
+  million ounces a day, ~US$ 191 billion a day; the WGC puts
+  all-venue daily gold trading at ~US$ 361 billion in 2025.
+  The US$ 1M/day listing threshold in §1 is cleared by a factor
+  of ~70,000 on clearing alone, ~190,000 on gross trading — the
+  deepest liquidity in the registry by orders of magnitude, and
+  the only asset whose daily turnover is measured in hundreds of
+  billions. Clearing and trading are different series and must
+  not be confused: clearing is the net transfers settled between
+  the four clearing banks (LPMCL), trading is the gross volume
+  reported by all LBMA members — about 2.8–2.9× clearing.
+- **Price:** US$ 3,758.90 a troy ounce, close on 8 December 2026
+  (Finnhub OANDA XAU/USD; goldprice.com agrees; other feeds
+  print US$ 3,759.08–3,759.37 for the same session — different
+  last trades, not the official close, the same pattern as
+  mVALE3 and mMXRF11; the dive uses the Finnhub close).
+  US$ 3,781.08 on 7 December, −0.59% on the day. 52-week range
+  on closes US$ 3,538.19 (20 November 2026) – US$ 5,418.55
+  (late January 2026); intraday extremes run wider —
+  US$ 3,426.81 (late November) to US$ 5,602.23 (late January).
+  US$ 10,000 of mXAU = 2.6604 troy ounces; at the Class A target
+  of 180% the mint locks 0.378947 BTC — the same BTC as mSPY,
+  mAAPL, mMSFT and mQQQ, because collateral depends on the
+  dollar value minted, not on the unit price.
+- **Volatility — Class A confirmed, no watch entry:** 90-day
+  realized volatility 24.69%, computed from Finnhub daily closes
+  9 September – 8 December 2026 (65 closes; base close
+  8 September US$ 4,355.71; daily log-return standard deviation
+  1.56% × √252). That is inside the 40% Class A band in §5 with
+  ~15 points of headroom, and the longer windows agree — 1-year
+  realized volatility 29.06% (252 closes), last-21-session
+  28.28%. Gold pays nothing, so there is no distribution
+  adjustment to rule out: the raw print IS the adjusted print
+  and the adjustment gap is 0.00, the same as mBOVA11 and the
+  opposite end of the registry from mMXRF11, whose gap is 1.59
+  points. Two numbers deserve a second look. First, the 90-day
+  print (24.69%) is essentially identical to mAAPL's (24.65%):
+  over this window the "safe haven" was exactly as volatile as
+  Apple. Second, the window holds 65 sessions, not 62 like the
+  equity windows: spot gold trades through US market holidays —
+  it printed US$ 3,566.30 on Thanksgiving, 26 November — so the
+  window is three sessions longer, and the quarterly review
+  must count gold sessions, not equity sessions. The window
+  itself is a −13.70% slide (US$ 4,355.71 → 3,758.90), maximum
+  drawdown −19.63% (US$ 4,402.12 on 9 September to US$ 3,538.19
+  on 20 November), worst single day −3.97% (28 September,
+  US$ 4,284.97 → 4,114.99) and best +3.31% (4 November,
+  US$ 3,930.33 → 4,060.36) — the second-mildest worst day in the
+  registry, after mMSFT's −3.67%. And the slide is the tail of a
+  bigger fall: from the 52-week intraday high (US$ 5,602.23) to
+  the 8 December close gold is down −32.90%, while printing
+  "only" 29.06% 1-year volatility. The band measures wiggle, not
+  direction: a −33% fall spread over eleven months reads as calm
+  by the band's definition — a grind, not a gap, like mVALE3's
+  −25.84% slide at 31.39% vol. The next quarterly review
+  (March 2027) is a formality unless the November pattern
+  repeats.
+- **Distributions — none (WHITEPAPER.md §5.4 is vacuous
+  here), the second zero-drag asset in the registry:** gold pays
+  no yield, no dividend, no coupon — US$ 0.00 a year forgone on
+  a US$ 10,000 position, verified in `simulate.py` §(h). That is
+  the second deep dive where the price-only rule costs the
+  mirror holder nothing on income, after mBOVA11 — and the
+  cleaner case, because there is not even a fund reinvesting
+  income: the metal simply pays nothing. The carry runs the
+  other way: a GLD holder pays the 0.40% sponsor fee (~US$ 40.00
+  a year on US$ 10,000; GLD held 1,029.87 tonnes on 2 December
+  2026, ~US$ 123.9 billion in net assets on 4 December, 0.0916
+  ounces a share, custodians JPMorgan and HSBC, inception
+  November 2004) and a physical holder pays vaulting and
+  insurance, and the mirror holder pays neither. Global gold ETF
+  holdings reached a record 4,275 tonnes at the end of October
+  2026 (WGC), even as the price fell — the holders kept the
+  metal and paid the fee anyway. There is also no ex-date for the
+  oracle to track and no corporate-action feed to maintain: the
+  price series needs no distribution adjustment at all, ever.
+  **Price-only, stated explicitly:** the mirror holder has no
+  bars in a vault, no claim on any custodian's stock and no
+  delivery right — the mirror is a number that tracks the spot
+  price, and here the spot price is the whole price, because
+  nothing is ever paid on it.
+- **Oracle-diversity review (Phase 1):** three genuinely
+  independent legs — (1) the LBMA Gold Price (primary,
+  settlement fix): a twice-daily electronic auction at 10:30
+  and 15:00 London time, run by ICE Benchmark Administration,
+  an FCA-regulated benchmark, physically settled, in continuous
+  operation since September 1919 as the London fix — the most
+  audited price in commodities; (2) COMEX gold futures (CME),
+  the most liquid gold derivatives market, settlement 13:30 New
+  York, plus OTC spot feeds; (3) the Shanghai Gold Exchange
+  premium as the cross-market check: onshore Shanghai gold
+  (SGE/SHFE) was US$ 3,792 on 8 December against a London PM
+  benchmark of US$ 3,787 (rounded), a +0.1% premium — and the
+  GLD net asset value per share as a holdings-based check, a
+  trust whose bars are allocated, audited and listed by
+  custodian. The honest limit is stated plainly: legs (1) and
+  (2) are the same global spot price discovered in two venues,
+  so the independence is weaker than the SPY/QQQ NAV legs —
+  but the fix's auction mechanism (aggregated bids and offers
+  rebalanced roughly every 30 seconds until the imbalance falls
+  within a defined tolerance) is a genuinely separate computation
+  from continuous spot, not a second front-end for the same
+  feed, and Shanghai is a separate market under capital controls,
+  so its premium is a real independent signal (it has ranged
+  −0.5% to +1.5% over the 139-trading-day series to 8 December).
+  The fix-vs-close point is a design requirement, not a footnote:
+  the LBMA PM fix (US$ 3,782.95) and the New York close
+  (US$ 3,758.90) are US$ 24.05 apart on the same day (+0.64%) —
+  for equities the fix IS the close, for gold the fix and the
+  close differ by construction, because the auction prints at
+  15:00 London, hours before New York closes. The oracle settles
+  on the fix, not the close, and the TWAP window must be stated
+  against the fix's clock, not the close's. Spot gold also trades
+  ~23 hours a day, Sunday 22:00 UTC to Friday 21:00 UTC, so the
+  "close" itself is a convention: the dive uses the Finnhub/OANDA
+  New York close, and the oracle must pin which close it means.
+  Corporate-action source: none — gold has no issuer, no
+  ex-dates, no splits, no distributions, so the corporate-action
+  rule (ORACLE_SPEC.md §6) is vacuous for mXAU, with not even a
+  fund to track, unlike mBOVA11.
+- **Why mXAU is tenth:** it is the first commodity, the first
+  asset with no issuer, no shares, no income and no corporate
+  actions, and the only Class A asset whose price is set by an
+  auction benchmark rather than an exchange close — so it is
+  also the first live test of the fix-vs-close rule: the oracle
+  must settle on a price that prints hours before the market
+  closes. It completes the first ten deep dives and proves the
+  commodity leg of the oracle against the most audited price in
+  commodities. With mSPY, mAAPL, mPETR4, mVALE3, mMSFT, mQQQ,
+  mMXRF11, mITUB4 and mBOVA11 done, ten of the first twelve are
+  now deep-dived; mEWZ remains (mNVDA has a §7 reclassification
+  record but no full §6 dive yet).
+
+### 6.11 What the deep dives changed
 
 - The Class A band is now defined (§5) instead of referenced.
 - mSPY and mAAPL are confirmed Class A with measured volatilities
@@ -1110,9 +1283,31 @@ is verified by `simulate.py` section (g).
   plus a NAV that tracks the close to +0.02%, and its top
   three holdings — VALE3, ITUB4, PETR4 — are all already
   deep-dived, the same overlap as mQQQ.
+- mXAU is the tenth deep dive and the first commodity — 90-day
+  realized volatility 24.69% (1-year 29.06%, last-21-session
+  28.28%), Class A confirmed with no watch entry, even though
+  the window is a −13.70% slide with a −19.63% drawdown and gold
+  is down −32.90% from its 52-week intraday high: a grind, not a
+  gap, like mVALE3. Its 90-day print is essentially identical to
+  mAAPL's (24.65%) — the "safe haven" was exactly as volatile as
+  Apple. The window holds 65 sessions, not 62, because spot gold
+  trades through US market holidays.
+- mXAU is also the second zero-drag asset in the registry:
+  US$ 0.00 a year forgone on a US$ 10,000 position (0.00%
+  yield), because gold pays nothing — and the carry runs the
+  other way, since a GLD holder pays the 0.40% sponsor fee
+  (~US$ 40.00 a year) and the mirror holder pays none of it.
+  Its settlement fix is the LBMA PM auction (US$ 3,782.95),
+  which prints hours before the New York close (US$ 3,758.90)
+  — US$ 24.05 apart on the same day — so the oracle settles on
+  a price that is not the close, the first fix-vs-close case in
+  the registry. Its cross-check leg is the Shanghai premium
+  (+0.1% on 8 December) plus the GLD NAV, and there is no
+  corporate-action feed at all: the rule in ORACLE_SPEC.md §6 is
+  vacuous for mXAU.
 - All six of the first six Phase 2 assets are now deep-dived, and
-  mMXRF11, mITUB4 and mBOVA11 with them — nine of the first twelve;
-  mXAU and mEWZ remain (mNVDA has a §7 reclassification record but
+  mMXRF11, mITUB4, mBOVA11 and mXAU with them — ten of the first twelve;
+  mEWZ remains (mNVDA has a §7 reclassification record but
   no full §6 dive yet).
 - The illustrative prices in `simulate.py` (SPY US$ 680, AAPL
   US$ 270) are now stale against the live 8 December closes
