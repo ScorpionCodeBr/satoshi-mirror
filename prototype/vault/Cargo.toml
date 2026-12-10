@@ -1,0 +1,13 @@
+[package]
+name = "mirror-vault"
+version = "0.1.0"
+edition = "2021"
+description = "Satoshi Mirror Phase 1 qBTC vault: VaultTerms and Taproot MuSig2 funding (Signet prototype, no real value)"
+license = "MIT"
+
+[dependencies]
+secp256k1 = { version = "0.31" }
+musig2 = "0.4"
+sha2 = "0.10"
+hex = "0.4"
+bitcoin = "0.32"
