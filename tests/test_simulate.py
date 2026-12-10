@@ -14,6 +14,7 @@ from simulate import (  # noqa: E402
     AAPL_LIVE,
     AAPL_USD,
     AMM_FEE,
+    BABYLON_FAUCET_SATS,
     BOVA11_CLASS,
     BOVA11_DIST_TTM,
     BOVA11_LIVE,
@@ -24,6 +25,8 @@ from simulate import (  # noqa: E402
     BTC_USD,
     CLASS_A_VOL_MAX,
     CLASSES,
+    FAUCET_MAX_SATS,
+    FAUCET_MIN_SATS,
     INSURANCE_TARGET,
     ITUB4_DIV_TTM,
     ITUB4_LIVE,
@@ -74,8 +77,10 @@ from simulate import (  # noqa: E402
     XAU_VOL_90D,
     amm_swap,
     btc_to_lock,
+    btc_to_sats,
     class_for_vol,
     cr_after,
+    faucet_requests_needed,
     max_survivable_btc_drop,
     mint_redeem_round_trip,
     review_class,
@@ -893,3 +898,49 @@ class TestIncomeDrag(unittest.TestCase):
         # 9.58% yield at the 8 Dec close — second-sharpest drag,
         # a hair below mPETR4's 9.66%.
         self.assertAlmostEqual(VALE3_DIV_TTM / VALE3_LIVE, 0.0958, places=3)
+
+
+class TestPhase1Funding(unittest.TestCase):
+    """Phase 1 prototype funding math (PHASE1_PLAN.md section 6).
+
+    Every number also appears in simulate.py section (i). The
+    canonical mint is unfundable from a faucet, so the prototype
+    mints a demo-sized position instead.
+    """
+
+    def test_canonical_usd10000_mint_at_180_locks_0_378947_btc(self):
+        btc = btc_to_lock(10_000.0, 1.80)
+        self.assertAlmostEqual(btc, 0.3789473684, places=9)
+        self.assertEqual(btc_to_sats(btc), 37_894_737)
+
+    def test_canonical_mint_needs_thousands_of_faucet_requests(self):
+        sats = btc_to_sats(btc_to_lock(10_000.0, 1.80))
+        self.assertEqual(faucet_requests_needed(sats, FAUCET_MAX_SATS), 3790)
+        self.assertEqual(faucet_requests_needed(sats, FAUCET_MIN_SATS), 37895)
+
+    def test_one_whole_share_is_too_big_for_a_faucet(self):
+        # 1 mSPY at the live 8 Dec close US$ 724.36, 1 mAAPL at US$ 354.05,
+        # both at the Class A 180% target.
+        self.assertEqual(btc_to_sats(btc_to_lock(SPY_LIVE, 1.80)), 2_744_943)
+        self.assertEqual(btc_to_sats(btc_to_lock(AAPL_LIVE, 1.80)), 1_341_663)
+        self.assertGreater(btc_to_sats(btc_to_lock(SPY_LIVE, 1.80)),
+                           BABYLON_FAUCET_SATS)
+
+    def test_usd10_demo_mint_is_37895_sats(self):
+        sats = btc_to_sats(btc_to_lock(10.0, 1.80))
+        self.assertEqual(sats, 37_895)
+        self.assertEqual(faucet_requests_needed(sats, FAUCET_MAX_SATS), 4)
+        self.assertEqual(faucet_requests_needed(sats, FAUCET_MIN_SATS), 38)
+
+    def test_single_babylon_request_covers_usd10_demo_only(self):
+        demo10 = btc_to_sats(btc_to_lock(10.0, 1.80))
+        demo100 = btc_to_sats(btc_to_lock(100.0, 1.80))
+        self.assertGreaterEqual(BABYLON_FAUCET_SATS, demo10)
+        self.assertLess(BABYLON_FAUCET_SATS, demo100)
+        self.assertEqual(faucet_requests_needed(demo100, BABYLON_FAUCET_SATS), 4)
+
+    def test_usd100_demo_mint_needs_38_requests_at_max_rate(self):
+        sats = btc_to_sats(btc_to_lock(100.0, 1.80))
+        self.assertEqual(sats, 378_947)
+        self.assertEqual(faucet_requests_needed(sats, FAUCET_MAX_SATS), 38)
+        self.assertEqual(faucet_requests_needed(sats, FAUCET_MIN_SATS), 379)
