@@ -31,6 +31,7 @@ from simulate import (  # noqa: E402
     ITUB4_VOL_21D,
     ITUB4_VOL_90D,
     ITUB4_VOL_90D_DIV_ADJ,
+    LBMA_PM_FIX,
     MINT_FEE,
     MSFT_DIV_TTM,
     MSFT_LIVE,
@@ -65,6 +66,12 @@ from simulate import (  # noqa: E402
     VALE3_LIVE,
     VALE3_VOL_1Y,
     VALE3_VOL_90D,
+    XAU_CLASS,
+    XAU_DIST_TTM,
+    XAU_LIVE,
+    XAU_VOL_1Y,
+    XAU_VOL_21D,
+    XAU_VOL_90D,
     amm_swap,
     btc_to_lock,
     class_for_vol,
@@ -612,6 +619,123 @@ class TestDeepDives(unittest.TestCase):
         self.assertAlmostEqual(9_918_924 * BOVA11_LIVE / 1e9, 1.64,
                                places=2)
 
+    def test_xau_live_close_and_mint(self):
+        self.assertEqual(XAU_LIVE, 3758.90)
+        # US$ 10,000 = 2.6604 troy ounces at US$ 3,758.90 — one
+        # mXAU is one troy ounce (31.1035 g), not a share. At the
+        # Class A target of 180% the mint locks 0.378947 BTC, the
+        # same BTC as mSPY, mAAPL, mMSFT and mQQQ, because
+        # collateral depends on the dollar value minted, not on
+        # the unit price.
+        self.assertAlmostEqual(10_000.0 / XAU_LIVE, 2.6604, places=4)
+        self.assertAlmostEqual(btc_to_lock(10_000.0, 1.80), 0.378947,
+                               places=6)
+        self.assertAlmostEqual(btc_to_lock(10_000.0, 2.10), 0.442105,
+                               places=6)
+
+    def test_xau_vol_inside_band_on_every_window(self):
+        # 90-day 24.69% (Finnhub closes 9 Sep-8 Dec 2026, 65
+        # sessions — spot gold trades through US market holidays,
+        # so three more sessions than the 62-session equity
+        # windows; daily log-return std 1.56% x sqrt(252)),
+        # 1-year 29.06%, 21-session 28.28%: inside the 40% band
+        # on every window, so Class A is confirmed with no watch
+        # entry and no breach-rule machinery needed. Gold pays
+        # nothing, so there is no distribution adjustment: the raw
+        # print IS the adjusted print and the adjustment gap is
+        # 0.00, the same as mBOVA11 and the opposite end of the
+        # registry from mMXRF11's 1.59 points. Note the 90-day
+        # print (24.69%) is essentially identical to mAAPL's
+        # (24.65%): the "safe haven" was exactly as volatile as
+        # Apple over this window.
+        self.assertEqual(XAU_VOL_90D, 0.2469)
+        self.assertEqual(XAU_VOL_1Y, 0.2906)
+        self.assertEqual(XAU_VOL_21D, 0.2828)
+        self.assertEqual(class_for_vol(XAU_VOL_90D), "A")
+        self.assertEqual(class_for_vol(XAU_VOL_1Y), "A")
+        self.assertEqual(class_for_vol(XAU_VOL_21D), "A")
+        self.assertEqual(XAU_CLASS, "A")
+        self.assertEqual(review_class([XAU_VOL_90D], "A"), ("A", "confirmed"))
+
+    def test_xau_drawdown_and_best_worst_days(self):
+        # 90-day window: US$ 4,355.71 (8 Sep 2026) to US$ 3,758.90
+        # (8 Dec), a -13.70% slide; max drawdown -19.63%
+        # (US$ 4,402.12 on 9 Sep to US$ 3,538.19 on 20 Nov) — a
+        # grind, not a gap, like mVALE3's -25.84% slide at 31.39%
+        # vol. Worst day -3.97% (28 Sep, US$ 4,284.97 ->
+        # 4,114.99), best +3.31% (4 Nov, US$ 3,930.33 ->
+        # 4,060.36) — the second-mildest worst day in the registry,
+        # after mMSFT's -3.67%: gold's worst day in the window is
+        # a normal bad day for an equity.
+        self.assertAlmostEqual(3758.90 / 4355.705 - 1, -0.1370, places=3)
+        self.assertAlmostEqual(3538.185 / 4402.115 - 1, -0.1963, places=3)
+        self.assertAlmostEqual(4114.985 / 4284.97 - 1, -0.0397, places=3)
+        self.assertAlmostEqual(4060.355 / 3930.325 - 1, 0.0331, places=3)
+        # From the 52-week high (US$ 5,602.23 intraday, late Jan
+        # 2026) to the 8 Dec close: -32.90%. The band measures
+        # wiggle, not direction: gold fell by a third from its
+        # high while printing "only" 29.06% 1-year vol.
+        self.assertAlmostEqual(3758.90 / 5602.225 - 1, -0.3290, places=3)
+        # 52-week range on closes: US$ 3,538.19 (20 Nov) to
+        # US$ 5,418.55 (late Jan 2026), a +53.14% span.
+        self.assertAlmostEqual(5418.545 / 3538.185 - 1, 0.5314, places=3)
+        self.assertAlmostEqual(3758.90 / 5418.545 - 1, -0.3063, places=3)
+
+    def test_xau_fix_vs_close_and_shanghai_crosscheck(self):
+        # The LBMA PM fix (US$ 3,782.95, 15:00 London) and the New
+        # York close (US$ 3,758.90) are US$ 24.05 apart on the same
+        # day (+0.64%): for equities the fix IS the close, for gold
+        # the fix and the close differ by construction, because the
+        # auction prints hours before New York closes. The oracle
+        # settles on the fix, not the close (ASSET_REGISTRY.md
+        # section 6.10).
+        self.assertEqual(LBMA_PM_FIX, 3782.95)
+        self.assertAlmostEqual(LBMA_PM_FIX - XAU_LIVE, 24.05, places=2)
+        self.assertAlmostEqual(LBMA_PM_FIX / XAU_LIVE - 1, 0.0064,
+                               places=3)
+        # Shanghai cross-check: SGE US$ 3,792 vs London PM
+        # US$ 3,787 (rounded) is a +0.1% premium on 8 Dec — a
+        # separate market with capital controls, so the premium is
+        # a genuinely independent signal, not a second front-end
+        # for the same feed.
+        self.assertAlmostEqual(3792 / 3787 - 1, 0.001, places=3)
+
+    def test_xau_scale_and_liquidity(self):
+        # Above-ground stock ~224,200 tonnes (WGC, end Sep 2026):
+        # jewellery 98,700 t (44%), bars and coins 48,100 t,
+        # central banks 39,300 t (18%), ETFs 4,300 t, OTC 10,000 t,
+        # other 23,800 t. At the 8 Dec close that stock is worth
+        # ~US$ 27.09 trillion — the largest single-commodity stock
+        # on Earth, and no issuer, no shares, no float to corner.
+        self.assertAlmostEqual(224_200 * 32150.7 * XAU_LIVE / 1e12, 27.09,
+                               places=2)
+        # A year's reported supply (5,226.5 t, Oct 2025-Sep 2026:
+        # 3,929.7 t mined + 1,374.2 t recycled, less 77.4 t of
+        # hedge close-outs) is 2.33% of the stock — gold is a stock
+        # market, not a flow market.
+        self.assertAlmostEqual(5226.5 / 224_200, 0.0233, places=3)
+        # Liquidity: LBMA net clearing, Oct 2026 — 17.2m oz a day,
+        # US$ 70.5bn a day, 6,161 transfers (LBMA's own figures).
+        # Gross LBMA trading in Q3 2026 ran 44.9m oz a day,
+        # ~US$ 191bn; the WGC puts all-venue daily gold trading
+        # at ~US$ 361bn in 2025. The US$ 1M/day listing threshold
+        # in section 1 is cleared by a factor of ~70,000 on
+        # clearing alone.
+        self.assertGreater(70_500_000_000 / 1_000_000, 70_000)
+        self.assertGreater(191_000_000_000 / 1_000_000, 190_000)
+        # Central banks are the demand anchor: net 675 t in Jan-Sep
+        # 2026 (+6% y/y), 321 t in Q3 alone (+42% y/y, ~30% of the
+        # quarter's newly mined output); the PBoC's streak ran 24
+        # consecutive months to Oct 2026 (reserves 2,435 t).
+        self.assertGreater(675, 321)
+        # London vaults held 9,821 t at end Sep 2026 — worth ~US$ 1.3tn
+        # at the Q3 average PM price (US$ 4,262/oz), US$ 1.19tn at
+        # the 8 Dec close.
+        self.assertAlmostEqual(9_821 * 32150.7 * 4262 / 1e12, 1.35,
+                               places=2)
+        self.assertAlmostEqual(9_821 * 32150.7 * XAU_LIVE / 1e12, 1.19,
+                               places=2)
+
     def test_vale3_peak_to_trough_fall_and_adr(self):
         # 90-day window: R$ 79.10 (9 Sep 2026) to R$ 55.19 (24 Nov),
         # a -30.23% drawdown; 90-day return -25.84% (79.02 -> 58.60).
@@ -740,6 +864,24 @@ class TestIncomeDrag(unittest.TestCase):
         self.assertAlmostEqual(BOVA11_DIST_TTM / BOVA11_LIVE, 0.0000,
                                places=4)
         self.assertAlmostEqual(0.0013 * 10_000.0, 13.00, places=2)
+
+    def test_xau_holder_forgoes_nothing(self):
+        # US$ 0.00/oz trailing 12 months on 2.6604 oz: gold pays no
+        # yield, no dividend, no coupon, so a real holder receives
+        # nothing and a mirror holder forgoes nothing — the second
+        # zero-drag asset in the registry, after mBOVA11, and the
+        # cleaner case: there is not even a fund reinvesting
+        # income. The carry runs the other way: a GLD holder pays
+        # the 0.40% sponsor fee (~US$ 40.00 a year on US$ 10,000;
+        # GLD held 1,029.87 t on 2 Dec 2026, ~US$ 123.9bn net
+        # assets on 4 Dec) and a physical holder pays vaulting,
+        # and the mirror holder pays neither.
+        drag_usd = (10_000.0 / XAU_LIVE) * XAU_DIST_TTM
+        self.assertEqual(XAU_DIST_TTM, 0.0)
+        self.assertAlmostEqual(drag_usd, 0.00, places=2)
+        self.assertAlmostEqual(XAU_DIST_TTM / XAU_LIVE, 0.0000,
+                               places=4)
+        self.assertAlmostEqual(0.0040 * 10_000.0, 40.00, places=2)
 
     def test_vale3_holder_forgoes_957_76_brl_a_year(self):
         # R$ 5.61249/share trailing 12 months (R$ 2.03072 ex 12 Aug
