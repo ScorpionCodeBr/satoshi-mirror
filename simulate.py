@@ -122,6 +122,14 @@ AAPL_USD = 270.00
 SPY_USD = 680.00
 MXRF11_BRL = 10.20
 
+# Signet faucet rates for the Phase 1 prototype (section (i),
+# PHASE1_PLAN.md section 6): signetfaucet.com pays 1,000-10,000 sats
+# per request (web form + Turnstile captcha, no CLI API); the Babylon
+# Discord faucet pays 0.00102 sBTC (102,000 sats) per address.
+FAUCET_MIN_SATS = 1_000
+FAUCET_MAX_SATS = 10_000
+BABYLON_FAUCET_SATS = 102_000
+
 # Live closes for the first-asset deep dives (section (g)), 8 Dec 2026.
 SPY_LIVE = 724.36
 AAPL_LIVE = 354.05
@@ -335,6 +343,19 @@ def max_survivable_btc_drop(cr0, liq):
 def btc_to_lock(value_usd, cr):
     """BTC locked to mint a synthetic worth value_usd at ratio cr."""
     return value_usd * cr / BTC_USD
+
+
+def btc_to_sats(btc):
+    """Satoshis in `btc` BTC, rounded to the nearest satoshi."""
+    return int(round(btc * 100_000_000))
+
+
+def faucet_requests_needed(sats_needed, per_request):
+    """Faucet requests to accumulate `sats_needed` at `per_request` sats each.
+
+    Rounds up: a partial request still counts as one request.
+    """
+    return -(-sats_needed // per_request)
 
 
 def amm_swap(amount):
@@ -1236,5 +1257,55 @@ if __name__ == "__main__":
     # mirror holder pays none of it.
     assert abs(0.0040 * 10_000.0 - 40.00) < 0.01
 
+    # ---------------------------------------------------------- (i) Phase 1 prototype funding
+    # (PHASE1_PLAN.md section 6). The canonical WHITEPAPER.md section 3.5
+    # mint — US$ 10,000 of mSPY or mAAPL at the Class A 180% target —
+    # locks 0.378947 BTC, which no faucet can fund: 3,790 requests even
+    # at the 10,000-sat maximum rate, 37,895 at the 1,000-sat minimum.
+    # The prototype therefore mints a demo-sized position, not the
+    # canonical one: US$ 10 of mSPY at 180% locks 37,895 sats — 4
+    # requests at the maximum rate, 38 at the minimum, and a single
+    # Babylon Discord request (102,000 sats) covers it. US$ 100 needs
+    # 378,947 sats — 38 requests at the maximum rate, 4 Babylon
+    # requests. One whole share is still too big for a faucet: 1 mSPY
+    # at the live 8 Dec close (US$ 724.36) locks 2,744,943 sats at
+    # 180%, 1 mAAPL (US$ 354.05) locks 1,341,663 sats.
+    canonical_btc = btc_to_lock(10_000.0, 1.80)
+    canonical_sats = btc_to_sats(canonical_btc)
+    one_spy_btc = btc_to_lock(SPY_LIVE, 1.80)
+    one_aapl_btc = btc_to_lock(AAPL_LIVE, 1.80)
+    demo10_sats = btc_to_sats(btc_to_lock(10.0, 1.80))
+    demo100_sats = btc_to_sats(btc_to_lock(100.0, 1.80))
+    print("== (i) Phase 1 prototype funding (PHASE1_PLAN.md section 6) ==")
+    print(f"Canonical US$ 10,000 mint at Class A 180%: {canonical_btc:.6f} BTC "
+          f"= {canonical_sats:,} sats")
+    print(f"  faucet requests: {faucet_requests_needed(canonical_sats, FAUCET_MAX_SATS):,} "
+          f"at {FAUCET_MAX_SATS:,} sats/request; "
+          f"{faucet_requests_needed(canonical_sats, FAUCET_MIN_SATS):,} at {FAUCET_MIN_SATS:,}")
+    print(f"1 mSPY at the live close (US$ {SPY_LIVE:.2f}): {one_spy_btc:.6f} BTC "
+          f"= {btc_to_sats(one_spy_btc):,} sats")
+    print(f"1 mAAPL at the live close (US$ {AAPL_LIVE:.2f}): {one_aapl_btc:.6f} BTC "
+          f"= {btc_to_sats(one_aapl_btc):,} sats")
+    print(f"US$ 10 demo mint at 180%: {demo10_sats:,} sats — "
+          f"{faucet_requests_needed(demo10_sats, FAUCET_MAX_SATS)} requests at max rate, "
+          f"{faucet_requests_needed(demo10_sats, FAUCET_MIN_SATS)} at min rate, "
+          f"1 Babylon request covers it")
+    print(f"US$ 100 demo mint at 180%: {demo100_sats:,} sats — "
+          f"{faucet_requests_needed(demo100_sats, FAUCET_MAX_SATS)} requests at max rate, "
+          f"{faucet_requests_needed(demo100_sats, BABYLON_FAUCET_SATS)} Babylon requests")
+    assert abs(canonical_btc - 0.3789473684) < 1e-9
+    assert canonical_sats == 37_894_737
+    assert faucet_requests_needed(canonical_sats, FAUCET_MAX_SATS) == 3790
+    assert faucet_requests_needed(canonical_sats, FAUCET_MIN_SATS) == 37895
+    assert btc_to_sats(one_spy_btc) == 2_744_943
+    assert btc_to_sats(one_aapl_btc) == 1_341_663
+    assert demo10_sats == 37_895
+    assert faucet_requests_needed(demo10_sats, FAUCET_MAX_SATS) == 4
+    assert faucet_requests_needed(demo10_sats, FAUCET_MIN_SATS) == 38
+    assert BABYLON_FAUCET_SATS >= demo10_sats
+    assert demo100_sats == 378_947
+    assert faucet_requests_needed(demo100_sats, FAUCET_MAX_SATS) == 38
+    assert faucet_requests_needed(demo100_sats, BABYLON_FAUCET_SATS) == 4
+
     print("\nAll rows match WHITEPAPER.md sections 3, 5.4, 7, 8, 9 and 10, "
-          "and ASSET_REGISTRY.md sections 5-6.")
+          "ASSET_REGISTRY.md sections 5-6, and PHASE1_PLAN.md section 6.")

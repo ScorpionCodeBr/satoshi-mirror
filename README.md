@@ -157,9 +157,11 @@ covering a gap to CR 95% exactly on a US$ 1M supply, and the AMM swap
 | [QUANTUM_WRAP_SPEC.md](QUANTUM_WRAP_SPEC.md) | qBTC wrap + post-quantum design |
 | [RISKS.md](RISKS.md) | Full risk register |
 | [ROADMAP.md](ROADMAP.md) | Phases 0–5 and hard gates |
+| [PHASE1_PLAN.md](PHASE1_PLAN.md) | Phase 1 qBTC prototype plan: Signet, mSPY + mAAPL, demo-sized mints, P2WSH variant |
 | [README.md](README.md) | This file |
 | [simulate.py](simulate.py) | Collateral + mint + cost simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (72 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Unit tests (78 tests) |
+| [prototype/](prototype/) | Phase 1 Rust vault: `mirror-vault` crate — `VaultTerms` integer-satoshi mint math + MuSig2 key aggregation + BIP 341 Taproot tweak and bech32m P2TR funding address (15 Rust tests, clippy clean) |
 | [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md) | Bite-size issues for contributors |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |

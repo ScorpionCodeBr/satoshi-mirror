@@ -128,6 +128,48 @@
   corporate-action feed exists for gold. `simulate.py` sections
   (g)+(h) extended + 6 new tests (72 total, all passing). Ten of
   the first twelve are now deep-dived; mEWZ remains.
+- Phase 1 plan DONE 10 Dec 2026 (PHASE1_PLAN.md v0.1): 3 provable
+  claims, 8 work packages (WP1 shared Signet env, WP2 Taproot MuSig2
+  vault, WP2b P2WSH variant, WP3 single-oracle attestation, WP4 CLI +
+  local ledger, WP5 acceptance run, WP6 shock demo, WP7 runbook),
+  acceptance matrix for WHITEPAPER.md §3.4/§3.5. Funding sized to
+  the faucet: the canonical US$ 10,000 mint at Class A 180% locks
+  0.378947 BTC (37,894,737 sats — 3,790–37,895 faucet requests,
+  unfundable), so the acceptance run mints US$ 10 demo positions
+  (37,895 sats each — 4 requests at the 10,000-sat max rate, 1
+  Babylon Discord request covers it); `simulate.py` section (i) +
+  6 new tests (78 total, all passing). Shared Signet env verified
+  green the same run (Bitcoin Core 32.1.0 GPG-verified, Rust 1.100.1,
+  node running but stuck at block 0 — VM egress blocks P2P 38333 —
+  chain view via mempool.space Signet API, tip 334,546; SATD wallets
+  autoload fixed); faucet still blocked on its Turnstile captcha.
+- WP2 first slice DONE 10 Dec 2026 (`prototype/`, `mirror-vault`
+  crate): `VaultTerms` integer-satoshi mint math + MuSig2 key
+  aggregation, 11 Rust tests passing, clippy clean — the lock math
+  reproduces `simulate.py` section (i) exactly (canonical
+  37,894,737 sats; demo 37,895; 1 mSPY 2,744,943; 1 mAAPL
+  1,341,663) and the §3.4 survival rows; library finding:
+  `secp256k1` 0.29–0.31 dropped the `musig` feature, so the vault
+  uses the standalone `musig2` 0.4 crate, with the wrapper sorting
+  keys before aggregating (the crate does not) and rejecting empty
+  key sets (the crate panics). WP1 step 1 done the same run:
+  Mirror wallets `mirror-user`
+  (`tb1q34z3l6739aqqfeuqvcfhtha7hp7zw35pn7g4cj`) and `mirror-hp`
+  (`tb1qfcd449mq4jzglm9ess9ykqjhua4f7npzrymrmd`) created on the
+  shared node, both unfunded. Taproot tweak + bech32m address DONE
+  10 Dec 2026 (`prototype/vault/src/taproot.rs`, 4 new Rust tests,
+  15 total, clippy + fmt clean): the `bitcoin` crate (0.32) is
+  evaluated — its `TaprootSpendInfo` reproduces the BIP 341 wallet
+  test vector exactly (key-path-only case, internal key
+  `d6889cb0…a961d` → output key `53a1f6e4…da343`, mainnet address
+  `bc1p2wsldez5mud2yam29q22wgfh9439spgduvct83k3pm50fcxa5dps59h4z5`),
+  and the tweak is also computed manually (tagged hash `TapTweak`
+  + `secp256k1` tweak-add) with the tests requiring both to agree;
+  finding: `bitcoin` 0.32 pins `secp256k1` 0.29 while `musig2` 0.4
+  wraps 0.31, so the boundary conversion goes through the 32-byte
+  x-only serialization. The vault can now derive its funding
+  address (`tb1p…` on Signet) from the MuSig2 aggregate. Next:
+  the lock transaction — still gated on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
