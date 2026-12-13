@@ -1213,6 +1213,35 @@
   refuses mint/burn/liquidate/`fund_insurance` while any
   exist. 2 new Python tests (355 total), `simulate.py`
   exit 0. WP5 still blocked only on faucet coins.
+  Authorisation-record re-derivation DONE 13 Dec 2026:
+  premise check -- mint/burn verify both hybrid halves
+  before booking, but the stored record carries only flags
+  and nothing re-read them, so deleting
+  `mint_authorisation` from a MINTED vault passed every
+  audit and burned cleanly, and flipping
+  `burn_authorisation` to unverified under a foreign key
+  still released the collateral (reproduced; the ML-DSA
+  status flags only inspect records that are present).
+  `_authorisation_record_mismatches` now requires each
+  record present exactly on the vaults whose transition it
+  authorised (mint: every state past LOCKED; burn:
+  BURNED/RELEASED), exactly the fields the verifier
+  writes, the recorded owner as signer, both halves
+  verified at full ML-DSA-65 signature size, and one
+  ML-DSA-65 fingerprint across mint and burn (the
+  propose-time pin when one exists), with the burn record
+  matching the MINTED -> BURNED log entry's release amount
+  and verified claim; `status()` flags
+  `authorisation_record_mismatch_vaults`,
+  `_require_sane_books` refuses mint/burn/liquidate/
+  `fund_insurance` while any exist, and the release paths
+  (plain, broadcast pre-POST, chain-checked) refuse on a
+  mismatched vault. Honest limit: the flags are evidence
+  the check ran, not the signatures -- a record fabricated
+  consistently with the log still passes; Phase 2 needs
+  the signed envelope stored. 2 new Python tests (357
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

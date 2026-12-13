@@ -98,6 +98,29 @@ def mint_auth(vault, secret=7, mldsa_ok=True):
     }
 
 
+def book_authorisation_records(led, vault):
+    """Mint/burn authorisation records + burn log entry, as the
+    real transitions book them. Fixtures that hand-set BURNED to
+    isolate the release paths need these since 2026-12-13: the
+    release paths refuse a vault whose authorisation record
+    does not re-derive."""
+    record = {
+        "user_pubkey": vault["user_pubkey"][2:],
+        "schnorr_verified": True,
+        "mldsa_signature_bytes": L.ML_DSA_65_SIGNATURE_BYTES,
+        "mldsa_verified": True,
+        "mldsa_pubkey_sha256": "ab" * 32,
+    }
+    vault["mint_authorisation"] = dict(record)
+    vault["burn_authorisation"] = dict(record)
+    led.state["log"].append({
+        "at_unix": NOW, "vault_id": vault["vault_id"],
+        "from": "MINTED", "to": "BURNED",
+        "detail": f"release {L.release_sats(vault['locked_sats'])} "
+                  "sats; hybrid authorisation verified "
+                  "(Schnorr + ML-DSA-65)"})
+
+
 def minted_ledger(value_cents=1_000, cr_bps=L.CLASS_A_TARGET_CR_BPS):
     led = L.Ledger()
     vault = led.propose("mSPY", value_cents, BTC_CENTS, NOW, USER_PUBKEY,
@@ -1483,6 +1506,7 @@ class TestPayoutAddressBinding(unittest.TestCase):
         vault["lock_txid"] = TXID
         vault["lock_evidence"] = {"vout_index": 1,
                                   "vault_address": self.BOUND_VAULT}
+        book_authorisation_records(led, vault)
         return vault
 
     def _release_evidence(self, vault, user_address):
@@ -3545,6 +3569,85 @@ class TestReleaseRecordRederivation(unittest.TestCase):
             "txid": "cd" * 32, "paid_sats": paid}
         self.assertEqual(
             led2.status(NOW)["release_record_mismatch_vaults"], [])
+
+
+class TestAuthorisationRecordRederivation(unittest.TestCase):
+    """The stored hybrid-authorisation flags must re-derive.
+
+    Regression: mint/burn verify both halves before booking,
+    but the record kept only flags and nothing re-read them --
+    deleting ``mint_authorisation`` from a MINTED vault passed
+    every audit and burned cleanly, and flipping
+    ``burn_authorisation`` to unverified under a foreign key
+    still released the collateral (reproduced).
+    """
+
+    def _burn(self, led, vault):
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(7, digest)
+        led.burn(vault["vault_id"], user_pubkey, sig,
+                 (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                 mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                 mldsa_verifier=lambda *a: True)
+
+    def test_deleted_mint_authorisation_cannot_burn(self):
+        led, vault = minted_ledger()
+        self.assertEqual(
+            led.status(NOW)["authorisation_record_mismatch_vaults"],
+            [])
+        honest = vault.pop("mint_authorisation")
+        self.assertEqual(
+            led.status(NOW)["authorisation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            self._burn(led, vault)
+        self.assertEqual(vault["state"], "MINTED")  # unchanged
+        # Restoring the record re-opens the gate.
+        vault["mint_authorisation"] = honest
+        self.assertEqual(
+            led.status(NOW)["authorisation_record_mismatch_vaults"],
+            [])
+        self._burn(led, vault)
+        self.assertEqual(vault["state"], "BURNED")
+
+    def test_flipped_burn_authorisation_cannot_release(self):
+        led, vault = minted_ledger()
+        self._burn(led, vault)
+        self.assertEqual(
+            led.status(NOW)["authorisation_record_mismatch_vaults"],
+            [])
+        honest = dict(vault["burn_authorisation"])
+        vault["burn_authorisation"].update(
+            schnorr_verified=False, mldsa_verified=False,
+            user_pubkey="00" * 32, mldsa_signature_bytes=1)
+        self.assertEqual(
+            led.status(NOW)["authorisation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.release(vault["vault_id"], "cd" * 32, NOW)
+        self.assertEqual(vault["state"], "BURNED")  # unchanged
+        # A different ML-DSA-65 fingerprint at burn than at mint
+        # flags too: the post-quantum half cannot change keys
+        # between issuance and exit.
+        vault["burn_authorisation"] = dict(
+            honest, mldsa_pubkey_sha256="ab" * 32)
+        self.assertEqual(
+            led.status(NOW)["authorisation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        vault["burn_authorisation"] = honest
+        self.assertEqual(
+            led.status(NOW)["authorisation_record_mismatch_vaults"],
+            [])
+        led.release(vault["vault_id"], "cd" * 32, NOW)
+        self.assertEqual(vault["state"], "RELEASED")
+        # A burn record on a vault that never burned flags.
+        led2, vault2 = minted_ledger()
+        vault2["burn_authorisation"] = dict(honest)
+        self.assertEqual(
+            led2.status(NOW)["authorisation_record_mismatch_vaults"],
+            [vault2["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led2.fund_insurance(100, NOW)
 
 
 if __name__ == "__main__":

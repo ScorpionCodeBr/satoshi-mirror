@@ -225,6 +225,17 @@ What is verified here, and what is not (stated plainly):
   editing ``released_sats`` 10x up and flipping the verified
   flag on a caller-supplied release passed every audit and
   dropped the vault from ``unverified_release_vaults``.
+- The hybrid-authorisation records are held to the vault the
+  same way: present exactly on the vaults whose mint/burn
+  they authorised, naming the recorded owner, both halves
+  verified, one ML-DSA-65 fingerprint across mint and burn
+  (the propose-time pin when one exists), or mint/burn/
+  liquidate/fund and the release paths refuse and
+  ``status()`` flags ``authorisation_record_mismatch_vaults``.
+  Until 2026-12-13 deleting ``mint_authorisation`` burned
+  cleanly and flipping ``burn_authorisation`` to unverified
+  under a foreign key still released the collateral -- the
+  stored flags were never re-read.
 
 Insurance fund: target 5% of synthetic supply (WHITEPAPER.md
 section 3.5 / simulate.py INSURANCE_TARGET). ``fund`` seeds it
@@ -2106,6 +2117,132 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _authorisation_record_mismatches(self):
+        """Vault keys whose hybrid-authorisation records do not
+        re-derive.
+
+        Mint and burn verify both halves before booking, but
+        the record they store carries only flags -- no
+        signature is kept to re-verify -- and until 2026-12-13
+        nothing checked even the flags afterwards: deleting
+        ``mint_authorisation`` from a MINTED vault passed every
+        audit and the vault burned cleanly, and flipping
+        ``burn_authorisation`` to unverified under a foreign
+        key released the collateral (reproduced; no status flag
+        fired -- the ML-DSA flags only inspect records that
+        are present). A record counts only when it is present
+        exactly on the vaults whose transition it authorised
+        (mint: every state past LOCKED; burn: BURNED/RELEASED
+        only), carries exactly the fields
+        ``_verify_hybrid_authorisation`` writes, names the
+        recorded owner as signer, records both halves verified
+        with a full ML-DSA-65 signature size, and carries the
+        ML-DSA-65 fingerprint bound at propose (when a pin
+        exists; unpinned library-path records stay flagged by
+        ``mldsa_unpinned_vaults``) -- the same fingerprint at
+        mint and burn, so the post-quantum half cannot change
+        keys between issuance and exit. The burn record must
+        also match the MINTED -> BURNED log entry's release
+        amount and verified-authorisation claim. Honest limit,
+        same as the other record audits: a record fabricated
+        consistently with the log still passes -- the flags
+        are evidence the check ran, not the signatures;
+        Phase 2 needs the signed envelope stored. Defensive
+        by design -- malformed records flag instead of
+        crashing.
+        """
+        def hex64(value):
+            return (isinstance(value, str) and len(value) == 64
+                    and all(c in "0123456789abcdef"
+                            for c in value.lower()))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        burn_entries = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if isinstance(entry, dict) \
+                        and entry.get("from") == "MINTED" \
+                        and entry.get("to") == "BURNED":
+                    burn_entries.setdefault(
+                        entry.get("vault_id"), entry)
+        minted_states = ("MINTED", "BURNED", "RELEASED",
+                         "LIQUIDATED", "DEFAULTED")
+        burned_states = ("BURNED", "RELEASED")
+        record_keys = {"user_pubkey", "schnorr_verified",
+                       "mldsa_signature_bytes", "mldsa_verified",
+                       "mldsa_pubkey_sha256"}
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            try:
+                owner = vault.get("user_pubkey")
+                pin = vault.get("mldsa_pubkey_sha256")
+                fingerprints = []
+                ok = True
+                for key, states in (
+                        ("mint_authorisation", minted_states),
+                        ("burn_authorisation", burned_states)):
+                    record = vault.get(key)
+                    if vault.get("state") not in states:
+                        ok = ok and record is None
+                        continue
+                    ok = ok and isinstance(record, dict) \
+                        and set(record) == record_keys \
+                        and isinstance(owner, str) \
+                        and len(owner) == 66 \
+                        and isinstance(record.get("user_pubkey"),
+                                       str) \
+                        and record["user_pubkey"].lower() \
+                        == owner[2:].lower() \
+                        and record.get("schnorr_verified") is True \
+                        and record.get("mldsa_verified") is True \
+                        and record.get("mldsa_signature_bytes") \
+                        == ML_DSA_65_SIGNATURE_BYTES \
+                        and hex64(record.get(
+                            "mldsa_pubkey_sha256")) \
+                        and (pin is None or record.get(
+                            "mldsa_pubkey_sha256") == pin)
+                    if isinstance(record, dict):
+                        fingerprints.append(
+                            record.get("mldsa_pubkey_sha256"))
+                ok = ok and len(set(fingerprints)) <= 1
+                if ok and vault.get("state") in burned_states:
+                    detail = burn_entries[vid].get("detail")
+                    ok = isinstance(detail, str) and detail.startswith(
+                        f"release "
+                        f"{release_sats(vault['locked_sats'])} "
+                        "sats; hybrid authorisation verified "
+                        "(Schnorr + ML-DSA-65)")
+                if not ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
+    def _require_authorisation_record(self, vault, action):
+        """Refuse ``action`` on a vault whose authorisation
+        record does not re-derive (see
+        ``_authorisation_record_mismatches``). The release
+        paths do not run the full sane-books gate -- they book
+        no supply, fees or draws -- but they must not return
+        collateral on a burn whose recorded authorisation was
+        deleted or flipped to unverified after the fact."""
+        if vault.get("vault_id") in \
+                self._authorisation_record_mismatches():
+            raise LedgerError(
+                f"vault {vault.get('vault_id')} authorisation "
+                f"record does not re-derive; refusing to "
+                f"{action} while the mint/burn hybrid "
+                "authorisation could have been deleted or "
+                "flipped after booking (fix the state file "
+                "visibly first)")
+
     def _require_sane_books(self, action):
         """Refuse to book ``action`` on corrupt accounting state.
 
@@ -2206,6 +2343,17 @@ class Ledger:
                 f"released_sats or a flipped chain-verified "
                 f"flag could present a payout that never "
                 f"happened as WP5 evidence (fix the state "
+                f"file visibly first)")
+        authorisation = self._authorisation_record_mismatches()
+        if authorisation:
+            raise LedgerError(
+                f"authorisation record(s) {authorisation} do "
+                f"not re-derive from the vault owner, the "
+                f"propose-time ML-DSA-65 pin and the burn log "
+                f"entry; refusing to {action} while a deleted "
+                f"mint authorisation or a flipped burn "
+                f"authorisation could present an unauthorised "
+                f"transition as hybrid-verified (fix the state "
                 f"file visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
@@ -3470,6 +3618,7 @@ class Ledger:
         """
         _require_int(now_unix, "release time", 0)
         vault = self._vault(vault_id)
+        self._require_authorisation_record(vault, "release")
         if len(txid) != 64 or any(c not in "0123456789abcdef"
                                   for c in txid.lower()):
             raise LedgerError("release txid must be 64 hex characters")
@@ -3502,6 +3651,8 @@ class Ledger:
             raise LedgerError(
                 f"vault is {vault['state']}, need BURNED to broadcast "
                 "a release")
+        self._require_authorisation_record(
+            vault, "broadcast a release")
         lock_ev = vault.get("lock_evidence")
         if not lock_ev:
             raise LedgerError(
@@ -3605,6 +3756,7 @@ class Ledger:
         """
         _require_int(now_unix, "release time", 0)
         vault = self._vault(vault_id)
+        self._require_authorisation_record(vault, "release")
         lock_ev = vault.get("lock_evidence")
         if not lock_ev:
             raise LedgerError(
@@ -4720,6 +4872,17 @@ class Ledger:
             # Booking transitions refuse while any exist.
             "release_record_mismatch_vaults":
                 self._release_record_mismatches(),
+            # Authorisation-record audit (see
+            # _authorisation_record_mismatches): mint/burn
+            # records missing, misplaced, naming a non-owner
+            # signer, flipped to unverified, or carrying a
+            # different ML-DSA-65 fingerprint than the
+            # propose-time pin -- the flags are the only stored
+            # evidence both halves verified. Booking
+            # transitions and the release paths refuse while
+            # any exist.
+            "authorisation_record_mismatch_vaults":
+                self._authorisation_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix

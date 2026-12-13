@@ -42,6 +42,29 @@ HP_PUBKEY = ("02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac"
 BOUND_VAULT = "tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g"
 
 
+def book_authorisation_records(led, vault):
+    """Mint/burn authorisation records + burn log entry, as the
+    real transitions book them. Fixtures that hand-set BURNED to
+    isolate the release paths need these since 2026-12-13: the
+    release paths refuse a vault whose authorisation record
+    does not re-derive."""
+    record = {
+        "user_pubkey": vault["user_pubkey"][2:],
+        "schnorr_verified": True,
+        "mldsa_signature_bytes": L.ML_DSA_65_SIGNATURE_BYTES,
+        "mldsa_verified": True,
+        "mldsa_pubkey_sha256": "ab" * 32,
+    }
+    vault["mint_authorisation"] = dict(record)
+    vault["burn_authorisation"] = dict(record)
+    led.state["log"].append({
+        "at_unix": NOW, "vault_id": vault["vault_id"],
+        "from": "MINTED", "to": "BURNED",
+        "detail": f"release {L.release_sats(vault['locked_sats'])} "
+                  "sats; hybrid authorisation verified "
+                  "(Schnorr + ML-DSA-65)"})
+
+
 def record_refund_for(led, vault, lock_txid, vout=1, locked=REQUIRED):
     """Book the pre-signed refund chain-path funding now requires."""
     return led.record_refund(vault["vault_id"], {
@@ -497,6 +520,7 @@ class TestLedgerReleaseVerified(unittest.TestCase):
         # Mint/burn are covered in test_ledger.py; this class isolates
         # the release transition, so set the state directly.
         vault["state"] = "BURNED"
+        book_authorisation_records(led, vault)
         return vault
 
     def test_release_verified_books_amount_actually_paid(self):
@@ -735,6 +759,7 @@ class TestRawReleaseBroadcast(unittest.TestCase):
         vault["locked_sats"] = REQUIRED
         vault["lock_evidence"] = {"vout_index": 1,
                                   "vault_address": VAULT_TAPROOT}
+        book_authorisation_records(ledger, vault)
         ev = validate(raw_release())
         ev["broadcast"] = True
         ledger.record_release_broadcast(vid, ev, NOW)
