@@ -232,6 +232,21 @@ What is verified here, and what is not (stated plainly):
   locks linked to the first vault's on chain and its funding
   indistinguishable by address and amount from the first
   vault's (reproduced).
+- Attestation monotonicity is held across vaults the same way:
+  replaying the log in order, no mint/liquidation leg may be
+  observed before the newest print an earlier transition already
+  accepted for that asset (equal timestamps stay legal -- one
+  close can mint several vaults), and no liquidation leg may
+  predate the mint leg it revalues, or mint/burn/liquidate/fund
+  refuse and ``status()`` flags ``replayed_attestation_vaults``.
+  Until 2026-12-13 that flag was the whole defence for
+  pre-guard/hand-edited state: editing a second vault's mint
+  leg a day backwards -- still fresh inside the 96h official-
+  close window, price unchanged, so the mint-record audit
+  re-derived clean -- lit the flag yet still booked further
+  transitions on a timeline priced from the past (reproduced).
+  Honest limit, same as the other record audits: rewriting
+  every leg and the log consistently still passes.
 - The booked lock is held to its log entry and evidence the
   same way: ``locked_sats`` must be the amount the PROPOSED ->
   LOCKED entry named, between the required lock and MAX_MONEY,
@@ -1514,6 +1529,97 @@ class Ledger:
                     or isinstance(current, bool) \
                     or att["observed_at_unix"] > current:
                 latest[att["asset"]] = att["observed_at_unix"]
+
+    def _replayed_attestation_vaults(self):
+        """Vault keys priced on a print older than one accepted.
+
+        ``_require_attestation_not_replayed`` refuses to create
+        these at mint/liquidate, but until 2026-12-13 a
+        pre-guard or hand-edited record was only *flagged* in
+        ``status()``: editing a second vault's mint leg a day
+        backwards -- still fresh inside the 96h official-close
+        window and naming the same price, so the mint-record
+        audit re-derived clean -- lit
+        ``replayed_attestation_vaults`` and still booked
+        further transitions (reproduced). Freshness is a
+        window, not an ordering, so the ordering is re-derived
+        from the log: walk transitions in log order, and a
+        mint/liquidation leg observed before the newest print
+        an earlier transition accepted for that asset flags its
+        vault; a liquidation leg older than its own mint leg
+        flags even when the log is missing the mint entry.
+        Equal timestamps stay legal (one close can mint several
+        vaults; a liquidation may mark to the mint close).
+        Defensive by design -- malformed records are skipped
+        here and flagged by their own audits, never a crash.
+        """
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        replayed = set()
+        latest_by_asset = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if not isinstance(entry, dict):
+                    continue
+                vault = vaults.get(entry.get("vault_id"))
+                if not isinstance(vault, dict):
+                    continue
+                if entry.get("to") == "MINTED":
+                    atts = (vault.get("mint_attestation"),
+                            vault.get("mint_btc_attestation"))
+                elif entry.get("to") in ("LIQUIDATED",
+                                         "DEFAULTED"):
+                    liquidation = vault.get("liquidation")
+                    if not isinstance(liquidation, dict):
+                        liquidation = {}
+                    atts = (liquidation.get("btc_attestation"),
+                            liquidation.get("asset_attestation"))
+                else:
+                    continue
+                for att in atts:
+                    if not isinstance(att, dict) \
+                            or not isinstance(
+                                att.get("asset"), str) \
+                            or not isinstance(
+                                att.get("observed_at_unix"), int) \
+                            or isinstance(
+                                att.get("observed_at_unix"), bool):
+                        continue
+                    latest = latest_by_asset.get(att["asset"])
+                    if latest is not None and \
+                            att["observed_at_unix"] < latest:
+                        replayed.add(vault.get("vault_id"))
+                    if latest is None or \
+                            att["observed_at_unix"] > latest:
+                        latest_by_asset[att["asset"]] = \
+                            att["observed_at_unix"]
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                continue
+            liquidation = vault.get("liquidation")
+            if not isinstance(liquidation, dict):
+                liquidation = {}
+            for mint_att, liq_att in (
+                    (vault.get("mint_attestation"),
+                     liquidation.get("asset_attestation")),
+                    (vault.get("mint_btc_attestation"),
+                     liquidation.get("btc_attestation"))):
+                if isinstance(mint_att, dict) \
+                        and isinstance(liq_att, dict) \
+                        and isinstance(
+                            mint_att.get("observed_at_unix"), int) \
+                        and not isinstance(
+                            mint_att.get("observed_at_unix"), bool) \
+                        and isinstance(
+                            liq_att.get("observed_at_unix"), int) \
+                        and not isinstance(
+                            liq_att.get("observed_at_unix"), bool) \
+                        and liq_att["observed_at_unix"] \
+                        < mint_att["observed_at_unix"]:
+                    replayed.add(vid)
+        return sorted(replayed, key=str)
 
     def _collect_fee(self, fee):
         insurance, treasury = split_fee(fee)
@@ -3858,6 +3964,19 @@ class Ledger:
                 "refund-lead gates were evaluated against a "
                 "now the caller chose in the past (fix the "
                 "state file visibly first)")
+        replayed = self._replayed_attestation_vaults()
+        if replayed:
+            raise LedgerError(
+                f"vault record(s) {replayed} were priced on an "
+                "attestation older than one an earlier "
+                "transition already accepted for that asset; "
+                f"refusing to {action} while a replayed print "
+                "could present a price selected from the past "
+                "as the current one (freshness is a window, "
+                "not an ordering -- the booking paths refuse "
+                "to create these, so this is pre-guard or "
+                "hand-edited state; fix the state file "
+                "visibly first)")
         liquidation = self._liquidation_record_mismatches()
         if liquidation:
             raise LedgerError(
@@ -6076,61 +6195,12 @@ class Ledger:
                 and used_at - att["observed_at_unix"]
                 > default_max_age_secs(att))
 
-        # Replay audit: walk the transition log in order and flag
-        # any mint/liquidation priced on a print older than one
-        # an earlier transition already accepted for that asset.
-        # Mint/liquidate now refuse to create these, so a flagged
-        # vault is pre-guard or hand-edited state. A liquidation
-        # marked to a print older than its own mint flags even
-        # when the log is missing the mint entry.
-        replayed_attestation_vaults = set()
-        latest_by_asset = {}
-        for entry in self.state["log"]:
-            vault = self.state["vaults"].get(entry.get("vault_id"))
-            if vault is None:
-                continue
-            if entry.get("to") == "MINTED":
-                atts = (vault.get("mint_attestation"),
-                        vault.get("mint_btc_attestation"))
-            elif entry.get("to") in ("LIQUIDATED", "DEFAULTED"):
-                liquidation = vault.get("liquidation") or {}
-                atts = (liquidation.get("btc_attestation"),
-                        liquidation.get("asset_attestation"))
-            else:
-                continue
-            for att in atts:
-                if not isinstance(att, dict) \
-                        or not isinstance(att.get("asset"), str) \
-                        or not isinstance(
-                            att.get("observed_at_unix"), int) \
-                        or isinstance(
-                            att.get("observed_at_unix"), bool):
-                    continue
-                latest = latest_by_asset.get(att["asset"])
-                if latest is not None \
-                        and att["observed_at_unix"] < latest:
-                    replayed_attestation_vaults.add(
-                        vault["vault_id"])
-                if latest is None \
-                        or att["observed_at_unix"] > latest:
-                    latest_by_asset[att["asset"]] = \
-                        att["observed_at_unix"]
-        for vid, vault in self.state["vaults"].items():
-            liquidation = vault.get("liquidation") or {}
-            for mint_att, liq_att in (
-                    (vault.get("mint_attestation"),
-                     liquidation.get("asset_attestation")),
-                    (vault.get("mint_btc_attestation"),
-                     liquidation.get("btc_attestation"))):
-                if isinstance(mint_att, dict) \
-                        and isinstance(liq_att, dict) \
-                        and isinstance(
-                            mint_att.get("observed_at_unix"), int) \
-                        and isinstance(
-                            liq_att.get("observed_at_unix"), int) \
-                        and liq_att["observed_at_unix"] \
-                        < mint_att["observed_at_unix"]:
-                    replayed_attestation_vaults.add(vid)
+        # Replay audit (see _replayed_attestation_vaults):
+        # mint/liquidate refuse to create these and the
+        # sane-books gate refuses to book on top of them, so
+        # a flagged vault is pre-guard or hand-edited state.
+        replayed_attestation_vaults = \
+            self._replayed_attestation_vaults()
         latest_attestation_observed_at_unix = {
             asset: self._latest_attestation_observed_at(asset)
             for asset in PHASE1_ASSETS + ("BTCUSD",)
@@ -6466,8 +6536,8 @@ class Ledger:
             # high-water marks are exposed so the operator can
             # see which print the next transition must not
             # precede.
-            "replayed_attestation_vaults": sorted(
-                replayed_attestation_vaults),
+            "replayed_attestation_vaults":
+                replayed_attestation_vaults,
             "latest_attestation_observed_at_unix":
                 latest_attestation_observed_at_unix,
             # Post-quantum trust: vaults whose mint/burn was

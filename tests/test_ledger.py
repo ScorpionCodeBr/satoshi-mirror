@@ -1027,6 +1027,87 @@ class TestAttestationReplay(unittest.TestCase):
         self.assertEqual(
             led.status()["replayed_attestation_vaults"], [])
 
+    def test_edited_mint_leg_replay_refuses_further_booking(self):
+        # Regression (2026-12-13): the replay flag was not a
+        # gate. Editing a second vault's mint leg a day
+        # backwards -- still fresh inside the 96h official-
+        # close window, price unchanged, so the mint-record
+        # audit re-derived clean -- lit
+        # replayed_attestation_vaults yet fund_insurance still
+        # booked on top of a timeline priced from the past.
+        led, first = minted_ledger()
+        second = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                             USER_PUBKEY)
+        led.lock(second["vault_id"], "cd" * 32,
+                 second["required_lock_sats"], 1, NOW)
+        # Equal timestamps stay legal: the same close mints
+        # the second vault and further booking proceeds.
+        led.mint(second["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(second))
+        led.fund_insurance(100, NOW)
+        fund = led.status()["insurance_fund_cents"]
+        second["mint_attestation"]["observed_at_unix"] = \
+            NOW - 86_400
+        second["mint_attestation"]["expires_at_unix"] = \
+            NOW + 86_400
+        self.assertEqual(
+            led.status()["replayed_attestation_vaults"],
+            [second["vault_id"]])
+        self.assertEqual(
+            led.status()["mint_record_mismatch_vaults"], [])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(led.status()["insurance_fund_cents"],
+                         fund)
+
+    def test_edited_liquidation_leg_replay_refuses_booking(self):
+        # Cross-vault form: a liquidation leg edited backwards
+        # past another vault's newer mint print -- still after
+        # its own mint leg and fresh at liquidation, so the
+        # liquidation-record audit re-derives clean -- must
+        # refuse further booking, not only flag.
+        led = L.Ledger()
+        old = led.propose("mSPY", 1_000, BTC_CENTS, NOW - 3_600,
+                          USER_PUBKEY)
+        led.lock(old["vault_id"], TXID,
+                 old["required_lock_sats"], 1, NOW - 3_600)
+        auth = mint_auth(old)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, observed=NOW - 3_660)
+        led.mint(old["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS,
+                                    observed=NOW - 3_660,
+                                    expires=NOW + 86_400),
+                 ORACLE_PUBKEY, NOW - 3_600, **auth)
+        newer = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        led.lock(newer["vault_id"], "cd" * 32,
+                 newer["required_lock_sats"], 1, NOW)
+        led.mint(newer["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(newer))
+        led.liquidate(
+            old["vault_id"],
+            signed_attestation("BTCUSD", BTC_CENTS // 2),
+            signed_attestation("mSPY", SPY_CENTS * 110 // 100),
+            ORACLE_PUBKEY, NOW)
+        self.assertEqual(
+            led.status()["replayed_attestation_vaults"], [])
+        old["liquidation"]["asset_attestation"][
+            "observed_at_unix"] = NOW - 1_800
+        self.assertEqual(
+            led.status()["replayed_attestation_vaults"],
+            [old["vault_id"]])
+        self.assertEqual(
+            led.status()["liquidation_record_mismatch_vaults"],
+            [])
+        fund = led.status()["insurance_fund_cents"]
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(led.status()["insurance_fund_cents"],
+                         fund)
+
 
 class TestLiquidation(unittest.TestCase):
     """WP6 shock row: 200% position, BTC -50%, asset +10% -> 90.91%."""

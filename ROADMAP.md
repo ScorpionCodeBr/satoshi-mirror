@@ -1513,6 +1513,25 @@
   gate) refuse while any exist. 1 new Python test (378
   total), `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+- Attestation-replay gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). Mint/liquidate refuse a print
+  older than one already accepted, but a pre-guard/hand-edited
+  record was only flagged in `status()`
+  (`replayed_attestation_vaults`) -- editing a second vault's
+  mint leg a day backwards (still fresh inside the 96h
+  official-close window, price unchanged, mint-record audit
+  clean) lit the flag yet still booked further transitions,
+  and the same held for a liquidation leg edited back past
+  another vault's newer mint print (both reproduced).
+  `_replayed_attestation_vaults` now re-derives the ordering
+  from the log (equal timestamps stay legal; a liquidation
+  leg predating its own mint leg flags even without the mint
+  entry); `status()` flags it and mint/burn/liquidate/fund
+  (sane-books gate) refuse while any exist. Honest limit:
+  rewriting every leg and the log consistently still passes.
+  2 new Python tests (380 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
