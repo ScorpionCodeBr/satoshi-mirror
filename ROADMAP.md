@@ -1637,6 +1637,30 @@
   racing in the same instant; the CLI lock is that
   defence. 3 new Python tests (395 total), `simulate.py`
   exit 0. WP5 still blocked only on faucet coins.
+- Nested exact-shape gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The exact-shape record gate
+  stopped at the vault record's top level, so an extra field
+  one level down -- a "private_key" inside the stored mint
+  attestation, a "beneficiary" inside the liquidation record,
+  a replay mark for an asset Phase 1 does not price -- passed
+  every audit and `status()` clean and still booked insurance
+  seeding (reproduced). The attestation case is the sharp
+  one: the canonical JSON the oracle signs names only eight
+  fields, so the extra field was unsigned content stored as
+  attested evidence, and `verify_attestation` accepted it at
+  booking time too. Nested records this module defines now
+  count only in their exact writer shape (attestations,
+  authorisation records, lock-unspent evidence, the
+  liquidation record and its attestations, replay marks only
+  for priced assets); `verify_attestation` and the
+  lock-unspent gate refuse extra fields before anything
+  books, `status()` flags `unaudited_field_mismatches`, and
+  mint/burn/liquidate/fund refuse while any exist. Honest
+  limit: chain evidence and broadcast records keep their
+  signet.py-defined nested shapes; that slice is still open.
+  3 new Python tests (398 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

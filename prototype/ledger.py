@@ -587,6 +587,46 @@ VAULT_RECORD_FIELDS = frozenset({
     "seizure_txid", "seized_sats", "seizure_chain_verified",
     "seizure_evidence",
 })
+# Nested record shapes, for the records this module itself
+# defines. The exact-shape gate above stopped at the vault
+# record's top level, so an extra field one level down -- a
+# "private_key" inside the stored mint attestation (a field the
+# oracle signature does not bind: the canonical JSON names only
+# the eight fields below), a "beneficiary" inside the liquidation
+# record, a replay mark for an asset that does not exist -- still
+# passed every audit and status() clean and booked further
+# transitions (reproduced 2026-12-13). Chain evidence and
+# broadcast records keep their signet.py-defined shapes for now;
+# their nested exact-shape slice is still open.
+ATTESTATION_FIELDS = frozenset({
+    "asset", "price_usd_cents", "confidence_bps", "kind",
+    "window_secs", "source", "observed_at_unix",
+    "expires_at_unix",
+})
+AUTHORISATION_RECORD_FIELDS = frozenset({
+    "user_pubkey", "schnorr_verified", "mldsa_signature_bytes",
+    "mldsa_verified", "mldsa_pubkey_sha256",
+})
+LOCK_UNSPENT_EVIDENCE_FIELDS = frozenset({
+    "kind", "txid", "vout_index", "spent", "confirmed",
+    "block_height", "block_hash", "source",
+})
+LIQUIDATION_RECORD_FIELDS = frozenset({
+    "cr_bps", "debt_cents", "collateral_cents",
+    "fund_draw_cents", "haircut_cents",
+    "collateral_sats_unsettled", "lock_unspent_evidence",
+    "oracle_pubkey", "btc_attestation", "asset_attestation",
+})
+# Vault fields holding a nested record of a shape above.
+NESTED_RECORD_FIELDS = {
+    "mint_attestation": ATTESTATION_FIELDS,
+    "mint_btc_attestation": ATTESTATION_FIELDS,
+    "mint_authorisation": AUTHORISATION_RECORD_FIELDS,
+    "burn_authorisation": AUTHORISATION_RECORD_FIELDS,
+    "mint_lock_unspent_evidence": LOCK_UNSPENT_EVIDENCE_FIELDS,
+    "burn_lock_unspent_evidence": LOCK_UNSPENT_EVIDENCE_FIELDS,
+    "liquidation": LIQUIDATION_RECORD_FIELDS,
+}
 
 STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
           "REFUNDED", "LIQUIDATED", "DEFAULTED")
@@ -1201,6 +1241,16 @@ def verify_attestation(signed, pinned_oracle_pubkey_hex, now_unix,
                 "expires_at_unix")
     if any(k not in att for k in required):
         raise LedgerError("attestation is missing required fields")
+    if not set(att) <= ATTESTATION_FIELDS:
+        # The canonical JSON (and so the oracle signature) names
+        # only the eight fields above; an extra field would be
+        # stored on the vault unsigned and unaudited, riding
+        # inside the WP5 evidence record.
+        raise LedgerError(
+            f"attestation carries field(s) "
+            f"{sorted(set(att) - ATTESTATION_FIELDS)} the oracle "
+            "signature does not bind; refusing to book unsigned "
+            "content as attested evidence")
     for field in ("price_usd_cents", "confidence_bps",
                   "window_secs", "observed_at_unix",
                   "expires_at_unix"):
@@ -3922,9 +3972,28 @@ class Ledger:
         fields and the other audits judge what is claimed);
         extra fields never are. Defensive by design -- malformed
         records flag instead of crashing.
+
+        The same rule one level down, for the nested records
+        this module defines (see NESTED_RECORD_FIELDS): a
+        "private_key" inside the stored mint attestation, a
+        "beneficiary" inside the liquidation record or its
+        attestations, an extra field in an authorisation or
+        lock-unspent record, and a replay mark for an asset
+        Phase 1 does not price all passed clean while the gate
+        stopped at the top level (reproduced 2026-12-13). The
+        attestation case is the sharp one: the oracle signature
+        binds only the eight canonical fields, so the extra
+        field was unsigned content stored as attested evidence.
+        Honest limit: chain evidence and broadcast records keep
+        their signet.py-defined nested shapes for now.
         """
         mismatches = set()
         if not set(self.state) <= STATE_FIELDS:
+            mismatches.add("<state>")
+        marks = self.state.get(
+            "latest_attestation_observed_at_unix")
+        if isinstance(marks, dict) and not set(marks) <= \
+                set(PHASE1_ASSETS) | {"BTCUSD"}:
             mismatches.add("<state>")
         vaults = self.state.get("vaults")
         if isinstance(vaults, dict):
@@ -3932,6 +4001,25 @@ class Ledger:
                 if not isinstance(vault, dict) or not \
                         set(vault) <= VAULT_RECORD_FIELDS:
                     mismatches.add(str(vid))
+                    continue
+                for field, shape in NESTED_RECORD_FIELDS.items():
+                    record = vault.get(field)
+                    if isinstance(record, dict) and \
+                            not set(record) <= shape:
+                        mismatches.add(str(vid))
+                liquidation = vault.get("liquidation")
+                if isinstance(liquidation, dict):
+                    for field, shape in (
+                            ("btc_attestation",
+                             ATTESTATION_FIELDS),
+                            ("asset_attestation",
+                             ATTESTATION_FIELDS),
+                            ("lock_unspent_evidence",
+                             LOCK_UNSPENT_EVIDENCE_FIELDS)):
+                        record = liquidation.get(field)
+                        if isinstance(record, dict) and \
+                                not set(record) <= shape:
+                            mismatches.add(str(vid))
         log = self.state.get("log")
         if isinstance(log, list):
             for entry in log:
@@ -4569,6 +4657,14 @@ class Ledger:
         if evidence is None:
             return
         ev = evidence
+        if not isinstance(ev, dict) or \
+                not set(ev) <= LOCK_UNSPENT_EVIDENCE_FIELDS:
+            raise LedgerError(
+                "lock-unspent evidence is not in the exact shape "
+                "signet.verify_lock_unspent writes; refusing to "
+                f"{action} on evidence carrying fields no audit "
+                "reads (they would be stored on the vault as "
+                "unaudited content)")
         if not lock_ev:
             raise LedgerError(
                 "lock-unspent evidence supplied for a vault "

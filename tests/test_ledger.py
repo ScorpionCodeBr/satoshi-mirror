@@ -4744,6 +4744,86 @@ class TestUnauditedFieldAudit(unittest.TestCase):
         self.assertEqual(
             led.status()["unaudited_field_mismatches"], ["<log>"])
 
+    def test_extra_nested_field_flags_and_refuses_booking(self):
+        # One level down: the oracle signature binds only the
+        # eight canonical attestation fields, so an extra field
+        # inside the stored mint attestation is unsigned content
+        # riding as attested evidence.
+        led, vault = minted_ledger()
+        vault["mint_attestation"]["private_key"] = "deadbeef"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        del vault["mint_attestation"]["private_key"]
+        vault["mint_btc_attestation"]["beneficiary"] = "x"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        del vault["mint_btc_attestation"]["beneficiary"]
+        vault["mint_authorisation"]["memo"] = "y"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        del vault["mint_authorisation"]["memo"]
+        # A replay mark for an asset Phase 1 does not price.
+        led.state["latest_attestation_observed_at_unix"]["mEVIL"] \
+            = NOW
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"], ["<state>"])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        del led.state["latest_attestation_observed_at_unix"][
+            "mEVIL"]
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"], [])
+        led.fund_insurance(100, NOW)
+
+    def test_extra_attestation_field_refused_at_booking(self):
+        # The honest path must not store what the audit would
+        # flag: an attestation carrying a field the signature
+        # does not bind refuses before any supply books.
+        signed = signed_attestation("mSPY", SPY_CENTS)
+        signed["attestation"]["private_key"] = "deadbeef"
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(signed, ORACLE_PUBKEY, NOW)
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], signed, ORACLE_PUBKEY,
+                     NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertNotIn("mint_attestation", vault)
+
+    def test_extra_liquidation_field_flags_and_refuses(self):
+        led, vault = minted_ledger(value_cents=1_000_000,
+                                   cr_bps=20_000)
+        led.liquidate(
+            vault["vault_id"],
+            signed_attestation("BTCUSD", BTC_CENTS // 2),
+            signed_attestation("mSPY", SPY_CENTS * 110 // 100),
+            ORACLE_PUBKEY, NOW)
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"], [])
+        vault["liquidation"]["beneficiary"] = "x"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        del vault["liquidation"]["beneficiary"]
+        vault["liquidation"]["btc_attestation"]["memo"] = "y"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        del vault["liquidation"]["btc_attestation"]["memo"]
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"], [])
+
 
 class TestStrictStateLoad(unittest.TestCase):
     """The state file must mean one thing to every JSON reader:
