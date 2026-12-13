@@ -1808,6 +1808,25 @@ class Ledger:
         (seedings and insurance fee shares logged before the
         liquidation entry, minus earlier draws -- later
         seedings cannot retroactively cover an earlier gap).
+        The attestation legs re-derive too, the way the mint
+        legs already did: until 2026-12-13 only the arithmetic
+        was re-derived, so editing a liquidation leg to a
+        single-vendor source, 50% dispersion or a day-old BTC
+        print -- and the recorded oracle key to a foreign one
+        -- lit the wrong-source / wide-dispersion / stale
+        status flags yet still booked further transitions on
+        top (reproduced; a flag nobody is forced to read is
+        not a gate), and a price edit with debt/draw/totals
+        adjusted to match passed clean because the log detail
+        naming the booked figures was never read back. Both
+        legs must claim the Phase 1 provenance with dispersion
+        inside the cap, have been fresh and unexpired at the
+        logged liquidation time, and not predate the mint legs
+        they mark against; the recorded oracle key must be the
+        pinned key when a pin exists (a well-formed key
+        otherwise); and exactly one MINTED -> LIQUIDATED /
+        DEFAULTED entry must name the booked CR, debt,
+        collateral, draw and haircut identically.
         The fund reconstruction is skipped only where another
         audit already blocks booking: a malformed seeding entry
         (conservation flags the fund) or pre-split legacy fees.
@@ -1833,8 +1852,15 @@ class Ledger:
         if pre_split_legacy:
             fund = None
         log = self.state.get("log")
+        liq_entries = {}
         if isinstance(log, list):
             for entry in log:
+                if isinstance(entry, dict) \
+                        and entry.get("from") == "MINTED" \
+                        and entry.get("to") in ("LIQUIDATED",
+                                                "DEFAULTED"):
+                    liq_entries.setdefault(
+                        entry.get("vault_id"), []).append(entry)
                 if not isinstance(entry, dict) or fund is None:
                     if isinstance(entry, dict) and entry.get("to") \
                             in ("LIQUIDATED", "DEFAULTED"):
@@ -1900,7 +1926,58 @@ class Ledger:
                 draw = liq["fund_draw_cents"]
                 haircut = liq["haircut_cents"]
                 before = fund_before.get(vid)
+                entries = liq_entries.get(vid, [])
+                entry = entries[0] if len(entries) == 1 else {}
+                liq_time = entry.get("at_unix")
+                detail = (
+                    f"CR {cr_bps(collateral, debt)} bps, debt "
+                    f"{debt} cents, collateral {collateral} "
+                    f"cents, fund draw {draw} cents, haircut "
+                    f"{haircut} cents")
+                legs_ok = sane_int(liq_time) and all(
+                    isinstance(leg, dict)
+                    and (leg.get("kind"), leg.get("source"))
+                    == PHASE1_ATTESTATION_PROVENANCE.get(
+                        leg.get("asset"))
+                    and sane_int(leg.get("price_usd_cents"))
+                    and leg["price_usd_cents"] >= 1
+                    and sane_int(leg.get("confidence_bps"))
+                    and 1 <= leg["confidence_bps"]
+                    <= MAX_CONFIDENCE_BPS
+                    and sane_int(leg.get("observed_at_unix"))
+                    and sane_int(leg.get("expires_at_unix"))
+                    and leg["observed_at_unix"]
+                    <= liq_time + MAX_CLOCK_SKEW_SECS
+                    and liq_time <= leg["expires_at_unix"]
+                    and liq_time - leg["observed_at_unix"]
+                    <= default_max_age_secs(leg)
+                    for leg in (asset_att, btc_att))
+                # Marking to a print older than the mint leg it
+                # revalues is a replay, however fresh it claims
+                # to be; equal timestamps stay legal (marking to
+                # the mint close).
+                mint_legs = (vault.get("mint_attestation"),
+                             vault.get("mint_btc_attestation"))
+                not_replayed = all(
+                    isinstance(mint_leg, dict)
+                    and sane_int(mint_leg.get("observed_at_unix"))
+                    and leg["observed_at_unix"]
+                    >= mint_leg["observed_at_unix"]
+                    for leg, mint_leg in zip(
+                        (asset_att, btc_att), mint_legs))
+                pinned = self.state.get("pinned_oracle_pubkey")
+                oracle_ok = (
+                    liq.get("oracle_pubkey") == pinned
+                    if pinned else self._is_oracle_pubkey(
+                        liq.get("oracle_pubkey")))
                 if not isinstance(liq, dict) \
+                        or len(entries) != 1 \
+                        or entry.get("to") != vault.get("state") \
+                        or not legs_ok \
+                        or not not_replayed \
+                        or not oracle_ok \
+                        or not isinstance(entry.get("detail"), str) \
+                        or not entry["detail"].startswith(detail) \
                         or btc_att.get("asset") != "BTCUSD" \
                         or asset_att.get("asset") \
                         != vault.get("asset") \
@@ -2034,7 +2111,18 @@ class Ledger:
                     and mint_time - leg["observed_at_unix"]
                     <= default_max_age_secs(leg)
                     for leg in (att, btc_att))
+                # The recorded signer re-derives too: the pinned
+                # key when a pin exists, a well-formed key
+                # otherwise -- editing it to a foreign key lit
+                # only the oracle-key status flag and still
+                # booked (reproduced 2026-12-13).
+                pinned = self.state.get("pinned_oracle_pubkey")
+                oracle_ok = (
+                    vault.get("mint_oracle_pubkey") == pinned
+                    if pinned else self._is_oracle_pubkey(
+                        vault.get("mint_oracle_pubkey")))
                 if not sane_int(mint_time) \
+                        or not oracle_ok \
                         or att.get("asset") != vault.get("asset") \
                         or btc_att.get("asset") != "BTCUSD" \
                         or not legs_ok \

@@ -1448,6 +1448,29 @@
   a signature. 2 new Python tests (373 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Liquidation-attestation gate DONE 2026-12-13 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The liquidation
+  audit re-derived the arithmetic but not the attestation
+  legs it priced from: editing a leg to a single-vendor
+  source, 50% dispersion or a day-old BTC print lit the
+  wrong-source / wide-dispersion / stale status flags yet
+  still booked further transitions on top, and the log
+  detail naming the booked figures was never read back
+  (reproduced). `_liquidation_record_mismatches` now also
+  requires both legs to claim the Phase 1 provenance with
+  dispersion inside the cap, fresh and unexpired at the
+  logged liquidation time, not predating the mint legs
+  they revalue, the recorded oracle key to be the pinned
+  key (well-formed otherwise), and exactly one liquidation
+  entry naming CR/debt/collateral/draw/haircut identically;
+  the mint audit likewise re-derives `mint_oracle_pubkey`
+  against the pin. Honest limit: rewriting record and log
+  consistently still passes -- the log is evidence, not a
+  signature; the stored legs carry no signature to
+  re-verify. 2 new Python tests (375 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

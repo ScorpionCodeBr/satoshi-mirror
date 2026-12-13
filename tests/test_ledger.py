@@ -3626,6 +3626,61 @@ class TestLiquidationRecordRederivation(unittest.TestCase):
         with self.assertRaises(L.LedgerError):
             led.fund_insurance(100, NOW)
 
+    def test_edited_liquidation_legs_cannot_book_on_top(self):
+        # Regression: only the arithmetic re-derived, so editing
+        # a leg to a single-vendor source, wide dispersion or a
+        # stale BTC print -- or the recorded oracle key to a
+        # foreign one -- lit status flags yet still booked
+        # further transitions (reproduced).
+        led, vault = self._liquidated()
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        liq = vault["liquidation"]
+        edits = (
+            ("asset_attestation", "source", "single-vendor"),
+            ("btc_attestation", "confidence_bps", 5_000),
+            ("btc_attestation", "observed_at_unix", NOW - 86_400),
+        )
+        for leg, field, value in edits:
+            original = liq[leg][field]
+            liq[leg][field] = value
+            self.assertEqual(
+                led.status(NOW)
+                ["liquidation_record_mismatch_vaults"],
+                [vault["vault_id"]], f"{leg}.{field}")
+            with self.assertRaises(L.LedgerError):
+                led.fund_insurance(100, NOW)
+            liq[leg][field] = original
+        liq["oracle_pubkey"] = "ab" * 32
+        self.assertEqual(
+            led.status(NOW)["liquidation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        liq["oracle_pubkey"] = ORACLE_PUBKEY
+        # The log detail naming the booked figures is read back:
+        # rewriting it to claim a different draw flags too.
+        for entry in led.state["log"]:
+            if entry.get("to") == "LIQUIDATED":
+                entry["detail"] = entry["detail"].replace(
+                    f"fund draw {liq['fund_draw_cents']} cents",
+                    "fund draw 0 cents")
+        self.assertEqual(
+            led.status(NOW)["liquidation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+
+    def test_replayed_liquidation_leg_cannot_book_on_top(self):
+        # A leg observed before the mint leg it revalues is a
+        # replay even when it is still inside its freshness
+        # budget (official close: 96h; BTC TWAP: minutes).
+        led, vault = self._liquidated()
+        vault["liquidation"]["asset_attestation"][
+            "observed_at_unix"] = NOW - 3_600
+        self.assertEqual(
+            led.status(NOW)["liquidation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+
 
 class TestMintRecordRederivation(unittest.TestCase):
     """The mint record must re-derive, not just be read back.
@@ -3698,6 +3753,15 @@ class TestMintRecordRederivation(unittest.TestCase):
         self.assertEqual(
             led2.status(NOW)["mint_record_mismatch_vaults"],
             [proposed["vault_id"]])
+        # The recorded mint signer re-derives against the pin:
+        # swapping it for a foreign key flags and refuses.
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        vault["mint_oracle_pubkey"] = "ab" * 32
+        self.assertEqual(
+            led.status(NOW)["mint_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
 
 
 class TestLockRecordRederivation(unittest.TestCase):
