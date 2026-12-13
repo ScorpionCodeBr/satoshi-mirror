@@ -1172,6 +1172,25 @@
   re-verified, or the log anchored. 2 new Python tests (351
   total), `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+  Lock-record re-derivation DONE 13 Dec 2026: premise check --
+  `locked_sats` is the collateral basis mint re-prices, burn
+  sizes the release from and liquidation sizes the draw from,
+  but nothing checked it before mint (the mint-record audit
+  catches the edit only after mint), so editing it 10x up
+  while LOCKED minted after a BTC crash at a presented 600%
+  CR against a real 60%, defeating the born-liquidatable
+  gate (reproduced, no status flag). `_lock_record_mismatches`
+  now requires the record absent exactly on PROPOSED vaults;
+  on locked vaults an integer amount between the required
+  lock and MAX_MONEY under a 64-hex txid, named identically
+  by the PROPOSED -> LOCKED log entry, with no recorded
+  lock/broadcast/refund evidence naming a different UTXO or
+  amount (partial legacy evidence judged on the fields it
+  carries); `status()` flags `lock_record_mismatch_vaults`
+  and `_require_sane_books` refuses mint/burn/liquidate/
+  `fund_insurance` while any exist. 2 new Python tests (353
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

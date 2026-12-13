@@ -1667,12 +1667,16 @@ class TestUtxoUniqueness(unittest.TestCase):
         b = led.propose("mAAPL", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
         led.lock(a["vault_id"], TXID, a["required_lock_sats"], 1, NOW)
         b["state"] = "LOCKED"
-        # Pre-guard record: its log replays to LOCKED, only the
-        # duplicated claim is corrupt (state/log gate is separate).
+        # Pre-guard record: its log replays to LOCKED and names
+        # b's own lock, only the duplicated claim is corrupt
+        # (state/log and lock-record gates are separate).
         led.state["log"].append({
             "at_unix": NOW, "vault_id": b["vault_id"],
             "from": "PROPOSED", "to": "LOCKED",
-            "detail": "pre-guard lock"})
+            "detail": f"lock {'cd' * 32} "
+                      f"{b['required_lock_sats']} sats (1 conf) "
+                      "[UNVERIFIED caller-supplied, not "
+                      "chain-checked]"})
         b["lock_txid"] = TXID
         b["locked_sats"] = b["required_lock_sats"]
         for vault, asset, price in ((a, "mSPY", SPY_CENTS),
@@ -3379,6 +3383,85 @@ class TestMintRecordRederivation(unittest.TestCase):
         self.assertEqual(
             led2.status(NOW)["mint_record_mismatch_vaults"],
             [proposed["vault_id"]])
+
+
+class TestLockRecordRederivation(unittest.TestCase):
+    """The booked lock must re-derive, not just be read back.
+
+    Regression: ``locked_sats`` is the collateral basis mint
+    re-prices, but nothing checked it before mint -- editing
+    it 10x up while LOCKED minted after a BTC crash at a
+    presented 600% ratio against a real 60%, defeating the
+    born-liquidatable gate (reproduced, no flag). The
+    mint-record audit only catches the edit after mint.
+    """
+
+    def test_edited_locked_sats_cannot_mint_born_liquidatable(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        self.assertEqual(
+            led.status(NOW)["lock_record_mismatch_vaults"], [])
+        vault["locked_sats"] *= 10
+        self.assertEqual(
+            led.status(NOW)["lock_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        # Even at the crashed BTC price the flattering amount
+        # would pass the collateral gate; the record gate
+        # refuses first, state unchanged, and booking anything
+        # else refuses too.
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS // 3, observed=NOW - 30)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS,
+                                        observed=NOW - 30),
+                     ORACLE_PUBKEY, NOW, **auth)
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+        # Restoring the booked amount re-opens the gate and the
+        # honest mint at the propose price books.
+        vault["locked_sats"] //= 10
+        self.assertEqual(
+            led.status(NOW)["lock_record_mismatch_vaults"], [])
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertEqual(
+            led.status(NOW)["lock_record_mismatch_vaults"], [])
+
+    def test_misplaced_lock_and_contradicting_evidence_flag(self):
+        # A lock record on a vault that never locked flags.
+        led = L.Ledger()
+        proposed = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                               USER_PUBKEY)
+        proposed["locked_sats"] = proposed["required_lock_sats"]
+        proposed["lock_txid"] = TXID
+        self.assertEqual(
+            led.status(NOW)["lock_record_mismatch_vaults"],
+            [proposed["vault_id"]])
+        # Evidence naming a different amount than the booked
+        # lock flags, and booking refuses while it stands.
+        led2, vault = minted_ledger()
+        vault["lock_evidence"] = {
+            "txid": TXID,
+            "locked_sats": vault["locked_sats"] * 2}
+        self.assertEqual(
+            led2.status(NOW)["lock_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led2.fund_insurance(100, NOW)
+        # A partial legacy evidence record is judged only on
+        # the fields it carries.
+        vault["lock_evidence"] = {"txid": TXID}
+        self.assertEqual(
+            led2.status(NOW)["lock_record_mismatch_vaults"], [])
 
 
 if __name__ == "__main__":

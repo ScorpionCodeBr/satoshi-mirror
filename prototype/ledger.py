@@ -206,6 +206,15 @@ What is verified here, and what is not (stated plainly):
   conservation and identity audits -- both derive from the
   edited field -- and a second liquidation drew the insurance
   fund twice for one position (reproduced).
+- The booked lock is held to its log entry and evidence the
+  same way: ``locked_sats`` must be the amount the PROPOSED ->
+  LOCKED entry named, between the required lock and MAX_MONEY,
+  with no lock/broadcast/refund evidence naming a different
+  UTXO, or mint/burn/liquidate/fund refuse and ``status()``
+  flags ``lock_record_mismatch_vaults``. Until 2026-12-13
+  editing ``locked_sats`` 10x up while LOCKED minted after a
+  BTC crash at a presented 600% ratio against a real 60% --
+  the mint-record audit only catches the edit after mint.
 
 Insurance fund: target 5% of synthetic supply (WHITEPAPER.md
 section 3.5 / simulate.py INSURANCE_TARGET). ``fund`` seeds it
@@ -1845,6 +1854,112 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _lock_record_mismatches(self):
+        """Vault keys whose booked lock does not re-derive.
+
+        ``locked_sats`` is the collateral basis every later
+        transition divides by -- mint re-prices it, burn sizes
+        the release from it, liquidation sizes the draw from
+        it -- but until 2026-12-13 nothing checked the record
+        before mint: the mint-record audit catches an edit
+        after mint (recorded collateral no longer re-derives),
+        yet editing ``locked_sats`` 10x up while LOCKED minted
+        cleanly after a BTC crash, presenting a real 60%
+        collateral ratio as 600% and defeating the
+        born-liquidatable gate the mint-time BTC leg exists
+        for (reproduced; no status flag fired). A lock record
+        counts only when it re-derives end to end: absent
+        exactly on PROPOSED vaults (zero sats, no txid, no
+        chain evidence); on locked vaults an integer amount
+        between the required lock and MAX_MONEY under a
+        64-hex txid, named identically -- txid, amount and a
+        positive confirmation count -- by the PROPOSED ->
+        LOCKED log entry written when the lock booked; and
+        no recorded lock/broadcast/refund evidence naming a
+        different UTXO or amount (a partial legacy evidence
+        record is judged only on the fields it carries).
+        Honest limit, same as the mint-record audit: rewriting
+        record and log consistently still passes -- Phase 2
+        needs the log anchored. Defensive by design --
+        malformed records flag instead of crashing.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        lock_entries = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if isinstance(entry, dict) \
+                        and entry.get("from") == "PROPOSED" \
+                        and entry.get("to") == "LOCKED":
+                    lock_entries.setdefault(
+                        entry.get("vault_id"), entry)
+        locked_states = ("LOCKED", "MINTED", "BURNED",
+                         "RELEASED", "REFUNDED", "LIQUIDATED",
+                         "DEFAULTED")
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            if vault.get("state") not in locked_states:
+                if vault.get("locked_sats") not in (0, None) \
+                        or vault.get("lock_txid") is not None \
+                        or vault.get("lock_evidence") is not None:
+                    mismatches.append(vid)
+                continue
+            try:
+                locked = vault["locked_sats"]
+                txid = vault["lock_txid"]
+                detail = lock_entries[vid].get("detail")
+                prefix = f"lock {txid} {locked} sats ("
+                rest = detail[len(prefix):] \
+                    if isinstance(detail, str) \
+                    and detail.startswith(prefix) else ""
+                for suffix in (" conf) [UNVERIFIED caller-"
+                               "supplied, not chain-checked]",
+                               " conf)"):
+                    if rest.endswith(suffix):
+                        rest = rest[:-len(suffix)]
+                        break
+                evidence_ok = True
+                for key, txid_key in (
+                        ("lock_evidence", "txid"),
+                        ("lock_broadcast", "txid"),
+                        ("refund_evidence", "lock_txid")):
+                    evidence = vault.get(key)
+                    if evidence is None:
+                        continue
+                    if not isinstance(evidence, dict) \
+                            or (txid_key in evidence
+                                and evidence[txid_key] != txid) \
+                            or ("locked_sats" in evidence
+                                and evidence["locked_sats"]
+                                != locked):
+                        evidence_ok = False
+                if not sane_int(locked) \
+                        or not sane_int(
+                            vault.get("required_lock_sats")) \
+                        or locked < vault["required_lock_sats"] \
+                        or locked > MAX_VAULT_LOCK_SATS \
+                        or not isinstance(txid, str) \
+                        or len(txid) != 64 \
+                        or any(c not in "0123456789abcdef"
+                               for c in txid.lower()) \
+                        or not rest.isdigit() \
+                        or int(rest) < 1 \
+                        or not evidence_ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
     def _require_sane_books(self, action):
         """Refuse to book ``action`` on corrupt accounting state.
 
@@ -1925,6 +2040,16 @@ class Ledger:
                 "shrink the debt basis and make a liquidatable "
                 "vault present as healthy (fix the state file "
                 "visibly first)")
+        lock_record = self._lock_record_mismatches()
+        if lock_record:
+            raise LedgerError(
+                f"lock record(s) {lock_record} do not re-derive "
+                f"from the lock log entry and the recorded lock/"
+                f"broadcast/refund evidence; refusing to "
+                f"{action} while an edited locked_sats could "
+                f"inflate the collateral basis and mint a vault "
+                f"that is born liquidatable (fix the state file "
+                f"visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
             raise LedgerError(
@@ -4421,6 +4546,14 @@ class Ledger:
             # Booking transitions refuse while any exist.
             "mint_record_mismatch_vaults":
                 self._mint_record_mismatches(),
+            # Lock-record audit (see _lock_record_mismatches):
+            # records whose booked lock amount/txid do not
+            # re-derive from the lock log entry and the
+            # recorded evidence -- an edited locked_sats
+            # inflates the collateral basis mint re-prices.
+            # Booking transitions refuse while any exist.
+            "lock_record_mismatch_vaults":
+                self._lock_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix
