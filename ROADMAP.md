@@ -1318,6 +1318,34 @@
   a signature. 2 new Python tests (363 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Lock-unspent-record gate DONE 2026-12-13 (this run):
+  premise check on the WP5 bottleneck (width frozen, no new
+  asset). Mint/burn/liquidate re-check the lock UTXO on
+  chain and record the evidence, the log entry carrying a
+  re-checked-unspent suffix exactly when evidence was
+  supplied -- but `status()` judged the stored records by
+  presence alone, so hand-writing
+  `mint_lock_unspent_evidence` (spent, naming another UTXO)
+  cleared the unchecked flag and presented a mint whose
+  backing was never re-checked as WP5 evidence, no mismatch
+  flag firing, further transitions booking on top, and
+  deleting a booked record silently downgraded a checked
+  transition (both reproduced).
+  `_lock_unspent_record_mismatches` now requires each of
+  the three records present exactly when its transition's
+  single log entry carries the suffix, the vault in a state
+  that transition can have reached, and every field the
+  booking gate checked still satisfied (kind, unspent,
+  confirmed, this vault's lock UTXO against the
+  chain-checked lock evidence, the pinned block); absent
+  record + absent suffix stays the ordinary unchecked
+  library/demo path. `status()` flags
+  `lock_unspent_record_mismatch_vaults`; mint/burn/
+  liquidate/fund (sane-books gate) refuse while any exist.
+  Honest limit: rewriting record and log consistently
+  still passes -- the log is evidence, not a signature.
+  2 new Python tests (365 total), `simulate.py` exit 0.
+  WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

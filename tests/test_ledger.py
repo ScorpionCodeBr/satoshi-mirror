@@ -2727,6 +2727,61 @@ class TestExitLockUnspentRecheck(unittest.TestCase):
                 "liquidation_lock_unspent_unchecked_vaults"],
             [vault["vault_id"]])
 
+    def test_fabricated_lock_unspent_record_flagged_and_refused(self):
+        # Regression: status() judged the re-check records by
+        # presence alone, so hand-writing one -- spent, naming
+        # another UTXO -- cleared the unchecked flag and
+        # presented a mint whose backing was never re-checked
+        # as WP5 evidence, with further transitions booking.
+        led = L.Ledger()
+        vault = self._chain_locked(led)
+        self._mint(led, vault)  # no re-check evidence
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [])
+        vault["mint_lock_unspent_evidence"] = self._unspent_ev(
+            spent=True, txid="cd" * 32, vout_index=9)
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        fund = led.state["insurance_fund_cents"]
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(led.state["insurance_fund_cents"], fund)
+
+    def test_deleted_or_edited_lock_unspent_record_refused(self):
+        # Deleting a booked re-check record must not silently
+        # downgrade a checked transition, and editing it away
+        # from the booked lock must flag -- at burn and at
+        # liquidation alike.
+        led = L.Ledger()
+        vault = self._chain_minted(led)
+        self._burn(led, vault, require_lock_unspent=True,
+                   lock_unspent_evidence=self._unspent_ev())
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [])
+        saved = vault.pop("burn_lock_unspent_evidence")
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        vault["burn_lock_unspent_evidence"] = dict(
+            saved, block_hash="11" * 32)
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        led = L.Ledger()
+        vault = self._chain_minted(led)
+        self._liquidate(led, vault, require_lock_unspent=True,
+                        lock_unspent_evidence=self._unspent_ev())
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [])
+        vault["liquidation"]["lock_unspent_evidence"] = None
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [vault["vault_id"]])
+
     def test_cli_burn_and_liquidate_refuse_unverified_pre_network(self):
         import json
         import subprocess

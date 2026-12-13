@@ -262,6 +262,21 @@ What is verified here, and what is not (stated plainly):
   flags and presented collateral still in the vault as
   recovered, and deleting a booked record let a second,
   different disposition book over the logged one.
+- The lock-unspent records are held to their log entries the
+  same way: a mint/burn/liquidation ``lock_unspent`` evidence
+  record counts only when the transition's log entry carries
+  the re-checked-unspent suffix written when it booked (and
+  vice versa), the vault is in a state that transition can
+  have reached, and every field the booking gate checked
+  still holds -- kind, unspent, confirmed, this vault's lock
+  UTXO, the block lock-chain pinned -- or mint/burn/
+  liquidate/fund refuse and ``status()`` flags
+  ``lock_unspent_record_mismatch_vaults``. Until 2026-12-13
+  ``status()`` judged the records by presence alone, so
+  hand-writing one -- spent, naming another UTXO -- cleared
+  the unchecked flag and presented a mint whose backing was
+  never re-checked as WP5 evidence, and deleting a booked
+  record silently downgraded a checked transition.
 - The oracle pin is held to its log entry the same way: the
   ``pinned_oracle_pubkey`` field must be exactly the key the
   single ``ORACLE_PINNED`` log entry named (no entry, a second
@@ -2711,6 +2726,140 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _lock_unspent_record_mismatches(self):
+        """Vault keys whose lock-unspent record does not
+        re-derive.
+
+        Mint, burn and liquidate re-check the lock UTXO on
+        chain before booking (``_require_lock_unspent``) and
+        record the evidence; the transition's log entry
+        carries a re-checked-unspent suffix exactly when
+        evidence was supplied. Until 2026-12-13 nothing held
+        the stored record to that entry or to the fields the
+        booking gate checked: ``status()`` judged the three
+        records by presence alone, so hand-writing
+        ``mint_lock_unspent_evidence`` -- spent, naming
+        another UTXO -- cleared
+        ``mint_lock_unspent_unchecked_vaults`` and presented
+        a mint whose backing was never re-checked as WP5
+        evidence, with no mismatch flag firing and further
+        transitions booking on top (reproduced); deleting a
+        booked record likewise downgraded a checked
+        transition to unchecked with nothing naming the
+        loss. A record counts only when it re-derives end
+        to end: present exactly when its transition's single
+        log entry carries the suffix (absent record + absent
+        suffix is the ordinary unchecked library/demo path,
+        which the unchecked flags judge); the vault in a
+        state that transition can have reached; and every
+        field ``_require_lock_unspent`` gated on still
+        satisfied -- kind, unspent, confirmed, this vault's
+        lock UTXO against the chain-checked lock evidence,
+        the block lock-chain pinned. Honest limit, same as
+        the other record audits: rewriting record and log
+        consistently still passes -- Phase 2 needs the log
+        anchored. Defensive by design -- malformed records
+        flag instead of crashing.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        # (record key, from, to-states, log suffix, states the
+        # record may sit on)
+        specs = (
+            ("mint_lock_unspent_evidence", "LOCKED",
+             ("MINTED",),
+             "; lock UTXO re-checked unspent on chain at mint",
+             ("MINTED", "BURNED", "RELEASED", "LIQUIDATED",
+              "DEFAULTED")),
+            ("burn_lock_unspent_evidence", "MINTED",
+             ("BURNED",),
+             "; lock UTXO re-checked unspent on chain at burn",
+             ("BURNED", "RELEASED")),
+            ("liquidation_lock_unspent_evidence", "MINTED",
+             ("LIQUIDATED", "DEFAULTED"),
+             "; lock UTXO re-checked unspent on chain at "
+             "liquidation",
+             ("LIQUIDATED", "DEFAULTED")),
+        )
+        entries = {spec[0]: {} for spec in specs}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if not isinstance(entry, dict):
+                    continue
+                for key, frm, tos, _suffix, _states in specs:
+                    if entry.get("from") == frm \
+                            and entry.get("to") in tos:
+                        entries[key].setdefault(
+                            entry.get("vault_id"),
+                            []).append(entry)
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            try:
+                ok = True
+                for key, _frm, _tos, suffix, states in specs:
+                    if key == "liquidation_lock_unspent_evidence":
+                        liquidation = vault.get("liquidation")
+                        record = liquidation.get(
+                            "lock_unspent_evidence") \
+                            if isinstance(liquidation, dict) \
+                            else None
+                    else:
+                        record = vault.get(key)
+                    logged = entries[key].get(vid, [])
+                    suffixed = [
+                        entry for entry in logged
+                        if isinstance(entry.get("detail"), str)
+                        and entry["detail"].endswith(suffix)]
+                    if record is None:
+                        # No record: the log must not claim a
+                        # re-check happened (a deleted record
+                        # downgrades a checked transition).
+                        ok = ok and not suffixed
+                        continue
+                    lock_ev = vault.get("lock_evidence")
+                    pinned = lock_ev.get("block_hash") \
+                        if isinstance(lock_ev, dict) else None
+                    ok = ok and vault.get("state") in states \
+                        and len(logged) == 1 \
+                        and len(suffixed) == 1 \
+                        and isinstance(record, dict) \
+                        and record.get("kind") == "lock_unspent" \
+                        and record.get("spent") is False \
+                        and record.get("confirmed") is True \
+                        and isinstance(lock_ev, dict) \
+                        and isinstance(record.get("txid"), str) \
+                        and isinstance(
+                            vault.get("lock_txid"), str) \
+                        and record["txid"].lower() \
+                        == vault["lock_txid"].lower() \
+                        and sane_int(record.get("vout_index")) \
+                        and record["vout_index"] \
+                        == lock_ev.get("vout_index") \
+                        and (not pinned
+                             or (isinstance(
+                                 record.get("block_hash"), str)
+                                 and record["block_hash"].lower()
+                                 == pinned.lower())) \
+                        and ("block_height" not in record
+                             or (sane_int(
+                                 record["block_height"])
+                                 and record["block_height"] >= 0))
+                if not ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
     def _require_seizure_record(self, vault, action):
         """Refuse ``action`` on a vault whose seizure record
         does not re-derive (see ``_seizure_record_mismatches``).
@@ -2904,6 +3053,16 @@ class Ledger:
                 f"{action} while a fabricated seizure could "
                 "present collateral still in the vault as "
                 "recovered (fix the state file visibly first)")
+        lock_unspent = self._lock_unspent_record_mismatches()
+        if lock_unspent:
+            raise LedgerError(
+                f"lock-unspent record(s) {lock_unspent} do not "
+                f"re-derive from their transition log entries "
+                f"and the booked lock; refusing to {action} "
+                "while a fabricated re-check could present a "
+                "transition whose backing was never verified "
+                "unspent as WP5 evidence (fix the state file "
+                "visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
             raise LedgerError(
@@ -5474,6 +5633,15 @@ class Ledger:
             # and the seizure paths refuse while any exist.
             "seizure_record_mismatch_vaults":
                 self._seizure_record_mismatches(),
+            # Lock-unspent-record audit (see
+            # _lock_unspent_record_mismatches): the mint/burn/
+            # liquidation re-check evidence fabricated against
+            # its log entry (no suffix, spent, another UTXO,
+            # another block), edited, or deleted under a
+            # suffixed entry. Booking transitions refuse
+            # while any exist.
+            "lock_unspent_record_mismatch_vaults":
+                self._lock_unspent_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix
