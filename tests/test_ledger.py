@@ -4232,5 +4232,90 @@ class TestBindingRecordAudit(unittest.TestCase):
             led2.status()["binding_record_mismatch_vaults"], [])
 
 
+class TestRefundSettlementRecordAudit(unittest.TestCase):
+    """Booked refund settlement held to its log entry.
+
+    Regression: editing ``refunded_sats`` 10x up and deleting
+    ``refund_settlement_evidence`` on a REFUNDED vault passed
+    every audit and booked further transitions on top, and
+    flipping ``refund_chain_verified`` hid that the
+    unilateral exit was ever chain-checked.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BOUND = TestVaultAddressBinding.BOUND
+
+    def _settled(self, led):
+        vault = led.propose(
+            "mSPY", 1_000, BTC_CENTS, NOW - 8 * 86_400,
+            GENERATOR_PUBKEY, hp_pubkey_hex=self.HP_PUBKEY)
+        led.record_refund(
+            vault["vault_id"],
+            refund_evidence(vault, locktime=NOW - 1),
+            NOW - 8 * 86_400)
+        led.lock_verified(
+            vault["vault_id"],
+            {"txid": TXID,
+             "locked_sats": vault["required_lock_sats"],
+             "required_sats": vault["required_lock_sats"],
+             "vault_address": self.BOUND, "vout_index": 1,
+             "rbf_signaling": False, "confirmations": 3},
+            NOW - 8 * 86_400)
+        return vault
+
+    def _refund(self, led, vault):
+        ev = dict(vault["refund_evidence"], broadcast=True,
+                  confirmations=2)
+        led.refund_verified(vault["vault_id"], ev, NOW)
+        return ev
+
+    def test_edited_or_deleted_settlement_refused(self):
+        led = L.Ledger()
+        vault = self._settled(led)
+        self._refund(led, vault)
+        self.assertEqual(
+            led.status()
+            ["refund_settlement_record_mismatch_vaults"], [])
+        vault["refunded_sats"] *= 10
+        del vault["refund_settlement_evidence"]
+        self.assertEqual(
+            led.status()
+            ["refund_settlement_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        # Flipping the verified flag alone flags too.
+        led2 = L.Ledger()
+        vault2 = self._settled(led2)
+        self._refund(led2, vault2)
+        vault2["refund_chain_verified"] = False
+        self.assertEqual(
+            led2.status()
+            ["refund_settlement_record_mismatch_vaults"],
+            [vault2["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led2.fund_insurance(100, NOW)
+
+    def test_fabricated_settlement_on_locked_refused(self):
+        led = L.Ledger()
+        vault = self._settled(led)
+        ev = dict(vault["refund_evidence"], broadcast=True,
+                  confirmations=2)
+        vault["refund_txid"] = ev["txid"]
+        vault["refunded_sats"] = ev["paid_sats"]
+        vault["refund_chain_verified"] = True
+        vault["refund_settlement_evidence"] = ev
+        self.assertEqual(
+            led.status()
+            ["refund_settlement_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.record_refund_broadcast(
+                vault["vault_id"], ev, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.refund_verified(vault["vault_id"], ev, NOW)
+        self.assertEqual(vault["state"], "LOCKED")
+
+
 if __name__ == "__main__":
     unittest.main()

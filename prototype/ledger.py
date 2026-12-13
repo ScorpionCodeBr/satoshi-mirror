@@ -256,6 +256,20 @@ What is verified here, and what is not (stated plainly):
   the real locktime -- minted a minute before the actual
   refund matured, and deleting the record let a different
   refund be recorded over the logged one.
+- The refund settlement record is held to its log entry the
+  same way: ``refund_txid`` / ``refunded_sats`` /
+  ``refund_chain_verified`` / settlement evidence present
+  exactly on REFUNDED vaults, named identically by the
+  single LOCKED -> REFUNDED entry, and still satisfying
+  every field ``refund_verified`` gated on (the recorded
+  refund's txid and locktime, full lock minus miner fee,
+  confirmed), or mint/burn/liquidate/fund and the refund
+  paths refuse and ``status()`` flags
+  ``refund_settlement_record_mismatch_vaults``. Until
+  2026-12-13 editing ``refunded_sats`` 10x up and deleting
+  the settlement evidence passed every audit and booked
+  further transitions on top, and flipping the verified
+  flag hid that the unilateral exit was chain-checked.
 - The seizure record is held to its log entries the same
   way: exactly one entry per record (broadcast and/or
   booked) naming it identically (txid, every output,
@@ -2583,6 +2597,147 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _refund_settlement_record_mismatches(self):
+        """Vault keys whose refund settlement does not re-derive.
+
+        ``refund_verified`` validates the settlement before
+        booking it -- the recorded pre-signed refund's own
+        txid, full lock back minus miner fee, no redeem fee,
+        confirmed on chain -- and books ``refund_txid`` /
+        ``refunded_sats`` / ``refund_chain_verified`` /
+        ``refund_settlement_evidence`` as the closing figure
+        WP5 reads for the unilateral exit. Until 2026-12-13
+        nothing checked those fields after booking: editing
+        ``refunded_sats`` 10x up and deleting the settlement
+        evidence on a REFUNDED vault passed every audit and
+        booked further transitions on top, and flipping
+        ``refund_chain_verified`` off hid that the exit was
+        ever chain-checked (both reproduced). A settlement
+        counts only when it re-derives end to end: absent
+        exactly on non-REFUNDED vaults (no txid, no amount,
+        not chain-verified, no evidence, no LOCKED ->
+        REFUNDED log entry); on REFUNDED vaults exactly one
+        such entry naming the txid, paid amount, payout,
+        full lock, miner fee and confirmations identically,
+        the flag true, and evidence still satisfying every
+        field ``refund_verified`` gated on -- the recorded
+        refund's txid and locktime, this vault's lock UTXO,
+        paid + miner fee = full lock, redeem fee zero, a
+        bound payout address, at least one confirmation.
+        Honest limit, same as the other record audits:
+        rewriting record and log consistently still passes --
+        Phase 2 needs the log anchored. Defensive by design
+        -- malformed records flag instead of crashing.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        def hex64(value):
+            return (isinstance(value, str) and len(value) == 64
+                    and all(c in "0123456789abcdef"
+                            for c in value.lower()))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        entries = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if isinstance(entry, dict) \
+                        and entry.get("from") == "LOCKED" \
+                        and entry.get("to") == "REFUNDED":
+                    entries.setdefault(
+                        entry.get("vault_id"), []).append(entry)
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            logged = entries.get(vid, [])
+            if vault.get("state") != "REFUNDED":
+                if logged \
+                        or vault.get("refund_txid") is not None \
+                        or vault.get("refunded_sats") \
+                        not in (0, None) \
+                        or vault.get("refund_chain_verified") \
+                        or vault.get(
+                            "refund_settlement_evidence") \
+                        is not None:
+                    mismatches.append(vid)
+                continue
+            try:
+                evidence = vault.get("refund_settlement_evidence")
+                recorded = vault.get("refund_evidence")
+                lock_ev = vault.get("lock_evidence")
+                txid = vault.get("refund_txid")
+                paid = vault.get("refunded_sats")
+                locked = vault.get("locked_sats")
+                entry = logged[0] if len(logged) == 1 else {}
+                detail = (
+                    f"refund {txid} paid {paid} sats to "
+                    f"{evidence.get('user_address')} (full lock "
+                    f"{locked}, miner fee "
+                    f"{evidence.get('miner_fee_sats')}, "
+                    f"{evidence.get('confirmations')} conf, "
+                    "chain-checked; no synthetic was minted)"
+                    if isinstance(evidence, dict) else None)
+                ok = (
+                    len(logged) == 1
+                    and sane_int(entry.get("at_unix"))
+                    and entry["at_unix"] >= 0
+                    and entry.get("detail") == detail
+                    and hex64(txid)
+                    and sane_int(paid) and sane_int(locked)
+                    and 0 < paid <= locked
+                    and vault.get("refund_chain_verified") is True
+                    and isinstance(evidence, dict)
+                    and isinstance(recorded, dict)
+                    and evidence.get("kind") == "refund"
+                    and evidence.get("txid") == txid
+                    and txid == recorded.get("txid")
+                    and evidence.get("paid_sats") == paid
+                    and evidence.get("lock_txid")
+                    == vault.get("lock_txid")
+                    and evidence.get("locked_sats") == locked
+                    and evidence.get("locktime_unix")
+                    == recorded.get("locktime_unix")
+                    and evidence.get("redeem_fee_sats") == 0
+                    and sane_int(evidence.get("miner_fee_sats"))
+                    and paid + evidence["miner_fee_sats"] == locked
+                    and evidence.get("onchain_fee_sats")
+                    == evidence["miner_fee_sats"]
+                    and sane_int(evidence.get("confirmations"))
+                    and evidence["confirmations"] >= 1
+                    and evidence.get("user_address") in
+                    derive_user_payout_addresses(
+                        vault.get("user_pubkey"))
+                    and all(
+                        evidence.get(key) == want
+                        for key, want in (
+                            ("expected_release_sats", locked),
+                            ("vault_address",
+                             vault.get("vault_address")))
+                        if key in evidence))
+                if ok and isinstance(lock_ev, dict):
+                    ok = all(
+                        evidence.get(key) == lock_ev.get(field)
+                        for key, field in (
+                            ("lock_vout_index", "vout_index"),
+                            ("vault_address", "vault_address"))
+                        if field in lock_ev)
+                broadcast = vault.get("refund_broadcast")
+                if ok and broadcast is not None:
+                    ok = (isinstance(broadcast, dict)
+                          and broadcast.get("txid") == txid)
+                if not ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
     def _seizure_record_mismatches(self):
         """Vault keys whose seizure record does not re-derive.
 
@@ -3384,6 +3539,26 @@ class Ledger:
                 "have been edited or deleted after booking "
                 "(fix the state file visibly first)")
 
+    def _require_refund_settlement_record(self, vault, action):
+        """Refuse ``action`` on a vault whose refund
+        settlement record does not re-derive (see
+        ``_refund_settlement_record_mismatches``). The refund
+        paths do not run the full sane-books gate -- they
+        book no supply, fees or draws -- but they must not
+        broadcast or settle over a settlement record that
+        was fabricated before the exit settled, or edited
+        after it did."""
+        if vault.get("vault_id") in \
+                self._refund_settlement_record_mismatches():
+            raise LedgerError(
+                f"vault {vault.get('vault_id')} refund "
+                "settlement record does not re-derive from "
+                "its log entry and the recorded refund; "
+                f"refusing to {action} while the closing "
+                "figure of the unilateral exit could have "
+                "been edited, deleted or fabricated after "
+                "booking (fix the state file visibly first)")
+
     def _require_authorisation_record(self, vault, action):
         """Refuse ``action`` on a vault whose authorisation
         record does not re-derive (see
@@ -3535,6 +3710,19 @@ class Ledger:
                 f"{action} while an edited refund locktime "
                 "could hide how soon the collateral becomes "
                 "spendable by the user alone (fix the state "
+                "file visibly first)")
+        refund_settlement = \
+            self._refund_settlement_record_mismatches()
+        if refund_settlement:
+            raise LedgerError(
+                f"refund settlement record(s) "
+                f"{refund_settlement} do not re-derive from "
+                "their log entry and the recorded refund; "
+                f"refusing to {action} while an edited "
+                "refunded_sats, a deleted settlement "
+                "evidence or a flipped chain-verified flag "
+                "could present a unilateral exit that never "
+                "settled as WP5 evidence (fix the state "
                 "file visibly first)")
         seizure_record = self._seizure_record_mismatches()
         if seizure_record:
@@ -5082,6 +5270,7 @@ class Ledger:
         locktime, to a bound payout address.
         """
         self._require_refund_record(vault, label)
+        self._require_refund_settlement_record(vault, label)
         self._require_broadcast_record(vault, label)
         recorded = vault.get("refund_evidence")
         if not recorded:
@@ -6158,6 +6347,15 @@ class Ledger:
             # any exist.
             "refund_record_mismatch_vaults":
                 self._refund_record_mismatches(),
+            # Refund-settlement-record audit (see
+            # _refund_settlement_record_mismatches): the
+            # booked exit edited (refunded_sats, txid,
+            # verified flag), its evidence deleted, or a
+            # settlement fabricated on a vault that never
+            # refunded. Booking transitions and the refund
+            # paths refuse while any exist.
+            "refund_settlement_record_mismatch_vaults":
+                self._refund_settlement_record_mismatches(),
             # Seizure-record audit (see
             # _seizure_record_mismatches): the disposition
             # missing against its log entries, fabricated with

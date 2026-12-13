@@ -1420,6 +1420,34 @@
   passes -- the log is evidence, not a signature. 1 new
   Python test (371 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- Refund-settlement-record gate DONE 2026-12-13 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The pre-signed
+  refund record and its broadcast were held to their log
+  entries, but the booked settlement was not: editing
+  `refunded_sats` 10x up and deleting
+  `refund_settlement_evidence` on a REFUNDED vault passed
+  every audit and booked further transitions on top, and
+  flipping `refund_chain_verified` off hid that the
+  unilateral exit was ever chain-checked (both
+  reproduced). `_refund_settlement_record_mismatches` now
+  requires the settlement absent exactly on non-REFUNDED
+  vaults, and on REFUNDED vaults exactly one LOCKED ->
+  REFUNDED log entry naming txid, paid amount, payout,
+  full lock, miner fee and confirmations identically,
+  with evidence still satisfying every field
+  `refund_verified` gated on (the recorded refund's txid
+  and locktime, this lock UTXO, paid + miner fee = full
+  lock, redeem fee zero, bound payout, confirmed);
+  `status()` flags
+  `refund_settlement_record_mismatch_vaults`,
+  mint/burn/liquidate/fund (sane-books gate) and the
+  refund broadcast/settlement paths refuse while any
+  exist. Honest limit: rewriting record and log
+  consistently still passes -- the log is evidence, not
+  a signature. 2 new Python tests (373 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
