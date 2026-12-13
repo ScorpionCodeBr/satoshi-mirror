@@ -1130,6 +1130,27 @@
   needs the log anchored (hash chain / rollup). 2 new Python
   tests (347 total), `simulate.py` exit 0. WP5 still blocked
   only on faucet coins.
+  Liquidation-record re-derivation DONE 13 Dec 2026: premise
+  check -- the conservation audit summed recorded draws and
+  haircuts but never re-derived the record, so moving a
+  LIQUIDATED vault's whole 99,992-cent draw into its haircut
+  (totals and fund edited to match) passed every audit clean
+  and restored the insurance fund to its pre-liquidation
+  balance, coverage the next liquidation would draw a second
+  time (reproduced). `_liquidation_record_mismatches` now
+  re-derives debt, collateral, CR, gap, the DEFAULTED/haircut
+  correspondence and unsettled sats from the recorded
+  attestations and booked lock, and the draw as
+  `min(gap, fund)` with the fund reconstructed at that point
+  in the log (seedings and insurance fee shares before the
+  entry, minus earlier draws; later seeding cannot cover an
+  earlier gap, and flipping state+log to DEFAULTED does not
+  launder a zero draw); `status()` flags
+  `liquidation_record_mismatch_vaults` and
+  `_require_sane_books` refuses mint/burn/liquidate/
+  `fund_insurance` while any exist. 2 new Python tests (349
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

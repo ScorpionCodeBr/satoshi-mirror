@@ -1575,6 +1575,159 @@ class Ledger:
                 mismatches.add(vid)
         return sorted(mismatches, key=str)
 
+    def _liquidation_record_mismatches(self):
+        """Vault keys whose liquidation record does not re-derive.
+
+        The conservation audit sums the recorded draws/haircuts,
+        but until 2026-12-13 nothing re-derived the record
+        itself: moving a LIQUIDATED vault's whole 99,992-cent
+        draw into its haircut (totals and fund balance edited to
+        match) passed every audit clean and restored the fund
+        to its pre-liquidation balance -- coverage the next
+        liquidation would draw a second time, while the record
+        claimed holders bore a haircut they never bore
+        (reproduced). A liquidation record counts only when it
+        re-derives end to end: present exactly on LIQUIDATED /
+        DEFAULTED vaults; debt from minted value scaled by the
+        recorded asset attestation over the mint price;
+        collateral and CR from the booked lock at the recorded
+        BTC attestation; the position at or below the
+        liquidation line; draw + haircut exactly the gap;
+        DEFAULTED exactly when the haircut is positive; the
+        unsettled sats either the whole lock or zero (seizure
+        booked); and the draw exactly ``min(gap, fund)`` with
+        the fund reconstructed at that point in the log
+        (seedings and insurance fee shares logged before the
+        liquidation entry, minus earlier draws -- later
+        seedings cannot retroactively cover an earlier gap).
+        The fund reconstruction is skipped only where another
+        audit already blocks booking: a malformed seeding entry
+        (conservation flags the fund) or pre-split legacy fees.
+        Defensive by design -- malformed records flag instead
+        of crashing.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        # Fund balance just before each liquidation entry, from
+        # log order alone. ``None`` = unprovable from here on.
+        fund_before = {}
+        fund = 0
+        fees = self.state.get("fees_collected_cents")
+        pre_split_legacy = (
+            sane_int(fees) and fees > 0
+            and self.state.get("insurance_fees_cents") == 0
+            and self.state.get("treasury_fees_cents") == 0)
+        if pre_split_legacy:
+            fund = None
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if not isinstance(entry, dict) or fund is None:
+                    if isinstance(entry, dict) and entry.get("to") \
+                            in ("LIQUIDATED", "DEFAULTED"):
+                        fund_before.setdefault(
+                            entry.get("vault_id"), None)
+                    continue
+                to, frm = entry.get("to"), entry.get("from")
+                vid = entry.get("vault_id")
+                if to == "INSURANCE_FUNDED" and vid is None:
+                    detail = entry.get("detail")
+                    amount = (detail[1:-len(" cents")]
+                              if isinstance(detail, str)
+                              and detail.startswith("+")
+                              and detail.endswith(" cents")
+                              else "")
+                    fund = fund + int(amount) \
+                        if amount.isdigit() else None
+                elif (frm, to) in (("LOCKED", "MINTED"),
+                                   ("MINTED", "BURNED")):
+                    vault = vaults.get(vid)
+                    minted = vault.get("minted_value_usd_cents") \
+                        if isinstance(vault, dict) else None
+                    if not sane_int(minted) or minted < 0:
+                        fund = None
+                    else:
+                        bps = MINT_FEE_BPS if to == "MINTED" \
+                            else REDEEM_FEE_BPS
+                        fund += split_fee(
+                            fee_cents(minted, bps))[0]
+                elif to in ("LIQUIDATED", "DEFAULTED") \
+                        and frm == "MINTED":
+                    fund_before[vid] = fund
+                    vault = vaults.get(vid)
+                    liq = vault.get("liquidation") \
+                        if isinstance(vault, dict) else None
+                    draw = liq.get("fund_draw_cents") \
+                        if isinstance(liq, dict) else None
+                    fund = fund - draw if sane_int(draw) \
+                        and draw >= 0 else None
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            liq = vault.get("liquidation")
+            if vault.get("state") not in ("LIQUIDATED",
+                                          "DEFAULTED"):
+                if liq is not None:
+                    mismatches.append(vid)
+                continue
+            try:
+                btc_att = liq["btc_attestation"]
+                asset_att = liq["asset_attestation"]
+                mint_price = vault["mint_attestation"][
+                    "price_usd_cents"]
+                debt = _round_half_up(
+                    vault["minted_value_usd_cents"]
+                    * asset_att["price_usd_cents"], mint_price)
+                collateral = collateral_value_cents(
+                    vault["locked_sats"],
+                    btc_att["price_usd_cents"])
+                gap = max(0, debt - collateral)
+                draw = liq["fund_draw_cents"]
+                haircut = liq["haircut_cents"]
+                before = fund_before.get(vid)
+                if not isinstance(liq, dict) \
+                        or btc_att.get("asset") != "BTCUSD" \
+                        or asset_att.get("asset") \
+                        != vault.get("asset") \
+                        or not sane_int(mint_price) \
+                        or mint_price < 1 \
+                        or any(not sane_int(liq.get(key))
+                               or liq[key] < 0
+                               for key in ("cr_bps", "debt_cents",
+                                           "collateral_cents",
+                                           "fund_draw_cents",
+                                           "haircut_cents",
+                                           "collateral_sats_"
+                                           "unsettled")) \
+                        or liq["debt_cents"] != debt \
+                        or liq["collateral_cents"] != collateral \
+                        or liq["cr_bps"] != cr_bps(collateral, debt) \
+                        or not _at_or_below_liquidation_line(
+                            vault["locked_sats"],
+                            btc_att["price_usd_cents"],
+                            vault["minted_value_usd_cents"]
+                            * asset_att["price_usd_cents"],
+                            mint_price) \
+                        or draw + haircut != gap \
+                        or (haircut > 0) != (
+                            vault["state"] == "DEFAULTED") \
+                        or liq["collateral_sats_unsettled"] not in (
+                            0, vault["locked_sats"]) \
+                        or (before is not None
+                            and draw != min(gap, before)):
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
     def _require_sane_books(self, action):
         """Refuse to book ``action`` on corrupt accounting state.
 
@@ -1634,6 +1787,16 @@ class Ledger:
                 "rewound vault (editing LIQUIDATED back to "
                 "MINTED would draw the insurance fund a second "
                 "time for one position -- fix the state file "
+                "visibly first)")
+        liquidation = self._liquidation_record_mismatches()
+        if liquidation:
+            raise LedgerError(
+                f"liquidation record(s) {liquidation} do not "
+                "re-derive from their recorded attestations, "
+                "booked lock and the fund balance at that point "
+                f"in the log; refusing to {action} while a "
+                "draw/haircut split could restore coverage the "
+                "fund already paid out (fix the state file "
                 "visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
@@ -4114,6 +4277,15 @@ class Ledger:
             # exist; a flagged vault is not WP5 evidence.
             "state_log_mismatch_vaults":
                 self._state_log_mismatches(),
+            # Liquidation-record audit (see
+            # _liquidation_record_mismatches): records whose
+            # debt/collateral/CR/draw/haircut do not re-derive
+            # from the recorded attestations, booked lock and
+            # log-order fund balance -- a draw quietly moved
+            # into the haircut restores spent coverage. Booking
+            # transitions refuse while any exist.
+            "liquidation_record_mismatch_vaults":
+                self._liquidation_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix

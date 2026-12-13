@@ -1228,6 +1228,26 @@ the log is evidence, not a signature; Phase 2 needs it
 anchored. 347 Python tests (+2), `simulate.py` exit 0. WP5
 remains blocked only on faucet coins.
 
+**Liquidation-record re-derivation DONE 2026-12-13**: premise
+check -- the conservation audit summed recorded draws and
+haircuts but never re-derived the record, so moving a
+LIQUIDATED vault's whole 99,992-cent draw into its haircut
+(totals and fund edited to match) passed every audit clean
+and restored the insurance fund to its pre-liquidation
+balance -- coverage the next liquidation would draw a second
+time (reproduced). `_liquidation_record_mismatches`
+re-derives debt, collateral, CR, gap, the DEFAULTED/haircut
+correspondence and unsettled sats from the recorded
+attestations and booked lock, and the draw as
+`min(gap, fund)` with the fund reconstructed at that point
+in the log (seedings and insurance fee shares logged before
+the entry, minus earlier draws); `status()` flags
+`liquidation_record_mismatch_vaults` and
+`_require_sane_books` refuses mint, burn, liquidate and
+`fund_insurance` while any exist, state unchanged. 349
+Python tests (+2), `simulate.py` exit 0. WP5 remains blocked
+only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

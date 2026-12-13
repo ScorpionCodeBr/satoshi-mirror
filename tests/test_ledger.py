@@ -3228,5 +3228,85 @@ class TestStateLogConsistency(unittest.TestCase):
             ["ff" * 32])
 
 
+class TestLiquidationRecordRederivation(unittest.TestCase):
+    """The liquidation record must re-derive, not just sum.
+
+    Regression: the conservation audit summed recorded
+    draws/haircuts but never re-derived the record, so moving
+    a LIQUIDATED vault's whole 99,992-cent draw into its
+    haircut (totals and fund edited to match) passed every
+    audit clean and restored the insurance fund to its
+    pre-liquidation balance -- coverage the next liquidation
+    would draw a second time (reproduced).
+    """
+
+    def _liquidated(self, seed=200_000):
+        led, vault = minted_ledger(1_000_000, 20_000)
+        led.fund_insurance(seed, NOW)
+        led.liquidate(
+            vault["vault_id"],
+            signed_attestation("BTCUSD", BTC_CENTS // 2,
+                               observed=NOW),
+            signed_attestation("mSPY", SPY_CENTS * 110 // 100,
+                               observed=NOW),
+            ORACLE_PUBKEY, NOW)
+        self.assertEqual(
+            led.status(NOW)["liquidation_record_mismatch_vaults"],
+            [])
+        return led, vault
+
+    def test_draw_moved_to_haircut_cannot_restore_fund(self):
+        led, vault = self._liquidated()
+        self.assertEqual(vault["state"], "LIQUIDATED")
+        draw = vault["liquidation"]["fund_draw_cents"]
+        self.assertGreater(draw, 0)
+        vault["liquidation"]["fund_draw_cents"] = 0
+        vault["liquidation"]["haircut_cents"] += draw
+        led.state["insurance_draws_cents"] -= draw
+        led.state["haircuts_cents"] += draw
+        led.state["insurance_fund_cents"] += draw
+        # Conservation still sums; only re-derivation disagrees.
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"], [])
+        self.assertEqual(
+            led.status(NOW)["liquidation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        # Even flipping state + log to DEFAULTED cannot launder
+        # it: the fund held enough at that point in the log, so
+        # a zero draw with a positive haircut never happened.
+        vault["state"] = "DEFAULTED"
+        for entry in led.state["log"]:
+            if entry.get("to") == "LIQUIDATED":
+                entry["to"] = "DEFAULTED"
+        self.assertEqual(
+            led.status(NOW)["liquidation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+
+    def test_honest_default_and_later_seeding_stay_clean(self):
+        # Thin fund: real haircut, DEFAULTED. Seeding after the
+        # liquidation must not retroactively flag the draw --
+        # the fund is reconstructed at the liquidation's point
+        # in the log, not from today's balance.
+        led, vault = self._liquidated(seed=1_000)
+        self.assertEqual(vault["state"], "DEFAULTED")
+        self.assertGreater(
+            vault["liquidation"]["haircut_cents"], 0)
+        led.fund_insurance(500_000, NOW)
+        self.assertEqual(
+            led.status(NOW)["liquidation_record_mismatch_vaults"],
+            [])
+        # An edited debt figure flags even with totals untouched.
+        vault["liquidation"]["debt_cents"] += 1
+        self.assertEqual(
+            led.status(NOW)["liquidation_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+
+
 if __name__ == "__main__":
     unittest.main()
