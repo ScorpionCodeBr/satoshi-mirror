@@ -1822,7 +1822,17 @@ class Ledger:
         ``vault_id`` and the id re-derived from its recorded
         terms all agree, the required lock re-derives from
         value/CR/price, and the terms are ones ``propose``
-        would have accepted (Phase 1 asset, Class A CR floor).
+        would have accepted (Phase 1 asset, Class A CR floor,
+        required lock between the dust floor and MAX_MONEY).
+        The lock bounds were the missing half until
+        2026-12-13: a hand-built pre-guard record sizing a
+        38-sat required lock -- id, bindings and creation
+        entry all consistent, ``dust_lock_vaults`` flagging
+        it -- still locked and minted supply against an
+        output no standard relay policy carries (reproduced),
+        because the identity audit re-derived the dust
+        amount faithfully instead of asking whether
+        ``propose`` would ever have written it.
         A legacy record missing the nonce/owner cannot prove
         its identity and flags the same way. Defensive by
         design -- malformed records flag instead of crashing.
@@ -1847,6 +1857,9 @@ class Ledger:
                             vault.get("collateral_ratio_bps"),
                             vault.get(
                                 "btc_price_usd_cents_at_propose")) \
+                        or not MIN_VAULT_LOCK_SATS \
+                        <= vault.get("required_lock_sats") \
+                        <= MAX_VAULT_LOCK_SATS \
                         or derive_vault_id(
                             vault.get("user_pubkey"),
                             vault.get("asset"),
@@ -2359,7 +2372,10 @@ class Ledger:
         end: absent exactly on PROPOSED vaults (zero sats, no
         txid, no chain evidence, not chain-verified); on
         locked vaults an integer amount between the required
-        lock and MAX_MONEY under a 64-hex txid, named
+        lock (itself never below the dust floor -- a booked
+        dust lock is an output that could never have relayed,
+        however consistent its log entry) and MAX_MONEY
+        under a 64-hex txid, named
         identically -- txid, amount and a positive
         confirmation count -- by the PROPOSED -> LOCKED log
         entry written when the lock booked; provenance
@@ -2472,6 +2488,7 @@ class Ledger:
                         or not sane_int(
                             vault.get("required_lock_sats")) \
                         or locked < vault["required_lock_sats"] \
+                        or locked < MIN_VAULT_LOCK_SATS \
                         or locked > MAX_VAULT_LOCK_SATS \
                         or not isinstance(txid, str) \
                         or len(txid) != 64 \
@@ -4669,6 +4686,13 @@ class Ledger:
                 f"locked {locked_sats} sats exceeds Bitcoin's "
                 f"MAX_MONEY ({MAX_VAULT_LOCK_SATS} sats, 21M BTC); "
                 "no such output exists to book")
+        if locked_sats < MIN_VAULT_LOCK_SATS:
+            raise LedgerError(
+                f"locked {locked_sats} sats is below the "
+                f"{MIN_VAULT_LOCK_SATS}-sat P2TR/P2WSH dust "
+                "floor; a dust vault output is non-standard to "
+                "relay, so this lock could never have funded "
+                "the vault as recorded")
         broadcast = vault.get("lock_broadcast")
         if broadcast and broadcast.get("txid") != txid.lower():
             raise LedgerError(
@@ -6828,9 +6852,11 @@ class Ledger:
                 self._log_chronology_mismatches(),
             # Dust-lock audit: vaults whose required (or booked)
             # lock is below the dust floor -- pre-guard or
-            # hand-edited state, since propose now refuses them.
-            # Such a vault's funding output is non-standard to
-            # relay; it can never have been funded as recorded.
+            # hand-edited state, since propose and lock now
+            # refuse them and the identity/lock-record audits
+            # refuse to book on top of them. Such a vault's
+            # funding output is non-standard to relay; it can
+            # never have been funded as recorded.
             "dust_lock_vaults": sorted(
                 vid for vid, v in self.state["vaults"].items()
                 if (isinstance(v.get("required_lock_sats"), int)
@@ -6844,7 +6870,9 @@ class Ledger:
                     < MIN_VAULT_LOCK_SATS)),
             # MAX_MONEY audit, the dust audit's mirror image:
             # required/booked locks above 21M BTC are pre-guard
-            # or hand-edited state; no such output can exist.
+            # or hand-edited state; no such output can exist,
+            # and the same identity/lock-record audits refuse
+            # to book on top of them.
             "over_max_money_lock_vaults": sorted(
                 vid for vid, v in self.state["vaults"].items()
                 if any(

@@ -1551,6 +1551,25 @@
   POST and mint/burn/liquidate/fund refuse while any exist.
   2 new Python tests (382 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- Dust-lock booking gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). `propose` refuses a required
+  lock below the 330-sat dust floor and `status()` flags
+  `dust_lock_vaults`, but a consistent pre-guard record --
+  1-cent mint, 38-sat required lock, id/bindings/creation
+  entry all re-deriving -- still locked its 38 sats and
+  minted supply against an output no standard relay policy
+  carries (reproduced): the identity audit re-derived the
+  dust amount faithfully without asking whether `propose`
+  would have written it, and `lock()` had the MAX_MONEY
+  ceiling but no dust floor. The identity audit now holds
+  the required lock between the dust floor and MAX_MONEY,
+  the lock-record audit refuses a booked lock below the
+  floor, and `lock()` refuses to book one; mint/burn/
+  liquidate/fund refuse while any exist (sane-books gate),
+  and a lock at exactly 330 sats still books. 2 new Python
+  tests (384 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

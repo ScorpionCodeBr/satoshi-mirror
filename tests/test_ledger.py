@@ -3366,6 +3366,86 @@ class TestDustFloor(unittest.TestCase):
         self.assertEqual(led.status(NOW)["dust_lock_vaults"],
                          [vault["vault_id"]])
 
+    def _dust_vault_ledger(self):
+        # A pre-guard dust record propose would refuse today,
+        # built consistently (id, bindings, creation entry all
+        # re-derive): 1 cent at the demo BTC price sizes a
+        # 38-sat required lock.
+        led = L.Ledger()
+        required = L.lock_sats(1, L.CLASS_A_TARGET_CR_BPS,
+                               BTC_CENTS)
+        self.assertLess(required, L.MIN_VAULT_LOCK_SATS)
+        vid = L.derive_vault_id(
+            USER_PUBKEY, "mSPY", 1, L.CLASS_A_TARGET_CR_BPS,
+            BTC_CENTS, required, NOW, GOLDEN_NONCE)
+        vault = {
+            "vault_id": vid, "asset": "mSPY",
+            "state": "PROPOSED", "user_pubkey": USER_PUBKEY,
+            "hp_pubkey": None, "aggregate_pubkey": None,
+            "taproot_output_key": None, "vault_address": None,
+            "user_payout_addresses":
+                L.derive_user_payout_addresses(USER_PUBKEY),
+            "mldsa_pubkey_sha256": None,
+            "vault_nonce": GOLDEN_NONCE,
+            "minted_value_usd_cents": 1,
+            "collateral_ratio_bps": L.CLASS_A_TARGET_CR_BPS,
+            "btc_price_usd_cents_at_propose": BTC_CENTS,
+            "required_lock_sats": required, "locked_sats": 0,
+            "lock_txid": None, "release_txid": None,
+            "lock_chain_verified": False,
+            "release_chain_verified": False,
+            "created_at_unix": NOW}
+        led.state["vaults"][vid] = vault
+        led.state["log"].append({
+            "at_unix": NOW, "vault_id": vid, "from": None,
+            "to": "PROPOSED",
+            "detail": L.Ledger._propose_detail(vault)})
+        return led, vault
+
+    def test_consistent_dust_record_cannot_lock_or_mint(self):
+        # Until 2026-12-13 the flag was the whole defence:
+        # this record locked its 38 sats and minted supply
+        # against an output that could never have relayed.
+        led, vault = self._dust_vault_ledger()
+        self.assertEqual(led.status(NOW)["dust_lock_vaults"],
+                         [vault["vault_id"]])
+        self.assertEqual(
+            led.status(NOW)["vault_identity_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.lock(vault["vault_id"], TXID,
+                     vault["required_lock_sats"], 1, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+        # Hand-booked past the lock gate, mint still refuses
+        # on the sane-books audits (identity + lock record).
+        vault["state"] = "LOCKED"
+        vault["locked_sats"] = vault["required_lock_sats"]
+        vault["lock_txid"] = TXID
+        led.state["log"].append({
+            "at_unix": NOW, "vault_id": vault["vault_id"],
+            "from": "PROPOSED", "to": "LOCKED",
+            "detail": f"lock {TXID} {vault['locked_sats']} "
+                      "sats (1 conf) [UNVERIFIED "
+                      "caller-supplied, not chain-checked]"})
+        self.assertEqual(
+            led.status(NOW)["lock_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.state["synthetic_supply_cents"], 0)
+
+    def test_lock_at_dust_floor_books(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, 545_454_545, NOW,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        led.lock(vault["vault_id"], TXID,
+                 L.MIN_VAULT_LOCK_SATS, 1, NOW)
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.status(NOW)["dust_lock_vaults"], [])
+
 
 class TestMaxMoneyCeiling(unittest.TestCase):
     """Vault locks above Bitcoin's MAX_MONEY (2026-12-13).
