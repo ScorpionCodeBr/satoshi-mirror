@@ -210,11 +210,19 @@ What is verified here, and what is not (stated plainly):
   same way: ``locked_sats`` must be the amount the PROPOSED ->
   LOCKED entry named, between the required lock and MAX_MONEY,
   with no lock/broadcast/refund evidence naming a different
-  UTXO, or mint/burn/liquidate/fund refuse and ``status()``
-  flags ``lock_record_mismatch_vaults``. Until 2026-12-13
-  editing ``locked_sats`` 10x up while LOCKED minted after a
-  BTC crash at a presented 600% ratio against a real 60% --
-  the mint-record audit only catches the edit after mint.
+  UTXO and ``lock_chain_verified`` true only when the entry
+  does not name the lock UNVERIFIED and evidence naming that
+  txid and amount is recorded, or mint/burn/liquidate/fund
+  refuse and ``status()`` flags
+  ``lock_record_mismatch_vaults``. Until 2026-12-13 editing
+  ``locked_sats`` 10x up while LOCKED minted after a BTC
+  crash at a presented 600% ratio against a real 60% -- the
+  mint-record audit only catches the edit after mint -- and
+  flipping ``lock_chain_verified`` either way passed every
+  audit: True presented a caller-supplied lock as chain-
+  checked WP5 evidence, False minted a chain-checked lock
+  with no recorded refund, defeating the unilateral-exit
+  gate that keys on the flag.
 - The booked release is held to its log entry and evidence
   the same way: ``released_sats`` must be the amount the
   BURNED -> RELEASED entry named, at most the nominal
@@ -2044,17 +2052,33 @@ class Ledger:
         cleanly after a BTC crash, presenting a real 60%
         collateral ratio as 600% and defeating the
         born-liquidatable gate the mint-time BTC leg exists
-        for (reproduced; no status flag fired). A lock record
-        counts only when it re-derives end to end: absent
-        exactly on PROPOSED vaults (zero sats, no txid, no
-        chain evidence); on locked vaults an integer amount
-        between the required lock and MAX_MONEY under a
-        64-hex txid, named identically -- txid, amount and a
-        positive confirmation count -- by the PROPOSED ->
-        LOCKED log entry written when the lock booked; and
-        no recorded lock/broadcast/refund evidence naming a
-        different UTXO or amount (a partial legacy evidence
-        record is judged only on the fields it carries).
+        for (reproduced; no status flag fired). The lock's
+        provenance was the same hole one field over, found
+        later the same day: ``lock_chain_verified`` was read
+        back as stored, so flipping it True on a caller-
+        supplied lock (log still naming it UNVERIFIED, no
+        evidence recorded) dropped the vault from
+        ``unverified_lock_vaults`` with no flag firing, and
+        flipping it False on a chain-checked lock minted
+        with no recorded refund -- the mint gate that demands
+        a unilateral exit keys on that flag (both reproduced).
+        A lock record counts only when it re-derives end to
+        end: absent exactly on PROPOSED vaults (zero sats, no
+        txid, no chain evidence, not chain-verified); on
+        locked vaults an integer amount between the required
+        lock and MAX_MONEY under a 64-hex txid, named
+        identically -- txid, amount and a positive
+        confirmation count -- by the PROPOSED -> LOCKED log
+        entry written when the lock booked; provenance
+        consistent both ways -- chain-verified only with a
+        log entry that does not name the lock UNVERIFIED and
+        recorded evidence naming this txid and amount,
+        unverified only with the UNVERIFIED entry and no
+        evidence (a pre-flag legacy record is judged by its
+        entry and evidence, a partial legacy evidence record
+        only on the fields it carries); and no recorded
+        lock/broadcast/refund evidence naming a different
+        UTXO or amount.
         Honest limit, same as the mint-record audit: rewriting
         record and log consistently still passes -- Phase 2
         needs the log anchored. Defensive by design --
@@ -2087,7 +2111,8 @@ class Ledger:
             if vault.get("state") not in locked_states:
                 if vault.get("locked_sats") not in (0, None) \
                         or vault.get("lock_txid") is not None \
-                        or vault.get("lock_evidence") is not None:
+                        or vault.get("lock_evidence") is not None \
+                        or vault.get("lock_chain_verified"):
                     mismatches.append(vid)
                 continue
             try:
@@ -2098,12 +2123,43 @@ class Ledger:
                 rest = detail[len(prefix):] \
                     if isinstance(detail, str) \
                     and detail.startswith(prefix) else ""
+                unverified_entry = rest.endswith(
+                    " conf) [UNVERIFIED caller-supplied, "
+                    "not chain-checked]")
+                verified_entry = not unverified_entry \
+                    and rest.endswith(" conf)")
                 for suffix in (" conf) [UNVERIFIED caller-"
                                "supplied, not chain-checked]",
                                " conf)"):
                     if rest.endswith(suffix):
                         rest = rest[:-len(suffix)]
                         break
+                # Provenance both ways (see docstring): the
+                # flag, the log entry's UNVERIFIED marker and
+                # the recorded evidence must tell one story.
+                # A pre-flag record has no flag to flip, so its
+                # entry and evidence decide, as status() has
+                # always read legacy records.
+                flag = vault.get("lock_chain_verified")
+                evidence = vault.get("lock_evidence")
+                if flag is True:
+                    provenance_ok = (
+                        verified_entry
+                        and isinstance(evidence, dict)
+                        and evidence.get("txid") == txid
+                        and evidence.get("locked_sats") == locked)
+                elif flag is False:
+                    provenance_ok = (unverified_entry
+                                     and evidence is None)
+                elif "lock_chain_verified" not in vault:
+                    provenance_ok = (
+                        (verified_entry
+                         and isinstance(evidence, dict)
+                         and evidence.get("txid") == txid)
+                        or (unverified_entry
+                            and evidence is None))
+                else:
+                    provenance_ok = False
                 evidence_ok = True
                 for key, txid_key in (
                         ("lock_evidence", "txid"),
@@ -2130,7 +2186,8 @@ class Ledger:
                                for c in txid.lower()) \
                         or not rest.isdigit() \
                         or int(rest) < 1 \
-                        or not evidence_ok:
+                        or not evidence_ok \
+                        or not provenance_ok:
                     mismatches.append(vid)
             except (KeyError, TypeError, ValueError, LedgerError,
                     AttributeError):
@@ -3433,8 +3490,11 @@ class Ledger:
                 f"broadcast/refund evidence; refusing to "
                 f"{action} while an edited locked_sats could "
                 f"inflate the collateral basis and mint a vault "
-                f"that is born liquidatable (fix the state file "
-                f"visibly first)")
+                f"that is born liquidatable, or a flipped "
+                f"lock_chain_verified could present a caller-"
+                f"supplied lock as chain-checked or mint a "
+                f"chain-checked lock with no recorded refund "
+                f"(fix the state file visibly first)")
         release_record = self._release_record_mismatches()
         if release_record:
             raise LedgerError(
@@ -6059,10 +6119,12 @@ class Ledger:
             "mint_record_mismatch_vaults":
                 self._mint_record_mismatches(),
             # Lock-record audit (see _lock_record_mismatches):
-            # records whose booked lock amount/txid do not
-            # re-derive from the lock log entry and the
+            # records whose booked lock amount/txid/provenance
+            # do not re-derive from the lock log entry and the
             # recorded evidence -- an edited locked_sats
-            # inflates the collateral basis mint re-prices.
+            # inflates the collateral basis mint re-prices, a
+            # flipped lock_chain_verified fabricates or hides
+            # chain-checked backing.
             # Booking transitions refuse while any exist.
             "lock_record_mismatch_vaults":
                 self._lock_record_mismatches(),

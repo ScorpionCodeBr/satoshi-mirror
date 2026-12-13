@@ -1399,6 +1399,27 @@
   signature. 2 new Python tests (370 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Lock-provenance gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): `lock_chain_verified` was read back
+  as stored -- flipping it True on a caller-supplied lock
+  (log entry still naming it UNVERIFIED, no evidence
+  recorded) dropped the vault from
+  `unverified_lock_vaults` with no status flag firing, and
+  flipping it False on a chain-checked lock minted with
+  no recorded refund, defeating the unilateral-exit gate
+  that keys on the flag (both reproduced).
+  `_lock_record_mismatches` now holds provenance
+  consistent both ways: chain-verified only with a
+  non-UNVERIFIED log entry and recorded evidence naming
+  the booked txid and amount, unverified only with the
+  UNVERIFIED entry and no evidence, pre-flag legacy
+  records judged by entry and evidence; `status()` flags
+  `lock_record_mismatch_vaults` and mint/burn/liquidate/
+  fund (sane-books gate) refuse while any exist. Honest
+  limit: rewriting record and log consistently still
+  passes -- the log is evidence, not a signature. 1 new
+  Python test (371 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

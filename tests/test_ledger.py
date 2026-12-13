@@ -3772,11 +3772,89 @@ class TestLockRecordRederivation(unittest.TestCase):
             [vault["vault_id"]])
         with self.assertRaises(L.LedgerError):
             led2.fund_insurance(100, NOW)
-        # A partial legacy evidence record is judged only on
-        # the fields it carries.
+        # Evidence hand-written onto a caller-supplied lock
+        # flags too: the log entry names that lock UNVERIFIED,
+        # so no evidence record can upgrade it after the fact.
         vault["lock_evidence"] = {"txid": TXID}
         self.assertEqual(
+            led2.status(NOW)["lock_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        # A partial legacy evidence record -- pre-flag state,
+        # verified log entry -- is judged only on the fields
+        # it carries.
+        del vault["lock_chain_verified"]
+        for entry in led2.state["log"]:
+            if entry["to"] == "LOCKED":
+                entry["detail"] = entry["detail"].replace(
+                    " [UNVERIFIED caller-supplied, "
+                    "not chain-checked]", "")
+        self.assertEqual(
             led2.status(NOW)["lock_record_mismatch_vaults"], [])
+
+    def test_flipped_lock_provenance_cannot_present_or_mint(self):
+        # Regression: lock_chain_verified was read back as
+        # stored. Flipping it True on a caller-supplied lock
+        # (log still UNVERIFIED, no evidence) dropped the
+        # vault from unverified_lock_vaults with no flag;
+        # flipping it False on a chain-checked lock minted
+        # with no recorded refund, defeating the unilateral-
+        # exit gate that keys on the flag.
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        vault["lock_chain_verified"] = True
+        self.assertEqual(
+            led.status(NOW)["lock_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        vault["lock_chain_verified"] = False
+        self.assertEqual(
+            led.status(NOW)["lock_record_mismatch_vaults"], [])
+        self.assertEqual(led.status(NOW)["unverified_lock_vaults"],
+                         [vault["vault_id"]])
+
+        # The other direction: a chain-checked lock (verified
+        # entry + evidence naming txid and amount) flipped
+        # unverified must not mint without a refund.
+        led2 = L.Ledger()
+        vault2 = led2.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                              USER_PUBKEY)
+        led2.lock(vault2["vault_id"], TXID,
+                  vault2["required_lock_sats"], 1, NOW,
+                  chain_verified=True)
+        vault2["lock_evidence"] = {
+            "txid": TXID, "locked_sats": vault2["locked_sats"]}
+        self.assertEqual(
+            led2.status(NOW)["lock_record_mismatch_vaults"], [])
+        vault2["lock_chain_verified"] = False
+        self.assertEqual(
+            led2.status(NOW)["lock_record_mismatch_vaults"],
+            [vault2["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led2.mint(vault2["vault_id"],
+                      signed_attestation("mSPY", SPY_CENTS),
+                      ORACLE_PUBKEY, NOW, **mint_auth(vault2))
+        self.assertEqual(vault2["state"], "LOCKED")
+        # Restoring the flag re-opens the record gate; the
+        # refund gate itself then refuses the mint, and
+        # deleting the evidence under a True flag flags again.
+        vault2["lock_chain_verified"] = True
+        self.assertEqual(
+            led2.status(NOW)["lock_record_mismatch_vaults"], [])
+        with self.assertRaises(L.LedgerError):
+            led2.mint(vault2["vault_id"],
+                      signed_attestation("mSPY", SPY_CENTS),
+                      ORACLE_PUBKEY, NOW, **mint_auth(vault2))
+        del vault2["lock_evidence"]
+        self.assertEqual(
+            led2.status(NOW)["lock_record_mismatch_vaults"],
+            [vault2["vault_id"]])
 
 
 class TestReleaseRecordRederivation(unittest.TestCase):
