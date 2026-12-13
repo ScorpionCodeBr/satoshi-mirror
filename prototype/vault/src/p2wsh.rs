@@ -35,6 +35,7 @@
 //! like the Taproot vault: this module builds and signs the release
 //! transaction offline, it does not fund or broadcast it.
 
+use crate::release::MIN_SEIZURE_OUTPUT_SATS;
 use crate::taproot::hrp_for;
 use crate::terms::{release_sats, REDEEM_FEE_BPS};
 use bitcoin::address::Address;
@@ -143,7 +144,16 @@ pub fn build_p2wsh_release_tx(
             "fee {fee} sats at {fee_rate_sat_vb} sat/vB consumes the whole release of {release} sats"
         ));
     }
-    Ok(skeleton(release - fee, Witness::default()))
+    // Same dust floor as the Taproot spend builder: a payout
+    // below it is non-standard to relay however valid the
+    // signatures are.
+    let paid = release - fee;
+    if paid < MIN_SEIZURE_OUTPUT_SATS {
+        return Err(format!(
+            "release would pay {paid} sats, below the {MIN_SEIZURE_OUTPUT_SATS}-sat dust floor; the output would be non-standard to relay (lower the fee rate or the vault is too small to exit)"
+        ));
+    }
+    Ok(skeleton(paid, Witness::default()))
 }
 
 /// BIP 143 (SegWit v0) sighash for the P2WSH release transaction's
@@ -448,6 +458,20 @@ mod tests {
         )
         .expect_err("fee must be rejected");
         assert!(err.contains("consumes the whole release"), "{err}");
+    }
+
+    #[test]
+    fn dust_payout_is_rejected_boundary_builds() {
+        let (txid, vout, _value, script) = demo_vault();
+        let user = user_address();
+        // 150 vB at 1 sat/vB: a 480-sat lock pays exactly the
+        // 330-sat floor; 479 pays dust and must refuse.
+        let tx = build_p2wsh_release_tx(&txid, vout, 480, script.as_script(), &user, 1)
+            .expect("floor builds");
+        assert_eq!(tx.output[0].value.to_sat(), MIN_SEIZURE_OUTPUT_SATS);
+        let err = build_p2wsh_release_tx(&txid, vout, 479, script.as_script(), &user, 1)
+            .expect_err("dust payout must be refused");
+        assert!(err.contains("dust floor"), "{err}");
     }
 
     #[test]

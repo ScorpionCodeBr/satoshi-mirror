@@ -103,7 +103,7 @@ use mirror_vault::release::{
     sign_release, tweaked_key_agg_ctx, verify_release_signature, MIN_REFUND_DELAY_SECS,
 };
 use mirror_vault::taproot::{funding_address, taproot_output_key};
-use mirror_vault::terms::{release_sats, REDEEM_FEE_BPS};
+use mirror_vault::terms::{release_sats, MIN_VAULT_LOCK_SATS, REDEEM_FEE_BPS};
 use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
 
@@ -228,6 +228,11 @@ fn run() -> Result<Vec<String>, String> {
                 .map_err(|_| "fee_rate_sat_vb must be an integer".to_string())?;
             if lock_sats == 0 || fee_rate == 0 {
                 return Err("lock_sats and fee_rate_sat_vb must be positive".into());
+            }
+            if lock_sats < MIN_VAULT_LOCK_SATS {
+                return Err(format!(
+                    "lock_sats {lock_sats} is below the {MIN_VAULT_LOCK_SATS}-sat P2TR/P2WSH dust floor; the funding output would be non-standard to relay"
+                ));
             }
             let secret = lines
                 .first()

@@ -963,6 +963,28 @@
   pre-guard or hand-edited books. 5 new Python tests (316
   total), `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+  Dust floor DONE 13 Dec 2026: premise check -- the 330-sat
+  P2TR/P2WSH dust limit was enforced only on seizure outputs,
+  so a 1-cent mint proposed valid terms in both implementations
+  locking 38 sats (reproduced), an output no standard relay
+  policy carries: the vault could never be funded, and its
+  release/refund payout after fees would have been dust too --
+  for the pre-signed refund, discovered exactly when the
+  unilateral exit is needed. `MIN_VAULT_LOCK_SATS = 330` now
+  refuses dust locks at `Ledger.propose` and Rust
+  `VaultTerms::new`, `mirror-vault lock-sign` and
+  `validate_raw_lock_tx` refuse a dust funding output, and the
+  Taproot/P2WSH spend builders plus `validate_raw_release_tx` /
+  `validate_raw_refund_tx` refuse a dust payout (boundary 330
+  builds/validates everywhere); `status()` flags
+  `dust_lock_vaults` for pre-guard or hand-edited records.
+  Honest limit: a relay-standardness floor, not an economic
+  minimum -- a 330-sat lock still cannot pay a release fee and
+  leave a non-dust output, which the builders refuse at signing
+  time; chain verifiers still book a dust output that somehow
+  confirmed, recording what the chain did. 4 new Python tests
+  (320 total), 2 new Rust tests (62 total), clippy/fmt clean,
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

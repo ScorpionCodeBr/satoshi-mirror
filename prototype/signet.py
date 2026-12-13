@@ -164,6 +164,16 @@ VAULT_SCRIPT_TYPES = ("v1_p2tr", "v0_p2wsh")
 MIN_TIMESTAMP_LOCKTIME = 500_000_000
 #: Refund input sequence: locktime enabled, no RBF signal.
 REFUND_SEQUENCE = 0xFFFFFFFE
+#: Dust floor for any vault output this module validates before
+#: broadcast, sats: the P2TR/P2WSH dust limit, mirroring
+#: ledger.MIN_VAULT_LOCK_SATS / release.rs. Until 2026-12-13 only
+#: seizure outputs were held to it: a 38-sat lock (a 1-cent mint)
+#: and a release/refund paying a few sats after fees validated
+#: cleanly here and would only fail as non-standard at relay.
+#: Pre-broadcast only -- a dust output that somehow confirmed is
+#: still booked by the chain verifiers, which record what the
+#: chain did rather than what relay policy allows.
+MIN_VAULT_OUTPUT_SATS = 330
 
 
 class SignetError(Exception):
@@ -1568,6 +1578,12 @@ def _validate_raw_vault_spend(raw_hex, lock_txid, lock_vout_index,
         raise SignetError(
             f"{kind} pays {paid} sats, outside 1..{expected_release_sats} "
             "(above the nominal amount pays out more than agreed)")
+    if paid < MIN_VAULT_OUTPUT_SATS:
+        raise SignetError(
+            f"{kind} pays {paid} sats, below the "
+            f"{MIN_VAULT_OUTPUT_SATS}-sat dust floor; the output "
+            "would be non-standard to relay (lower the fee rate "
+            "or the vault is too small to exit)")
     onchain_fee = expected_release_sats - paid
     if onchain_fee > max_onchain_fee_sats:
         raise SignetError(
@@ -2079,6 +2095,11 @@ def validate_raw_lock_tx(raw_hex, vault_address, required_sats):
         raise SignetError(
             f"lock pays the vault {locked_sats} sats, below the "
             f"required {required_sats} sats")
+    if locked_sats < MIN_VAULT_OUTPUT_SATS:
+        raise SignetError(
+            f"lock pays the vault {locked_sats} sats, below the "
+            f"{MIN_VAULT_OUTPUT_SATS}-sat P2TR/P2WSH dust floor; "
+            "the funding output would be non-standard to relay")
 
     stripped = raw[:4] + raw[vin_start:vin_vout_end] + raw[-4:] \
         if segwit else raw

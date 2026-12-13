@@ -150,7 +150,20 @@ fn build_vault_spend(
             "fee {fee} sats at {fee_rate_sat_vb} sat/vB consumes the whole {kind} of {nominal_sats} sats"
         ));
     }
-    Ok(skeleton(nominal_sats - fee, Witness::default()))
+    // Dust floor on the payout, the same 330 the seizure builder
+    // already enforced: until 2026-12-13 a release/refund whose
+    // fee left a few sats built and signed cleanly, and would
+    // only fail as non-standard at relay -- for the pre-signed
+    // refund, discovered exactly when the unilateral exit is
+    // needed. Conservative for a P2WPKH payout (294-sat limit):
+    // one floor for every vault output.
+    let paid = nominal_sats - fee;
+    if paid < MIN_SEIZURE_OUTPUT_SATS {
+        return Err(format!(
+            "{kind} would pay {paid} sats, below the {MIN_SEIZURE_OUTPUT_SATS}-sat dust floor; the output would be non-standard to relay (lower the fee rate or the vault is too small to exit)"
+        ));
+    }
+    Ok(skeleton(paid, Witness::default()))
 }
 
 /// Build the unsigned release transaction for a vault UTXO.
@@ -552,6 +565,23 @@ mod tests {
         let err = build_release_tx(&txid, vout, value, &user_address(), 100_000)
             .expect_err("fee must be rejected");
         assert!(err.contains("consumes the whole release"), "{err}");
+    }
+
+    #[test]
+    fn dust_payout_is_rejected_boundary_builds() {
+        let (txid, vout, _value, _spk, _internal) = demo_vault();
+        let user = user_address();
+        // 111 vB at 1 sat/vB: a 441-sat lock pays exactly the
+        // 330-sat floor; 440 pays dust and must refuse, for the
+        // release and for the pre-signed refund alike.
+        let tx = build_release_tx(&txid, vout, 441, &user, 1).expect("floor builds");
+        assert_eq!(tx.output[0].value.to_sat(), MIN_SEIZURE_OUTPUT_SATS);
+        for err in [
+            build_release_tx(&txid, vout, 440, &user, 1).expect_err("dust release"),
+            build_refund_tx(&txid, vout, 440, &user, 1, REFUND_LOCKTIME).expect_err("dust refund"),
+        ] {
+            assert!(err.contains("dust floor"), "{err}");
+        }
     }
 
     #[test]

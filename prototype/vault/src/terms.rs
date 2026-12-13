@@ -28,6 +28,14 @@ pub const REDEEM_FEE_BPS: u32 = 10;
 pub const CLASS_A_TARGET_CR_BPS: u32 = 18_000;
 /// Liquidation line, 150% (WHITEPAPER.md section 3.4).
 pub const LIQUIDATION_CR_BPS: u32 = 15_000;
+/// Dust floor for a vault lock, sats: the P2TR/P2WSH dust limit
+/// (the same 330 `release.rs` already enforced for seizure
+/// outputs, and nowhere else). Until 2026-12-13 a 1-cent mint
+/// built valid terms locking 38 sats -- an output no standard
+/// relay policy carries, so the vault could never be funded.
+/// Relay-standardness floor, not an economic minimum. Mirrors
+/// `ledger.py::MIN_VAULT_LOCK_SATS`.
+pub const MIN_VAULT_LOCK_SATS: u64 = 330;
 
 /// BTC to lock, in satoshis, for a mint of `minted_value_usd_cents`
 /// at collateral ratio `cr_bps` when BTC trades at
@@ -225,6 +233,11 @@ impl VaultTerms {
             collateral_ratio_bps,
             btc_price_usd_cents,
         );
+        if lock < MIN_VAULT_LOCK_SATS {
+            return Err(format!(
+                "required lock {lock} sats is below the {MIN_VAULT_LOCK_SATS}-sat P2TR/P2WSH dust floor; a dust vault output is non-standard to relay, so this vault could never be funded (mint a larger value)"
+            ));
+        }
         let vault_id = derive_vault_id(
             &user_pubkey,
             asset,
@@ -520,6 +533,20 @@ mod tests {
             )
             .is_ok());
         }
+        // Dust lock rejected: a 1-cent mint at the demo BTC price
+        // locks 38 sats, below the P2TR/P2WSH dust floor -- an
+        // output no standard relay policy carries.
+        let err = VaultTerms::new(
+            "mSPY",
+            1,
+            18_000,
+            BTC_USD_CENTS,
+            0,
+            TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX,
+        )
+        .expect_err("dust lock must be refused");
+        assert!(err.contains("dust floor"), "{err}");
         // Uncompressed (65-byte) key rejected.
         let uncompressed = "04".to_string()
             + &"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".repeat(2);

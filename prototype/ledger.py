@@ -301,6 +301,18 @@ PHASE1_ATTESTATION_PROVENANCE = {
 # lets a vault mint a minute before the refund matures.
 MIN_TIMESTAMP_LOCKTIME = 500_000_000
 REFUND_MIN_LEAD_SECS = 6 * 3_600
+# Dust floor for a vault lock, sats: the P2TR/P2WSH dust limit
+# (the same 330 release.rs already enforced for seizure outputs,
+# and nowhere else). Until 2026-12-13 propose accepted a 1-cent
+# mint whose required lock was 38 sats -- an output no standard
+# relay policy carries, so the vault could never be funded, and
+# its release/refund output would have been dust too. The floor
+# is on the lock itself, not the minted value: it is the output
+# the network judges. It is a relay-standardness floor, not an
+# economic minimum -- a 330-sat lock still cannot pay a release
+# fee and leave a non-dust output, which the spend builders
+# refuse at signing time. Mirrors terms.rs::MIN_VAULT_LOCK_SATS.
+MIN_VAULT_LOCK_SATS = 330
 
 STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
           "REFUNDED", "LIQUIDATED", "DEFAULTED")
@@ -1444,6 +1456,13 @@ class Ledger:
                 "propose time")
         required_lock = lock_sats(
             minted_value_usd_cents, cr_bps_target, btc_price_usd_cents)
+        if required_lock < MIN_VAULT_LOCK_SATS:
+            raise LedgerError(
+                f"required lock {required_lock} sats is below the "
+                f"{MIN_VAULT_LOCK_SATS}-sat P2TR/P2WSH dust floor; "
+                "a dust vault output is non-standard to relay, so "
+                "this vault could never be funded (mint a larger "
+                "value)")
         if nonce_hex is None:
             nonce_hex = secrets.token_hex(VAULT_NONCE_BYTES)
         vault_id = derive_vault_id(
@@ -3434,6 +3453,22 @@ class Ledger:
                     "haircuts_cents")
                 if isinstance(self.state.get(field), bool)
                 or not isinstance(self.state.get(field), int)),
+            # Dust-lock audit: vaults whose required (or booked)
+            # lock is below the dust floor -- pre-guard or
+            # hand-edited state, since propose now refuses them.
+            # Such a vault's funding output is non-standard to
+            # relay; it can never have been funded as recorded.
+            "dust_lock_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if (isinstance(v.get("required_lock_sats"), int)
+                    and not isinstance(
+                        v.get("required_lock_sats"), bool)
+                    and v["required_lock_sats"]
+                    < MIN_VAULT_LOCK_SATS)
+                or (isinstance(v.get("locked_sats"), int)
+                    and not isinstance(v.get("locked_sats"), bool)
+                    and 0 < v["locked_sats"]
+                    < MIN_VAULT_LOCK_SATS)),
             "synthetic_supply_cents": supply,
             "fees_collected_cents": self.state["fees_collected_cents"],
             "insurance_fees_cents": self.state["insurance_fees_cents"],

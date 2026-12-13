@@ -1049,6 +1049,19 @@ every numeric attestation field (`bool` refused), and
 or hand-edited books. 316 Python tests (+5), `simulate.py`
 exit 0. WP5 remains blocked only on faucet coins.
 
+**Dust floor DONE 2026-12-13**: the 330-sat P2TR/P2WSH dust
+limit was enforced only on seizure outputs, so a 1-cent mint
+built valid terms in both implementations locking 38 sats --
+non-standard to relay, unfundable as recorded, with a dust
+release/refund payout behind it (reproduced). The floor now
+refuses dust locks at propose/`VaultTerms::new`/`lock-sign`/
+`validate_raw_lock_tx` and dust payouts in the Taproot/P2WSH
+spend builders and raw release/refund validation (330 exactly
+builds); `status()` flags `dust_lock_vaults`. A
+relay-standardness floor, not an economic minimum. 320 Python
+tests (+4), 62 Rust (+2), clippy/fmt clean, `simulate.py`
+exit 0. WP5 remains blocked only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

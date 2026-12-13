@@ -2582,6 +2582,37 @@ class TestIntegerDomain(unittest.TestCase):
             led.status(NOW)["non_integer_accounting_fields"], [])
 
 
+class TestDustFloor(unittest.TestCase):
+    """Vault outputs below the 330-sat dust floor (2026-12-13).
+
+    The seizure builder already refused dust outputs; nothing
+    else did, so a 1-cent mint proposed a 38-sat lock -- an
+    output no standard relay policy carries, unfundable as
+    recorded, with a dust release/refund behind it.
+    """
+
+    def test_propose_refuses_dust_lock_boundary_proposes(self):
+        led = L.Ledger()
+        with self.assertRaises(L.LedgerError):  # 1 cent -> 38 sats
+            led.propose("mSPY", 1, BTC_CENTS, NOW, USER_PUBKEY)
+        self.assertEqual(led.state["vaults"], {})
+        # Boundary: a BTC price that sizes the lock to exactly
+        # the floor proposes; one sat below it refuses.
+        vault = led.propose("mSPY", 1_000, 545_454_545, NOW,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        self.assertEqual(vault["required_lock_sats"],
+                         L.MIN_VAULT_LOCK_SATS)
+        with self.assertRaises(L.LedgerError):
+            led.propose("mSPY", 1_000, 550_000_000, NOW,
+                        USER_PUBKEY, nonce_hex="ff" * 16)
+
+    def test_status_flags_dust_lock_vaults(self):
+        led, vault = minted_ledger()
+        self.assertEqual(led.status(NOW)["dust_lock_vaults"], [])
+        vault["required_lock_sats"] = 38  # pre-guard record
+        self.assertEqual(led.status(NOW)["dust_lock_vaults"],
+                         [vault["vault_id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

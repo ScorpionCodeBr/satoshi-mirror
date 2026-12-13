@@ -660,6 +660,16 @@ class TestRawReleaseBroadcast(unittest.TestCase):
         with self.assertRaises(S.SignetError):
             validate(raw_release(paid=NOMINAL + 1))
 
+    def test_dust_payout_refused_boundary_validates(self):
+        # A release whose fee leaves dust is non-standard to
+        # relay; the floor itself validates.
+        with self.assertRaises(S.SignetError):
+            validate(raw_release(paid=S.MIN_VAULT_OUTPUT_SATS - 1),
+                     max_onchain_fee_sats=100_000)
+        ev = validate(raw_release(paid=S.MIN_VAULT_OUTPUT_SATS),
+                      max_onchain_fee_sats=100_000)
+        self.assertEqual(ev["paid_sats"], S.MIN_VAULT_OUTPUT_SATS)
+
     def test_invalid_signature_refused(self):
         with self.assertRaises(S.SignetError):
             validate(raw_release(signature=b"\x00" * 64))
@@ -1021,6 +1031,16 @@ class TestRawLockBroadcast(unittest.TestCase):
                     raw_lock() + "00"):
             with self.assertRaises(S.SignetError):
                 S.validate_raw_lock_tx(raw, VAULT_TAPROOT, REQUIRED)
+
+    def test_dust_lock_refused_boundary_validates(self):
+        with self.assertRaises(S.SignetError):
+            S.validate_raw_lock_tx(
+                raw_lock(locked=S.MIN_VAULT_OUTPUT_SATS - 1),
+                VAULT_TAPROOT, S.MIN_VAULT_OUTPUT_SATS - 1)
+        ev = S.validate_raw_lock_tx(
+            raw_lock(locked=S.MIN_VAULT_OUTPUT_SATS),
+            VAULT_TAPROOT, S.MIN_VAULT_OUTPUT_SATS)
+        self.assertEqual(ev["locked_sats"], S.MIN_VAULT_OUTPUT_SATS)
 
     def test_rbf_signal_recorded_not_trusted(self):
         ev = S.validate_raw_lock_tx(
