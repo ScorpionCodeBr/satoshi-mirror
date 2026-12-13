@@ -1612,13 +1612,14 @@ class TestUtxoUniqueness(unittest.TestCase):
         self.assertEqual(b["state"], "PROPOSED")  # unchanged
         # The same tx funding a second vault through a different
         # output is legitimate and stays legal (its refund must
-        # spend that output, so re-record against vout 2: the
-        # first refund record is dropped here only to model the
-        # operator signing the right one before funding).
-        del b["refund_evidence"]
-        record_refund_for(led, b, vout=2)
-        led.lock_verified(b["vault_id"], self._lock_ev(b, vout=2), NOW)
-        self.assertEqual(b["state"], "LOCKED")
+        # spend that output). A fresh vault: b's recorded refund
+        # spends vout 1 and cannot be silently replaced -- both
+        # refunds would remain valid spends.
+        b2 = self._bound(led)
+        record_refund_for(led, b2, vout=2)
+        led.lock_verified(b2["vault_id"], self._lock_ev(b2, vout=2),
+                          NOW)
+        self.assertEqual(b2["state"], "LOCKED")
         # A broadcast reserves its UTXO before confirmation.
         record_refund_for(led, c, lock_txid="ef" * 32)
         led.record_lock_broadcast(
@@ -1824,16 +1825,22 @@ class TestRefundGate(unittest.TestCase):
     def test_mint_refuses_matured_refund_and_status_flags(self):
         led = L.Ledger()
         vault = self._bound(led)
-        record_refund_for(led, vault)
+        locktime = NOW + L.REFUND_MIN_LEAD_SECS
+        record_refund_for(led, vault, locktime=locktime)
         led.lock_verified(vault["vault_id"], self._lock_ev(vault), NOW)
-        # Hand-edited/legacy: locktime already passed.
-        vault["refund_evidence"]["locktime_unix"] = NOW - 1
+        # At the locktime the refund has matured: minting would
+        # issue supply against collateral the user can already
+        # spend alone.
+        auth = mint_auth(vault, secret=1)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, observed=locktime - 60)
         with self.assertRaises(L.LedgerError):
             led.mint(vault["vault_id"],
-                     signed_attestation("mSPY", SPY_CENTS),
-                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+                     signed_attestation("mSPY", SPY_CENTS,
+                                        observed=locktime - 60),
+                     ORACLE_PUBKEY, locktime, **auth)
         self.assertEqual(vault["state"], "LOCKED")
-        status = led.status(now_unix=NOW)
+        status = led.status(now_unix=locktime)
         self.assertEqual(status["refund_matured_open_vaults"],
                          [vault["vault_id"]])
         self.assertEqual(status["no_refund_vaults"], [])
@@ -1846,24 +1853,84 @@ class TestRefundGate(unittest.TestCase):
         # immediately. The lead must still hold at issuance.
         led = L.Ledger()
         vault = self._bound(led)
-        record_refund_for(led, vault)
+        record_refund_for(
+            led, vault, locktime=NOW + L.REFUND_MIN_LEAD_SECS)
         led.lock_verified(vault["vault_id"], self._lock_ev(vault), NOW)
-        vault["refund_evidence"]["locktime_unix"] = (
-            NOW + L.REFUND_MIN_LEAD_SECS - 1)
+        # One second later the remaining lead is inside the
+        # minimum: refused.
+        auth = mint_auth(vault, secret=1)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, observed=NOW - 59)
         with self.assertRaises(L.LedgerError):
             led.mint(vault["vault_id"],
-                     signed_attestation("mSPY", SPY_CENTS),
-                     ORACLE_PUBKEY, NOW, **mint_auth(vault, secret=1))
+                     signed_attestation("mSPY", SPY_CENTS,
+                                        observed=NOW - 59),
+                     ORACLE_PUBKEY, NOW + 1, **auth)
         self.assertEqual(vault["state"], "LOCKED")
         self.assertEqual(led.state["synthetic_supply_cents"], 0)
         # Exactly at the lead, mint proceeds (same boundary as
         # record_refund).
-        vault["refund_evidence"]["locktime_unix"] = (
-            NOW + L.REFUND_MIN_LEAD_SECS)
         out = led.mint(vault["vault_id"],
                        signed_attestation("mSPY", SPY_CENTS),
                        ORACLE_PUBKEY, NOW, **mint_auth(vault, secret=1))
         self.assertEqual(out["state"], "MINTED")
+
+    def test_edited_refund_locktime_cannot_mint(self):
+        # Regression: the stored refund record was never held
+        # to its log entry, so editing locktime_unix a year out
+        # (log still naming the real locktime 6h out) minted a
+        # minute before the actual refund matured, no flag.
+        led = L.Ledger()
+        vault = self._bound(led)
+        locktime = NOW + L.REFUND_MIN_LEAD_SECS
+        record_refund_for(led, vault, locktime=locktime)
+        led.lock_verified(vault["vault_id"], self._lock_ev(vault), NOW)
+        self.assertEqual(
+            led.status(now_unix=NOW)["refund_record_mismatch_vaults"],
+            [])
+        vault["refund_evidence"]["locktime_unix"] = NOW + 365 * 86_400
+        self.assertEqual(
+            led.status(now_unix=NOW)["refund_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        mint_now = locktime - 60
+        auth = mint_auth(vault, secret=1)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, observed=mint_now - 60)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS,
+                                        observed=mint_now - 60),
+                     ORACLE_PUBKEY, mint_now, **auth)
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.state["synthetic_supply_cents"], 0)
+
+    def test_deleted_or_flipped_refund_record_refused(self):
+        # Deleting the record must not let a different refund
+        # be recorded over the logged one (the earlier locktime
+        # still governs on chain), and flipping the verified
+        # flag or payout address must flag and refuse funding.
+        led = L.Ledger()
+        vault = self._bound(led)
+        record_refund_for(led, vault)
+        del vault["refund_evidence"]
+        self.assertEqual(
+            led.status(now_unix=NOW)["refund_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            record_refund_for(led, vault, txid="56" * 32,
+                              locktime=NOW + 30 * 86_400)
+        self.assertNotIn("refund_evidence", vault)
+        led2 = L.Ledger()
+        vault2 = self._bound(led2)
+        record_refund_for(led2, vault2)
+        vault2["refund_evidence"]["signature_verified"] = False
+        self.assertEqual(
+            led2.status(now_unix=NOW)["refund_record_mismatch_vaults"],
+            [vault2["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led2.lock_verified(vault2["vault_id"],
+                               self._lock_ev(vault2), NOW)
+        self.assertEqual(vault2["state"], "PROPOSED")
 
     def test_status_flags_chain_funded_without_refund(self):
         led = L.Ledger()
@@ -1887,9 +1954,15 @@ class TestSeizureBooking(unittest.TestCase):
     FUND = "tb1qfcd449mq4jzglm9ess9ykqjhua4f7npzrymrmd"
 
     def _liquidated(self, led, state="LIQUIDATED"):
-        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+        # Proposed/recorded a week ago so the recorded refund
+        # (locktime NOW - 1) is a consistent record that has
+        # already matured at NOW, as the seizure paths require.
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW - 8 * 86_400,
                             GENERATOR_PUBKEY,
                             hp_pubkey_hex=self.HP_PUBKEY)
+        led.record_refund(
+            vault["vault_id"],
+            refund_evidence(vault, locktime=NOW - 1), NOW - 8 * 86_400)
         locked = vault["required_lock_sats"]
         vault["state"] = state  # liquidation covered elsewhere
         vault["locked_sats"] = locked
@@ -1897,8 +1970,6 @@ class TestSeizureBooking(unittest.TestCase):
         vault["lock_evidence"] = {"vout_index": 1,
                                   "vault_address": self.BOUND}
         vault["liquidation"] = {"collateral_sats_unsettled": locked}
-        vault["refund_evidence"] = {"txid": "34" * 32,
-                                    "locktime_unix": NOW - 1}
         return vault
 
     def _evidence(self, vault, **overrides):

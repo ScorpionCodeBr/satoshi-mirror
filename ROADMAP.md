@@ -1262,6 +1262,32 @@
   passes -- the log is evidence, not a signature. 2 new
   Python tests (359 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- Refund-record gate DONE 2026-12-13 (this run): premise
+  check on the WP5 bottleneck (width frozen, no new asset).
+  `record_refund` validated the pre-signed refund before
+  booking and the mint gate re-read the stored locktime, but
+  nothing held the stored record to the log entry written
+  when it booked: editing `locktime_unix` a year into the
+  future (log still naming the real locktime 6h out) minted
+  a minute before the actual refund matured with no status
+  flag, and deleting the record let a different refund be
+  recorded over the logged one, hiding the earlier locktime
+  that still governs on chain (both reproduced).
+  `_refund_record_mismatches` now requires exactly one log
+  entry naming the record identically (txid, lock UTXO,
+  paid of locked sats, payout address, locktime), booked
+  while PROPOSED/LOCKED/MINTED with the 6h lead holding at
+  record time, and every field `record_refund` gated on
+  still satisfied, including agreement with any
+  broadcast/booked lock; absent record + absent entry stays
+  the ordinary unfunded/offline vault. `status()` flags
+  `refund_record_mismatch_vaults`; mint/burn/liquidate/fund
+  (sane-books gate) and the funding, refund-settlement and
+  seizure paths refuse while any exist. Honest limit:
+  rewriting record and log consistently still passes -- the
+  log is evidence, not a signature. 2 new Python tests
+  (361 total), `simulate.py` exit 0. WP5 still blocked only
+  on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
