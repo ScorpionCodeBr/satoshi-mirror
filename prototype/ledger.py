@@ -247,6 +247,16 @@ What is verified here, and what is not (stated plainly):
   transitions on a timeline priced from the past (reproduced).
   Honest limit, same as the other record audits: rewriting
   every leg and the log consistently still passes.
+- One txid is one event, held across categories the same way:
+  a spend txid (release, refund -- pre-signed record included --
+  or seizure) may not be any vault's lock txid, its own vault's
+  included, nor two spend categories of one vault, or the
+  booking paths and mint/burn/liquidate/fund refuse and
+  ``status()`` flags ``chain_claim_conflicts``. Until
+  2026-12-13 the claim maps exempted the same vault and omitted
+  the pre-signed refund, so the funding tx itself booked as the
+  cooperative release and closed the vault RELEASED while its
+  UTXO sat unspent, no flag firing (reproduced).
 - The booked lock is held to its log entry and evidence the
   same way: ``locked_sats`` must be the amount the PROPOSED ->
   LOCKED entry named, between the required lock and MAX_MONEY,
@@ -4121,8 +4131,10 @@ class Ledger:
             raise LedgerError(
                 f"duplicate chain claim(s) {conflicts}; refusing "
                 f"to {action} while one lock UTXO backs two "
-                "vaults, one release tx closes two, or one tx "
-                "is both a lock and another vault's release "
+                "vaults, one spend tx closes two, one tx is "
+                "both a lock and a spend (its own vault's "
+                "release included), or one vault claims one "
+                "txid under two spend categories "
                 "(the booking paths refuse to create these, so "
                 "this is pre-guard or hand-edited state -- a "
                 "flag in status() is not a gate, and minting "
@@ -4321,23 +4333,53 @@ class Ledger:
                 claims.setdefault(key, set()).add(vid)
         return claims
 
-    def _release_claims(self):
-        """Map release txid -> {vault_ids} (booked or broadcast)."""
+    # Spend-side claim fields by category. Broadcast, evidence
+    # and booked-txid records of one category are the same event
+    # at different confirmations, so they share a txid legally;
+    # two categories never do -- one tx is a cooperative
+    # release, a timelocked refund, or a seizure, never two of
+    # them, and never the lock it spends.
+    _SPEND_CLAIM_FIELDS = {
+        "release": ("release_txid", "release_evidence",
+                    "release_broadcast"),
+        "refund": ("refund_txid", "refund_evidence",
+                   "refund_broadcast",
+                   "refund_settlement_evidence"),
+        "seizure": ("seizure_txid", "seizure_evidence",
+                    "seizure_broadcast"),
+    }
+
+    def _spend_claims(self):
+        """Map spend txid -> {category: {vault_ids}}.
+
+        The pre-signed refund (``refund_evidence``) claims its
+        txid from recording time, before any broadcast: until
+        2026-12-13 it (and the plain ``refund_txid`` /
+        ``seizure_txid`` fields) sat outside the claim maps, so
+        the lock txid itself booked as its own vault's release
+        -- RELEASED, no status flag -- and a refund recorded
+        with ``txid == lock_txid`` named a spend of itself.
+        """
         claims = {}
         for vid, v in self.state["vaults"].items():
-            txids = {v["release_txid"].lower()} \
-                if v.get("release_txid") else set()
-            for ev in (v.get("release_evidence"),
-                       v.get("release_broadcast"),
-                       v.get("refund_broadcast"),
-                       v.get("refund_settlement_evidence"),
-                       v.get("seizure_broadcast"),
-                       v.get("seizure_evidence")):
-                if ev and ev.get("txid"):
-                    txids.add(ev["txid"].lower())
-            for txid in txids:
-                claims.setdefault(txid, set()).add(vid)
+            if not isinstance(v, dict):
+                continue
+            for category, fields in \
+                    self._SPEND_CLAIM_FIELDS.items():
+                for field in fields:
+                    record = v.get(field)
+                    txid = record.get("txid") \
+                        if isinstance(record, dict) else record
+                    if isinstance(txid, str) and txid:
+                        claims.setdefault(txid.lower(), {}) \
+                            .setdefault(category, set()).add(vid)
         return claims
+
+    def _release_claims(self):
+        """Map spend txid -> {vault_ids}, categories merged."""
+        return {
+            txid: set().union(*by_category.values())
+            for txid, by_category in self._spend_claims().items()}
 
     def _claim_conflicts(self):
         """Chain claims no booking path would have created.
@@ -4351,9 +4393,14 @@ class Ledger:
         shapes mirror the booking rules exactly: two vaults
         claiming lock outputs of one tx whose vouts overlap (a
         claim naming no vout covers every output), two vaults
-        claiming one release tx, or one tx booked as a lock for
-        one vault and a release for another. The same tx funding
-        two vaults through different named outputs stays legal.
+        claiming one spend tx, one tx booked as both a lock and
+        a spend (the same vault included -- a tx cannot spend
+        its own output, yet until 2026-12-13 the vault's own
+        lock txid booked as its release and closed it RELEASED
+        with no flag firing, reproduced), or one vault claiming
+        one txid under two spend categories (release and
+        refund, say). The same tx funding two vaults through
+        different named outputs stays legal.
         """
         conflicts = set()
         lock_claims = self._lock_claims()
@@ -4370,14 +4417,17 @@ class Ledger:
                         conflicts.add(f"lock {txid}")
                 if len(vids_a) > 1:
                     conflicts.add(f"lock {txid}:{vout_a}")
-            lock_vids = set().union(
-                *(vids for _vout, vids in claims))
-            release_vids = release_claims.get(txid, set())
-            if release_vids and lock_vids != release_vids:
+            if release_claims.get(txid):
                 conflicts.add(f"lock/release {txid}")
         for txid, vids in release_claims.items():
             if len(vids) > 1:
                 conflicts.add(f"release {txid}")
+        for txid, by_category in self._spend_claims().items():
+            seen = set()
+            for vids in by_category.values():
+                if seen & vids:
+                    conflicts.add(f"spend {txid}")
+                seen |= vids
         return sorted(conflicts)
 
     def _require_unclaimed_lock(self, vault, txid, vout_index=None):
@@ -4405,28 +4455,48 @@ class Ledger:
                     f"vault(s) {sorted(vids)}; refusing to count the "
                     "same sats as backing for a second vault")
         for claimed_txid, vids in self._release_claims().items():
-            if claimed_txid == txid and vids != {vault["vault_id"]}:
+            if claimed_txid == txid:
                 raise LedgerError(
-                    f"tx {txid} is already booked as the release "
-                    f"of vault(s) {sorted(vids)}; refusing to also "
-                    "book it as a lock")
+                    f"tx {txid} is already booked as the spend "
+                    f"(release/refund/seizure) of vault(s) "
+                    f"{sorted(vids)}; refusing to also book it "
+                    "as a lock -- one tx is one event, and a "
+                    "spend cannot be the lock it spends, this "
+                    "vault's pre-signed refund included")
 
-    def _require_unclaimed_release(self, vault, txid):
-        """One release tx pays one vault, never two (mirror of
-        ``_require_unclaimed_lock`` for the spend side)."""
+    def _require_unclaimed_release(self, vault, txid,
+                                   category="release"):
+        """One spend tx pays one vault, in one category, never
+        two (mirror of ``_require_unclaimed_lock`` for the
+        spend side). Re-booking the same category's txid for
+        the same vault stays legal (broadcast -> confirmation
+        is one event); the vault's own lock txid and its other
+        categories' txids refuse -- until 2026-12-13 both
+        booked, closing a vault RELEASED on its funding tx."""
         txid = txid.lower()
         for claimed_txid, vids in self._release_claims().items():
             if claimed_txid == txid and vids != {vault["vault_id"]}:
                 raise LedgerError(
-                    f"release tx {txid} already closes vault(s) "
+                    f"spend tx {txid} already closes vault(s) "
                     f"{sorted(vids)}; refusing to book the same "
-                    "payment as a second vault's release")
-        for (claimed_txid, _vout), vids in self._lock_claims().items():
-            if claimed_txid == txid and vids != {vault["vault_id"]}:
+                    f"payment as a second vault's {category}")
+        for claimed_category, vids in \
+                self._spend_claims().get(txid, {}).items():
+            if claimed_category != category \
+                    and vault["vault_id"] in vids:
                 raise LedgerError(
-                    f"tx {txid} is already booked as the lock of "
-                    f"vault(s) {sorted(vids)}; refusing to also "
-                    "book it as a release")
+                    f"tx {txid} is already booked as this "
+                    f"vault's {claimed_category}; refusing to "
+                    f"also book it as its {category} -- one tx "
+                    "is one spend, never two categories")
+        for (claimed_txid, _vout), vids in \
+                self._lock_claims().items():
+            if claimed_txid == txid:
+                raise LedgerError(
+                    f"tx {txid} is already booked as the lock "
+                    f"of vault(s) {sorted(vids)}; refusing to "
+                    f"also book it as a {category} -- a tx "
+                    "cannot spend its own output")
 
     # -- lifecycle
     def propose(self, asset, minted_value_usd_cents, btc_price_usd_cents,
@@ -4829,6 +4899,23 @@ class Ledger:
                 or any(c not in "0123456789abcdef"
                        for c in lock_txid.lower()):
             raise LedgerError("refund lock txid is not 64 hex")
+        refund_txid = evidence.get("txid")
+        if not isinstance(refund_txid, str) \
+                or len(refund_txid) != 64 \
+                or any(c not in "0123456789abcdef"
+                       for c in refund_txid.lower()):
+            raise LedgerError("refund txid is not 64 hex")
+        if refund_txid.lower() == lock_txid.lower():
+            raise LedgerError(
+                "refund txid is its own lock txid; a tx cannot "
+                "spend its own output, so this exit can never "
+                "settle")
+        # The pre-signed refund claims its txid now, not at
+        # broadcast: no other vault's spend, no other category
+        # of this vault, and no lock (this vault's included)
+        # may reuse it.
+        self._require_unclaimed_release(
+            vault, refund_txid, "refund")
         vout_index = evidence.get("lock_vout_index")
         if not isinstance(vout_index, int) \
                 or isinstance(vout_index, bool) or vout_index < 0:
@@ -5677,7 +5764,8 @@ class Ledger:
         # other vault already claims must be refused before the
         # broadcast POST, not after it (record_refund_broadcast
         # re-checks through this same path).
-        self._require_unclaimed_release(vault, evidence["txid"])
+        self._require_unclaimed_release(
+            vault, evidence["txid"], "refund")
         return recorded
 
     def _require_refund_settleable(self, vault, label):
@@ -5729,7 +5817,7 @@ class Ledger:
                 f"a different refund tx {existing.get('txid')} was "
                 "already broadcast for this vault; refusing "
                 f"{evidence['txid']}")
-        self._require_unclaimed_release(vault, evidence["txid"])
+        self._require_unclaimed_release(vault, evidence["txid"], "refund")
         self._require_monotonic_vault_time(
             vault, now_unix, "refund broadcast record")
         vault["refund_broadcast"] = evidence
@@ -5769,7 +5857,7 @@ class Ledger:
                 f"broadcast refund {broadcast.get('txid')}; "
                 "refusing to book a different spend of the lock "
                 "UTXO")
-        self._require_unclaimed_release(vault, evidence["txid"])
+        self._require_unclaimed_release(vault, evidence["txid"], "refund")
         paid = evidence["paid_sats"]
         self._transition(
             vault, "LOCKED", "REFUNDED", now_unix,
@@ -5879,7 +5967,7 @@ class Ledger:
             raise LedgerError(
                 f"a different seizure tx {booked} was already "
                 f"booked for this vault; refusing {txid}")
-        self._require_unclaimed_release(vault, txid)
+        self._require_unclaimed_release(vault, txid, "seizure")
         return txid
 
     def record_seizure_broadcast(self, vault_id, evidence, now_unix):
@@ -6030,7 +6118,7 @@ class Ledger:
                 f"a different seizure tx {existing} was already "
                 f"booked for this vault; refusing {txid} (the "
                 "lock UTXO spends once -- resolve manually)")
-        self._require_unclaimed_release(vault, txid)
+        self._require_unclaimed_release(vault, txid, "seizure")
         self._require_monotonic_vault_time(
             vault, now_unix, "seizure settlement")
         vault["seizure_txid"] = txid
@@ -6294,6 +6382,14 @@ class Ledger:
             "duplicate_release_txids": sorted(
                 txid for txid, vids in self._release_claims().items()
                 if len(vids) > 1),
+            # Every chain-claim conflict the booking gate
+            # enforces (see _claim_conflicts): duplicated lock
+            # UTXOs / spend txids above, plus one tx booked as
+            # both lock and spend -- the vault's own lock txid
+            # as its release included -- or under two spend
+            # categories of one vault. Booking transitions
+            # refuse while any exist.
+            "chain_claim_conflicts": self._claim_conflicts(),
             # Vault addresses shared by two vaults: propose refuses
             # to create these (fresh address per lock), so a
             # non-empty list means a pre-guard or hand-edited state

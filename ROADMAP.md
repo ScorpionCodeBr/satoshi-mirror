@@ -1532,6 +1532,25 @@
   rewriting every leg and the log consistently still passes.
   2 new Python tests (380 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- Chain-claim category gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The claim maps exempted the
+  same vault and omitted the pre-signed refund record (and
+  the plain refund/seizure txid fields), so a vault's own
+  lock txid booked as its cooperative release -- RELEASED
+  while the lock UTXO sat unspent, no status flag firing --
+  and a refund recorded with txid == lock_txid named a spend
+  of itself (both reproduced). Spend claims are now
+  category-aware (release/refund/seizure; broadcast,
+  evidence and booked records of one category stay one
+  event): no spend txid may be any vault's lock txid, its
+  own included, nor two categories of one vault; the
+  pre-signed refund claims its txid at record time and
+  refuses its own lock txid; `status()` flags
+  `chain_claim_conflicts`; booking paths refuse before any
+  POST and mint/burn/liquidate/fund refuse while any exist.
+  2 new Python tests (382 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

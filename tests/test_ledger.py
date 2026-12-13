@@ -143,7 +143,9 @@ def refund_evidence(vault, lock_txid=TXID, vout=1, locked=None,
                     locktime=NOW + 7 * 86_400, **overrides):
     locked = vault["required_lock_sats"] if locked is None else locked
     ev = {"kind": "refund", "locktime_unix": locktime,
-          "txid": "34" * 32, "lock_txid": lock_txid,
+          "txid": hashlib.sha256(
+              ("refund:" + vault["vault_id"]).encode()).hexdigest(),
+          "lock_txid": lock_txid,
           "lock_vout_index": vout,
           "vault_address": vault.get("vault_address")
           or BOUND_VAULT_ADDR,
@@ -1877,6 +1879,68 @@ class TestUtxoUniqueness(unittest.TestCase):
         self.assertEqual(led.state["synthetic_supply_cents"], 0)
 
 
+    def test_own_lock_or_refund_txid_cannot_book_as_release(self):
+        # Regression: the claim maps exempted the same vault and
+        # omitted the pre-signed refund, so the funding tx
+        # itself booked as the cooperative release -- RELEASED
+        # while the lock UTXO sat unspent, no flag firing. One
+        # tx is one event: not its own spend, not two spend
+        # categories.
+        led = L.Ledger()
+        vault = self._bound(led)
+        record_refund_for(led, vault)
+        refund_txid = vault["refund_evidence"]["txid"]
+        led.lock_verified(vault["vault_id"], self._lock_ev(vault),
+                          NOW)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault, secret=1))
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        pubkey, sig = _sign(1, digest)
+        led.burn(vault["vault_id"], pubkey, sig,
+                 (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                 mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                 mldsa_verifier=lambda *args: True)
+        with self.assertRaises(L.LedgerError):  # own lock tx
+            led.release(vault["vault_id"], TXID, NOW)
+        with self.assertRaises(L.LedgerError):  # own refund tx
+            led.release(vault["vault_id"], refund_txid, NOW)
+        self.assertEqual(vault["state"], "BURNED")  # unchanged
+        led.release(vault["vault_id"], "12" * 32, NOW)
+        self.assertEqual(vault["state"], "RELEASED")
+        self.assertEqual(led.status()["chain_claim_conflicts"], [])
+
+    def test_refund_txid_claimed_at_record_and_conflicts_flagged(self):
+        # The pre-signed refund claims its txid when recorded:
+        # it cannot be its own lock tx, a second vault cannot
+        # record the same refund tx, and no lock may reuse it.
+        # Pre-guard/hand-edited collisions flag in status() and
+        # refuse booking transitions.
+        led = L.Ledger()
+        a, b = self._bound(led), self._bound(led)
+        with self.assertRaises(L.LedgerError):  # spends itself
+            record_refund_for(led, a, txid=TXID)
+        record_refund_for(led, a)
+        with self.assertRaises(L.LedgerError):  # same refund tx
+            record_refund_for(
+                led, b, txid=a["refund_evidence"]["txid"])
+        with self.assertRaises(L.LedgerError):  # lock reuses it
+            led.lock(a["vault_id"],
+                     a["refund_evidence"]["txid"],
+                     a["required_lock_sats"], 1, NOW)
+        self.assertEqual(a["state"], "PROPOSED")  # unchanged
+        # Hand-edited: release booked on the lock tx, seizure
+        # booked on the release tx.
+        a["lock_txid"] = TXID
+        a["release_txid"] = TXID
+        a["seizure_txid"] = TXID
+        conflicts = led.status()["chain_claim_conflicts"]
+        self.assertIn(f"lock/release {TXID}", conflicts)
+        self.assertIn(f"spend {TXID}", conflicts)
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(led.state["insurance_fund_cents"], 0)
+
 
 class TestRefundGate(unittest.TestCase):
     """No recorded refund, no funding (research/sota-dlc.md R3).
@@ -1958,7 +2022,8 @@ class TestRefundGate(unittest.TestCase):
                 vault["vault_id"],
                 refund_evidence(vault, txid="56" * 32,
                                 locktime=NOW + 30 * 86_400), NOW)
-        self.assertEqual(vault["refund_evidence"]["txid"], "34" * 32)
+        self.assertEqual(vault["refund_evidence"]["txid"],
+                         refund_evidence(vault)["txid"])
 
     def test_mint_refuses_matured_refund_and_status_flags(self):
         led = L.Ledger()
@@ -2158,7 +2223,9 @@ class TestSeizureBooking(unittest.TestCase):
         with self.assertRaises(L.LedgerError):
             led.seizure_verified(
                 vault["vault_id"],
-                self._evidence(vault, txid="34" * 32), NOW)
+                self._evidence(
+                    vault,
+                    txid=vault["refund_evidence"]["txid"]), NOW)
         self.assertNotIn("seizure_txid", vault)
 
     def _broadcast_evidence(self, vault, **overrides):
@@ -2210,7 +2277,9 @@ class TestSeizureBooking(unittest.TestCase):
         led = L.Ledger()
         vault = self._liquidated(led)
         for bad in (
-                self._broadcast_evidence(vault, txid="34" * 32),
+                self._broadcast_evidence(
+                    vault,
+                    txid=vault["refund_evidence"]["txid"]),
                 self._broadcast_evidence(
                     vault, signature_verified=False),
                 self._broadcast_evidence(
