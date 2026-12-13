@@ -471,7 +471,10 @@ here touches a chain.
   `mint_lock_unspent_unchecked_vaults`,
   `burn_lock_unspent_unchecked_vaults` and
   `liquidation_lock_unspent_unchecked_vaults` must likewise be
-  empty: a chain-funded vault with no recorded refund, a
+  empty, as must `negative_accounting_fields` and
+  `accounting_mismatch_fields` (books that are negative or do
+  not re-derive from the vault records): a chain-funded vault
+  with no recorded refund, a
   refund that has matured on an unreleased vault, or a mint,
   burn or liquidation whose lock UTXO was never re-checked
   unspent at that transition, is not WP5 evidence either.

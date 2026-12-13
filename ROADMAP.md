@@ -1031,6 +1031,18 @@
   not prove the clock -- Phase 2 needs a trusted clock /
   chain-time anchor. 3 new Python tests (329 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+  Accounting conservation DONE 13 Dec 2026: premise check --
+  the books were audited for integer type but not sign or
+  conservation, so a negative insurance fund passed
+  `status()` clean and liquidation booked a negative draw
+  (haircut inflated by the deficit, fund "repaid" by the
+  sign flip; reproduced). Mint/burn/liquidate refuse to
+  book on non-integer or negative accounting fields, and
+  `status()` flags `negative_accounting_fields` /
+  `accounting_mismatch_fields` (supply vs MINTED vaults net
+  of mint fee, draws/haircuts vs liquidation records, fee
+  split vs fees collected). 4 new Python tests (333 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

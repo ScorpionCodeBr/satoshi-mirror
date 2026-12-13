@@ -322,6 +322,27 @@ MIN_VAULT_LOCK_SATS = 330
 # into u64, so the two implementations could disagree on the
 # lock amount itself. Mirrors terms.rs::MAX_VAULT_LOCK_SATS.
 MAX_VAULT_LOCK_SATS = 21_000_000 * SATS_PER_BTC
+# The ledger's own books, in cents. Every transition that moves
+# supply, fees or the insurance fund assumes these are
+# non-negative integers and that they conserve against the vault
+# records (supply = minted vaults net of mint fee, draws/haircuts
+# = the liquidation records, fee split = fees collected). Until
+# 2026-12-13 only the integer half was audited: a negative
+# insurance fund passed status() clean, and liquidation's
+# draw = min(gap, fund) then booked a NEGATIVE draw -- the
+# haircut inflated by the fund's deficit and the fund itself
+# "repaid" to zero by the sign flip. Mint/burn/liquidate now
+# refuse to book on corrupt books, and status() flags
+# negative_accounting_fields / accounting_mismatch_fields.
+ACCOUNTING_FIELDS = (
+    "synthetic_supply_cents",
+    "fees_collected_cents",
+    "insurance_fees_cents",
+    "treasury_fees_cents",
+    "insurance_fund_cents",
+    "insurance_draws_cents",
+    "haircuts_cents",
+)
 
 STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
           "REFUNDED", "LIQUIDATED", "DEFAULTED")
@@ -1234,6 +1255,116 @@ class Ledger:
         self.state["treasury_fees_cents"] += treasury
         self.state["insurance_fund_cents"] += insurance
         return insurance, treasury
+
+    def _accounting_audit(self):
+        """(negative_fields, mismatch_fields) for the books.
+
+        Conservation identities the transitions maintain by
+        construction, re-derived from the vault records so a
+        hand-edited or pre-guard state file cannot pass as WP5
+        evidence: supply is exactly the MINTED vaults' value net
+        of the mint fee (burn/liquidate remove the same amount
+        mint added); total draws/haircuts are exactly the
+        liquidation records'; the fee split sums to fees
+        collected -- with one legacy exception, a pre-split file
+        whose split fields are both zero while fees were
+        collected unsplit is not flagged for that alone, but a
+        split that over- or under-counts once either half is
+        non-zero is. The fund balance itself has no identity
+        here: seeding is operator input, not derivable from the
+        vaults. Defensive by design -- corrupt records flag a
+        mismatch instead of crashing the audit.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        negative = sorted(
+            field for field in ACCOUNTING_FIELDS
+            if sane_int(self.state.get(field))
+            and self.state[field] < 0)
+        mismatch = set()
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return negative, sorted(ACCOUNTING_FIELDS)
+        expected_supply = 0
+        expected_draws = 0
+        expected_haircuts = 0
+        for vault in vaults.values():
+            if not isinstance(vault, dict):
+                mismatch.update(("synthetic_supply_cents",
+                                 "insurance_draws_cents",
+                                 "haircuts_cents"))
+                continue
+            if vault.get("state") == "MINTED":
+                minted = vault.get("minted_value_usd_cents")
+                if not sane_int(minted) or minted < 0:
+                    mismatch.add("synthetic_supply_cents")
+                else:
+                    fee = fee_cents(minted, MINT_FEE_BPS)
+                    recorded_fee = vault.get("mint_fee_cents")
+                    if recorded_fee is not None \
+                            and recorded_fee != fee:
+                        mismatch.add("synthetic_supply_cents")
+                    expected_supply += minted - fee
+            liquidation = vault.get("liquidation")
+            if liquidation is not None:
+                if not isinstance(liquidation, dict):
+                    mismatch.update(("insurance_draws_cents",
+                                     "haircuts_cents"))
+                else:
+                    for field, key in (
+                            ("insurance_draws_cents",
+                             "fund_draw_cents"),
+                            ("haircuts_cents", "haircut_cents")):
+                        value = liquidation.get(key)
+                        if not sane_int(value) or value < 0:
+                            mismatch.add(field)
+                        elif field == "insurance_draws_cents":
+                            expected_draws += value
+                        else:
+                            expected_haircuts += value
+            elif vault.get("state") in ("LIQUIDATED", "DEFAULTED"):
+                mismatch.update(("insurance_draws_cents",
+                                 "haircuts_cents"))
+        for field, expected in (
+                ("synthetic_supply_cents", expected_supply),
+                ("insurance_draws_cents", expected_draws),
+                ("haircuts_cents", expected_haircuts)):
+            if self.state.get(field) != expected:
+                mismatch.add(field)
+        fees = self.state.get("fees_collected_cents")
+        insurance_fees = self.state.get("insurance_fees_cents")
+        treasury_fees = self.state.get("treasury_fees_cents")
+        if all(sane_int(v) for v in
+               (fees, insurance_fees, treasury_fees)) \
+                and (insurance_fees or treasury_fees) \
+                and insurance_fees + treasury_fees != fees:
+            mismatch.add("fees_collected_cents")
+        return negative, sorted(mismatch)
+
+    def _require_sane_books(self, action):
+        """Refuse to book ``action`` on corrupt accounting state.
+
+        The draw math (draw = min(gap, fund)) and the supply
+        arithmetic assume non-negative integer books; a negative
+        fund books a negative draw and inflates the haircut by
+        exactly the deficit, and a fractional one books
+        fractional cents into the draw. Corrupt books are fixed
+        visibly in the state file, never booked over.
+        """
+        corrupt = sorted(
+            field for field in ACCOUNTING_FIELDS
+            if isinstance(self.state.get(field), bool)
+            or not isinstance(self.state.get(field), int)
+            or self.state[field] < 0)
+        if corrupt:
+            raise LedgerError(
+                f"accounting field(s) {corrupt} are not "
+                f"non-negative integers; refusing to {action} "
+                "on corrupt books (the draw/supply arithmetic "
+                "assumes sane books -- fix the state file "
+                "visibly first)")
 
     @classmethod
     def load(cls, path):
@@ -2196,6 +2327,7 @@ class Ledger:
         vault = self._vault(vault_id)
         if vault["state"] != "LOCKED":
             raise LedgerError(f"vault is {vault['state']}, need LOCKED to mint")
+        self._require_sane_books("mint")
         oracle_pubkey = self._require_pinned_oracle(
             pinned_oracle_pubkey_hex, "mint")
         refund = vault.get("refund_evidence")
@@ -2335,6 +2467,7 @@ class Ledger:
         vault = self._vault(vault_id)
         if vault["state"] != "MINTED":
             raise LedgerError(f"vault is {vault['state']}, need MINTED to burn")
+        self._require_sane_books("burn")
         self._require_lock_unspent(
             vault, lock_unspent_evidence, require_lock_unspent,
             "burn")
@@ -3077,6 +3210,7 @@ class Ledger:
         if vault["state"] != "MINTED":
             raise LedgerError(
                 f"vault is {vault['state']}, need MINTED to liquidate")
+        self._require_sane_books("liquidate")
         oracle_pubkey = self._require_pinned_oracle(
             pinned_oracle_pubkey_hex, "liquidate")
         self._require_lock_unspent(
@@ -3262,6 +3396,9 @@ class Ledger:
                 out_of_order_log_vaults.add(vid)
             if latest is None or at > latest:
                 latest_log_at_by_vault[vid] = at
+
+        negative_accounting_fields, accounting_mismatch_fields = \
+            self._accounting_audit()
 
         return {
             "vaults": {vid: v["state"]
@@ -3573,16 +3710,21 @@ class Ledger:
             # list means the books themselves are corrupt and no
             # figure derived from them is WP5 evidence.
             "non_integer_accounting_fields": sorted(
-                field for field in (
-                    "synthetic_supply_cents",
-                    "fees_collected_cents",
-                    "insurance_fees_cents",
-                    "treasury_fees_cents",
-                    "insurance_fund_cents",
-                    "insurance_draws_cents",
-                    "haircuts_cents")
+                field for field in ACCOUNTING_FIELDS
                 if isinstance(self.state.get(field), bool)
                 or not isinstance(self.state.get(field), int)),
+            # Conservation audit (see _accounting_audit): negative
+            # books, and books that do not re-derive from the
+            # vault records. Until 2026-12-13 a negative
+            # insurance fund passed clean and liquidation booked
+            # a negative draw against it; a supply figure no
+            # vault backs likewise reported a 5% target against
+            # itself. Non-empty on either means no figure in
+            # this status is WP5 evidence.
+            "negative_accounting_fields":
+                negative_accounting_fields,
+            "accounting_mismatch_fields":
+                accounting_mismatch_fields,
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix

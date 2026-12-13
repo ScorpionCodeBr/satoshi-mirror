@@ -2780,5 +2780,83 @@ class TestMonotonicVaultTime(unittest.TestCase):
             [vault["vault_id"]])
 
 
+class TestAccountingConservation(unittest.TestCase):
+    """Negative / non-conserving books: status flags them and
+    mint/burn/liquidate refuse to book on them. A negative
+    insurance fund used to pass status clean and liquidation
+    booked a negative draw (haircut inflated by the deficit,
+    fund "repaid" to zero by the sign flip)."""
+
+    def test_negative_fund_liquidation_refused_state_unchanged(self):
+        led, vault = minted_ledger(1_000_000, 20_000)
+        led.state["insurance_fund_cents"] = -50_000
+        st = led.status(NOW)
+        self.assertEqual(st["negative_accounting_fields"],
+                         ["insurance_fund_cents"])
+        self.assertEqual(st["non_integer_accounting_fields"], [])
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(
+                vault["vault_id"],
+                signed_attestation("BTCUSD", BTC_CENTS // 2,
+                                   observed=NOW),
+                signed_attestation("mSPY", SPY_CENTS * 110 // 100,
+                                   observed=NOW),
+                ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertNotIn("liquidation", vault)
+        self.assertEqual(led.state["insurance_fund_cents"], -50_000)
+        self.assertEqual(led.state["insurance_draws_cents"], 0)
+        self.assertEqual(led.state["haircuts_cents"], 0)
+
+    def test_corrupt_books_refuse_mint_and_burn(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1000, BTC_CENTS, NOW,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        led.state["synthetic_supply_cents"] = -1
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        led.state["synthetic_supply_cents"] = 0
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        led.state["fees_collected_cents"] = 0.5
+        with self.assertRaises(L.LedgerError):
+            led.burn(vault["vault_id"], "x", "x", "x", NOW)
+        self.assertEqual(vault["state"], "MINTED")
+
+    def test_status_flags_supply_no_vault_backs(self):
+        led, vault = minted_ledger()
+        st = led.status(NOW)
+        self.assertEqual(st["negative_accounting_fields"], [])
+        self.assertEqual(st["accounting_mismatch_fields"], [])
+        led.state["synthetic_supply_cents"] = 999_999
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"],
+            ["synthetic_supply_cents"])
+
+    def test_status_flags_draw_haircut_and_fee_mismatch(self):
+        led, vault = minted_ledger(1_000_000, 20_000)
+        led.fund_insurance(49_950, NOW)
+        led.liquidate(
+            vault["vault_id"],
+            signed_attestation("BTCUSD", BTC_CENTS // 2,
+                               observed=NOW),
+            signed_attestation("mSPY", SPY_CENTS * 110 // 100,
+                               observed=NOW),
+            ORACLE_PUBKEY, NOW)
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"], [])
+        led.state["haircuts_cents"] += 1
+        led.state["treasury_fees_cents"] += 1
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"],
+            ["fees_collected_cents", "haircuts_cents"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1102,6 +1102,27 @@ prove the clock (Phase 2: trusted clock / chain-time
 anchor). 329 Python tests (+3), `simulate.py` exit 0. WP5
 remains blocked only on faucet coins.
 
+**Accounting conservation DONE 2026-12-13**: premise check --
+the integer-domain guard audited the books' type but not their
+sign or conservation, so a negative insurance fund passed
+`status()` clean and liquidation's `draw = min(gap, fund)`
+booked a negative draw: haircut inflated by the fund's
+deficit, fund "repaid" to zero by the sign flip (reproduced:
+fund -50,000 cents, draw -50,000, haircut 149,992 against a
+99,992 gap). Mint/burn/liquidate now refuse to book on
+non-integer or negative accounting fields
+(`_require_sane_books`, state unchanged), and `status()`
+flags `negative_accounting_fields` plus
+`accounting_mismatch_fields` -- supply re-derived from the
+MINTED vaults net of mint fee, draws/haircuts from the
+liquidation records, fee split against fees collected (a
+pre-split file with both split halves zero is not flagged
+for that alone). Honest limit: the fund balance has no
+conservation identity here, because seeding is operator
+input not derivable from the vaults. 333 Python tests (+4),
+`simulate.py` exit 0. WP5 remains blocked only on faucet
+coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5
