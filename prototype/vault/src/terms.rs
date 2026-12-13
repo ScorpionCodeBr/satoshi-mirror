@@ -89,16 +89,66 @@ pub fn max_survivable_drop_bps(cr_bps: u32, liq_bps: u32) -> u32 {
     ((num + (cr_bps as u128) / 2) / cr_bps as u128) as u32
 }
 
-/// The terms of one qBTC vault (PHASE1_PLAN.md WP2 step 1).
+/// Domain separator for the canonical vault-id encoding. The Python
+/// ledger (`prototype/ledger.py::derive_vault_id`) uses the identical
+/// bytes; a golden-vector test in each language pins the agreement,
+/// so one id names the Rust vault terms and the ledger row (WP5).
+pub const VAULT_ID_DOMAIN: &[u8] = b"SATOSHI-MIRROR/VAULT-ID/v1";
+/// Length of the per-vault uniqueness nonce, in bytes. Two otherwise
+/// identical proposals in the same second must not collide (and must
+/// never silently overwrite each other in the ledger), so the nonce
+/// is part of the terms, chosen by the proposer and recorded with
+/// the vault; 16 random bytes make accidental reuse negligible.
+pub const VAULT_NONCE_BYTES: usize = 16;
+
+/// Derive the canonical vault id:
+/// `sha256(domain || user_pubkey:33 || u8(asset_len) || asset ||
+/// minted_value_usd_cents:u64be || collateral_ratio_bps:u32be ||
+/// btc_price_usd_cents:u64be || lock_sats:u64be ||
+/// created_at_unix:u64be || nonce:16)`.
 ///
-/// `vault_id = sha256(user_pubkey || asset || minted_value ||
-/// created_at)` over the canonical byte encoding: 33-byte compressed
-/// user public key, asset symbol bytes, minted value in USD cents
-/// as big-endian u64, creation time as big-endian u64.
+/// Every term field is bound — the earlier encoding omitted the
+/// collateral ratio, BTC price and lock amount, so two economically
+/// different vaults could share an id — and the asset is
+/// length-prefixed so field boundaries cannot shift. The lock amount
+/// is derived from value/ratio/price, so binding it is redundant
+/// arithmetic but makes the id commit to the exact satoshis locked.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_vault_id(
+    user_pubkey: &[u8; 33],
+    asset: &str,
+    minted_value_usd_cents: u64,
+    collateral_ratio_bps: u32,
+    btc_price_usd_cents: u64,
+    lock_sats: u64,
+    created_at_unix: u64,
+    nonce: &[u8; VAULT_NONCE_BYTES],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(VAULT_ID_DOMAIN);
+    hasher.update(user_pubkey);
+    hasher.update([asset.len() as u8]);
+    hasher.update(asset.as_bytes());
+    hasher.update(minted_value_usd_cents.to_be_bytes());
+    hasher.update(collateral_ratio_bps.to_be_bytes());
+    hasher.update(btc_price_usd_cents.to_be_bytes());
+    hasher.update(lock_sats.to_be_bytes());
+    hasher.update(created_at_unix.to_be_bytes());
+    hasher.update(nonce);
+    hasher.finalize().into()
+}
+
+/// The terms of one qBTC vault (PHASE1_PLAN.md WP2 step 1).
+/// `vault_id` is [`derive_vault_id`] over every field below plus
+/// the owner key and nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultTerms {
-    /// Deterministic vault identifier (see above).
+    /// Deterministic vault identifier (see [`derive_vault_id`]).
     pub vault_id: [u8; 32],
+    /// Owner's 33-byte compressed public key.
+    pub user_pubkey: [u8; 33],
+    /// Per-vault uniqueness nonce (see [`VAULT_NONCE_BYTES`]).
+    pub nonce: [u8; VAULT_NONCE_BYTES],
     /// Mirrored asset, e.g. "mSPY" or "mAAPL".
     pub asset: String,
     /// Synthetic value minted, in USD cents.
@@ -116,7 +166,9 @@ pub struct VaultTerms {
 impl VaultTerms {
     /// Build terms, validating the inputs and deriving `vault_id`
     /// and `lock_sats`. `user_pubkey_hex` must be a 33-byte
-    /// compressed public key as 66 hex characters.
+    /// compressed public key as 66 hex characters; `nonce_hex` the
+    /// 16-byte uniqueness nonce as 32 hex characters.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         asset: &str,
         minted_value_usd_cents: u64,
@@ -124,9 +176,10 @@ impl VaultTerms {
         btc_price_usd_cents: u64,
         created_at_unix: u64,
         user_pubkey_hex: &str,
+        nonce_hex: &str,
     ) -> Result<Self, String> {
-        if asset.is_empty() {
-            return Err("asset must not be empty".to_string());
+        if asset.is_empty() || asset.len() > u8::MAX as usize {
+            return Err("asset must be 1..=255 bytes".to_string());
         }
         if minted_value_usd_cents == 0 {
             return Err("minted value must be positive".to_string());
@@ -134,32 +187,58 @@ impl VaultTerms {
         if btc_price_usd_cents == 0 {
             return Err("BTC price must be positive".to_string());
         }
-        if collateral_ratio_bps <= LIQUIDATION_CR_BPS {
+        // The Class A target is a floor, not a suggestion: both
+        // Phase 1 assets are Class A (WHITEPAPER.md section 3.4,
+        // 180% target / 150% line). Until 2026-12-12 any ratio
+        // above the line built valid terms, so a 151% vault
+        // locked 31,789 sats for the US$ 10 demo mint instead of
+        // 37,895 -- a 1-point buffer the class pricing never
+        // agreed to. Mirrors ledger.py::Ledger::propose; a
+        // higher ratio stays legal (the WP6 demo uses 200%).
+        if collateral_ratio_bps < CLASS_A_TARGET_CR_BPS {
             return Err(format!(
-                "collateral ratio {collateral_ratio_bps} bps must exceed the liquidation line {LIQUIDATION_CR_BPS} bps"
+                "collateral ratio {collateral_ratio_bps} bps is below the Class A target {CLASS_A_TARGET_CR_BPS} bps (WHITEPAPER.md section 3.4); Phase 1 assets are Class A and the buffer is not negotiable at propose time"
             ));
         }
-        let pubkey =
+        let pubkey_bytes =
             hex::decode(user_pubkey_hex).map_err(|e| format!("user pubkey is not hex: {e}"))?;
-        if pubkey.len() != 33 {
+        if pubkey_bytes.len() != 33 || !matches!(pubkey_bytes[0], 0x02 | 0x03) {
             return Err(format!(
-                "user pubkey must be 33 compressed bytes, got {}",
-                pubkey.len()
+                "user pubkey must be 33 compressed bytes (02/03 prefix), got {} bytes",
+                pubkey_bytes.len()
             ));
         }
+        let mut user_pubkey = [0u8; 33];
+        user_pubkey.copy_from_slice(&pubkey_bytes);
+        let nonce_bytes =
+            hex::decode(nonce_hex).map_err(|e| format!("vault nonce is not hex: {e}"))?;
+        if nonce_bytes.len() != VAULT_NONCE_BYTES {
+            return Err(format!(
+                "vault nonce must be {VAULT_NONCE_BYTES} bytes, got {}",
+                nonce_bytes.len()
+            ));
+        }
+        let mut nonce = [0u8; VAULT_NONCE_BYTES];
+        nonce.copy_from_slice(&nonce_bytes);
         let lock = lock_sats(
             minted_value_usd_cents,
             collateral_ratio_bps,
             btc_price_usd_cents,
         );
-        let mut hasher = Sha256::new();
-        hasher.update(pubkey);
-        hasher.update(asset.as_bytes());
-        hasher.update(minted_value_usd_cents.to_be_bytes());
-        hasher.update(created_at_unix.to_be_bytes());
-        let vault_id: [u8; 32] = hasher.finalize().into();
+        let vault_id = derive_vault_id(
+            &user_pubkey,
+            asset,
+            minted_value_usd_cents,
+            collateral_ratio_bps,
+            btc_price_usd_cents,
+            lock,
+            created_at_unix,
+            &nonce,
+        );
         Ok(Self {
             vault_id,
+            user_pubkey,
+            nonce,
             asset: asset.to_string(),
             minted_value_usd_cents,
             collateral_ratio_bps,
@@ -197,6 +276,8 @@ mod tests {
     // A fixed compressed test public key (generator point).
     const TEST_PUBKEY_HEX: &str =
         "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    // Fixed test nonce 00 01 .. 0f (golden vault-id vector below).
+    const TEST_NONCE_HEX: &str = "000102030405060708090a0b0c0d0e0f";
 
     #[test]
     fn canonical_mint_locks_37894737_sats() {
@@ -254,6 +335,7 @@ mod tests {
             BTC_USD_CENTS,
             1_766_000_000,
             TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX,
         )
         .expect("valid terms");
         assert_eq!(terms.lock_sats, 37_895);
@@ -268,6 +350,7 @@ mod tests {
             BTC_USD_CENTS,
             1_766_000_000,
             TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX,
         )
         .expect("valid terms");
         assert_eq!(terms.vault_id, same.vault_id);
@@ -278,21 +361,177 @@ mod tests {
             BTC_USD_CENTS,
             1_766_000_000,
             TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX,
         )
         .expect("valid terms");
         assert_ne!(terms.vault_id, other.vault_id);
+        // Golden vector: the Python ledger's derive_vault_id pins
+        // the identical hex for these exact terms (demo mint,
+        // generator pubkey, nonce 00..0f), so the two languages
+        // cannot drift apart silently.
+        assert_eq!(
+            hex::encode(terms.vault_id),
+            "64e16ceac59e5875e4301afe90b3846f01747c62187636dfe7917bd7b8e16e1f"
+        );
+    }
+
+    #[test]
+    fn vault_id_binds_every_term_and_the_nonce() {
+        let base = VaultTerms::new(
+            "mSPY",
+            1_000,
+            18_000,
+            BTC_USD_CENTS,
+            1_766_000_000,
+            TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX,
+        )
+        .expect("valid terms");
+        // One field changed at a time — including the collateral
+        // ratio and BTC price the old encoding omitted, and the
+        // nonce that keeps identical same-second proposals distinct.
+        let variants = [
+            VaultTerms::new(
+                "mSPY",
+                1_000,
+                20_000,
+                BTC_USD_CENTS,
+                1_766_000_000,
+                TEST_PUBKEY_HEX,
+                TEST_NONCE_HEX,
+            ),
+            VaultTerms::new(
+                "mSPY",
+                1_000,
+                18_000,
+                4_800_000,
+                1_766_000_000,
+                TEST_PUBKEY_HEX,
+                TEST_NONCE_HEX,
+            ),
+            VaultTerms::new(
+                "mSPY",
+                1_000,
+                18_000,
+                BTC_USD_CENTS,
+                1_766_000_000,
+                TEST_PUBKEY_HEX,
+                "0f0e0d0c0b0a09080706050403020100",
+            ),
+            // Same x-coordinate, odd-y owner key: a different owner.
+            VaultTerms::new(
+                "mSPY",
+                1_000,
+                18_000,
+                BTC_USD_CENTS,
+                1_766_000_000,
+                "0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                TEST_NONCE_HEX,
+            ),
+        ];
+        for variant in variants {
+            let variant = variant.expect("valid variant terms");
+            assert_ne!(variant.vault_id, base.vault_id);
+        }
+        // Malformed nonce / non-compressed-prefix key are refused.
+        assert!(VaultTerms::new(
+            "mSPY",
+            1_000,
+            18_000,
+            BTC_USD_CENTS,
+            0,
+            TEST_PUBKEY_HEX,
+            "00"
+        )
+        .is_err());
+        assert!(VaultTerms::new(
+            "mSPY",
+            1_000,
+            18_000,
+            BTC_USD_CENTS,
+            0,
+            "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            TEST_NONCE_HEX
+        )
+        .is_err());
     }
 
     #[test]
     fn vault_terms_reject_bad_inputs() {
-        assert!(VaultTerms::new("", 1_000, 18_000, BTC_USD_CENTS, 0, TEST_PUBKEY_HEX).is_err());
-        assert!(VaultTerms::new("mSPY", 0, 18_000, BTC_USD_CENTS, 0, TEST_PUBKEY_HEX).is_err());
-        assert!(VaultTerms::new("mSPY", 1_000, 18_000, 0, 0, TEST_PUBKEY_HEX).is_err());
+        assert!(VaultTerms::new(
+            "",
+            1_000,
+            18_000,
+            BTC_USD_CENTS,
+            0,
+            TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX
+        )
+        .is_err());
+        assert!(VaultTerms::new(
+            "mSPY",
+            0,
+            18_000,
+            BTC_USD_CENTS,
+            0,
+            TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX
+        )
+        .is_err());
+        assert!(
+            VaultTerms::new("mSPY", 1_000, 18_000, 0, 0, TEST_PUBKEY_HEX, TEST_NONCE_HEX).is_err()
+        );
         // At the liquidation line: no buffer, rejected.
-        assert!(VaultTerms::new("mSPY", 1_000, 15_000, BTC_USD_CENTS, 0, TEST_PUBKEY_HEX).is_err());
+        assert!(VaultTerms::new(
+            "mSPY",
+            1_000,
+            15_000,
+            BTC_USD_CENTS,
+            0,
+            TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX
+        )
+        .is_err());
+        // Above the line but below the Class A target: the
+        // 180% target is a floor (a 151% vault would lock
+        // 31,789 sats for the demo mint instead of 37,895).
+        for cr in [15_100, 17_999] {
+            assert!(VaultTerms::new(
+                "mSPY",
+                1_000,
+                cr,
+                BTC_USD_CENTS,
+                0,
+                TEST_PUBKEY_HEX,
+                TEST_NONCE_HEX
+            )
+            .is_err());
+        }
+        // At the target and above it (WP6 uses 200%) is fine.
+        for cr in [CLASS_A_TARGET_CR_BPS, 20_000] {
+            assert!(VaultTerms::new(
+                "mSPY",
+                1_000,
+                cr,
+                BTC_USD_CENTS,
+                0,
+                TEST_PUBKEY_HEX,
+                TEST_NONCE_HEX
+            )
+            .is_ok());
+        }
         // Uncompressed (65-byte) key rejected.
         let uncompressed = "04".to_string()
             + &"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".repeat(2);
-        assert!(VaultTerms::new("mSPY", 1_000, 18_000, BTC_USD_CENTS, 0, &uncompressed).is_err());
+        assert!(VaultTerms::new(
+            "mSPY",
+            1_000,
+            18_000,
+            BTC_USD_CENTS,
+            0,
+            &uncompressed,
+            TEST_NONCE_HEX
+        )
+        .is_err());
     }
 }

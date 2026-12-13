@@ -1,0 +1,4041 @@
+#!/usr/bin/env python3
+"""Satoshi Mirror Phase 1 local ledger + CLI (PHASE1_PLAN.md WP4, slice 1).
+
+Accounting only: this module never holds BTC, never broadcasts, and
+never touches mainnet. It drives one vault through exactly the
+lifecycle states
+
+    PROPOSED -> LOCKED -> MINTED -> BURNED -> RELEASED
+                              |
+                              +-> LIQUIDATED   (collateral covers the debt)
+                              +-> DEFAULTED    (gap remains after the fund)
+
+and refuses every other transition. All money math is integer
+satoshis / USD cents / basis points, round-half-up, matching
+``prototype/vault/src/terms.rs`` and ``simulate.py`` section (i)
+within 1 satoshi (demo mint US$ 10 at Class A 180%, BTC US$ 47,500:
+lock 37,895 sats).
+
+What is verified here, and what is not (stated plainly):
+
+- Oracle attestations ARE verified before mint/liquidate: the
+  canonical JSON is byte-identical to ``oracle.rs``
+  (``satoshi-mirror/oracle-attestation/v1``), its SHA-256 is checked
+  against a BIP 340 Schnorr signature under a pinned oracle key
+  (pure-Python verifier below, pinned against BIP 340 test vector 0),
+  and freshness / dispersion gates mirror ``verify_attestation``.
+  Acceptance is also monotonic per asset: mint/liquidate refuse a
+  print older than one this ledger already accepted, because a
+  freshness window (96h for an official close) otherwise lets the
+  operator select a favourable signed print from the past.
+  ``status()`` flags ``replayed_attestation_vaults`` in pre-guard
+  or hand-edited state.
+- The mint and burn authorisations' Schnorr halves ARE verified the
+  same way, over canonical messages binding vault id, asset, value
+  and lock/release amount, and the signer must be the vault's
+  recorded owner (a valid signature from any other key is refused).
+  Until 2026-12-11 only the burn was checked: ``pqc.rs`` claimed the
+  ledger refused a mint without a valid ML-DSA-65 signature, but
+  ``mint`` verified neither half, so anyone holding a fresh oracle
+  attestation could mint against someone else's locked vault.
+- One vault id names both implementations: ``derive_vault_id`` is
+  byte-identical to ``terms.rs::derive_vault_id`` (domain-separated,
+  every term field bound, 16-byte uniqueness nonce), pinned by a
+  golden-vector test in each language. A duplicate id is refused,
+  never overwritten.
+- The ML-DSA-65 half IS verified before a mint or burn is recorded
+  (WP4 slice 2b, mint half wired 2026-12-11): Python delegates to
+  the Rust ``mirror-mldsa`` binary (``prototype/mldsa.py``), which
+  wraps the ``pqc.rs`` verifier pinned against the Wycheproof
+  vector. No binary, no pinned ML-DSA-65 pubkey, or a signature that
+  does not verify over the canonical digest (mint: every term
+  field; burn: vault id + release amount; both byte-identical to
+  ``pqc.rs``) means the transition is refused, state unchanged —
+  the ledger never records ``mldsa_verified: false``. Still
+  off-chain: no L1 spend can check ML-DSA-65 yet. The verifying
+  key is bound to the vault at propose time (SHA-256 fingerprint
+  recorded on the vault; the CLI requires the key file at
+  ``propose``): until 2026-12-12 the "pinned" ML-DSA-65 key was
+  supplied per mint/burn call, so any fresh keypair could sign
+  and pin itself -- the post-quantum half added nothing over the
+  Schnorr half it exists to outlive. Mint/burn now refuse any
+  key whose fingerprint is not the recorded one, the CLI refuses
+  vaults with no recorded pin, and ``status()`` flags
+  ``mldsa_unpinned_vaults`` / ``mldsa_key_mismatch_vaults``.
+- Lock confirmation can now be chain-checked (WP4 slice 2):
+  ``lock_verified`` / CLI ``lock-chain`` verify the lock transaction
+  through the public Signet API while the shared node is unsynced
+  (``prototype/signet.py`` — confirmations derived from the tip,
+  exactly one vault UTXO, value and script type checked, mainnet
+  addresses refused). The plain ``lock`` command still records
+  caller-supplied confirmations for offline use, and the record
+  distinguishes the two (``lock_evidence`` present only when
+  chain-checked). A public API is a trusted third party; the
+  evidence says so (``source: mempool.space-signet``). Fetched
+  evidence must carry both the locally verified Merkle proof
+  and the raw-content binding (the JSON fields matched against
+  the parsed raw transaction, whose recomputed txid is the
+  one the proof folds — until 2026-12-13 the proof bound the
+  txid while the contents were trusted, so fabricated JSON
+  under a genuine txid minted against backing that never
+  existed); ``status()`` flags
+  ``unproven_chain_evidence_vaults`` for evidence lacking
+  either (``--tx-json`` fixtures, pre-guard records).
+- Release can now be chain-checked the same way (WP4 slice 2c):
+  ``release_verified`` / CLI ``release-chain`` verify the release
+  transaction spends this vault's lock UTXO in the exact 1-in/1-out
+  shape, pays the user's Signet address, and decomposes exactly
+  (paid + capped on-chain fee = nominal release); the ledger then
+  books the amount actually paid, with the redeem/miner fee split
+  in the evidence. It requires chain-checked lock evidence (the
+  vout index and vault address live there) and refuses otherwise.
+  The plain ``release`` command still records a caller-supplied
+  txid for offline use, distinguished by the absence of
+  ``release_evidence``.
+- The vault address is bound at propose time: ``propose`` records
+  the HP (operator) key alongside the owner's and derives the
+  expected funding address itself (BIP 327 MuSig2 key aggregation +
+  BIP 341 TapTweak + bech32m, pure Python below, pinned against the
+  Rust ``mirror-vault address`` output for the secret-1/secret-2
+  test keys). ``lock_verified`` and ``record_lock_broadcast``
+  refuse evidence paying any other address, and refuse vaults
+  proposed without an HP key (pre-binding records) outright.
+  Until 2026-12-11 the ledger never recorded the HP key, so
+  ``lock-chain`` accepted a confirmed payment of the right amount
+  to ANY ``tb1p...`` address -- including a single-signature
+  wallet the user controls alone, with no 2-of-2 backing at all --
+  and minted against it exactly like a real vault lock. The two
+  party keys must also be distinct secrets: identical keys, and a
+  key paired with its negation (same x-coordinate, 02/03 prefix
+  flipped -- one secret holds both shares), are refused at
+  aggregation in both implementations, and ``status()`` flags
+  ``single_secret_party_key_vaults`` in pre-guard state.
+- The release destination is bound the same way: ``propose``
+  derives the owner's own Signet addresses from the recorded owner
+  key (P2WPKH, BIP 173, and P2TR, BIP 341/350) and
+  ``release_verified`` / ``record_release_broadcast`` -- and the
+  CLI, before any network call -- refuse a release paying any
+  other address. Until 2026-12-11 any ``tb1...`` address counted
+  as "the user was paid", including the HP's own wallet: the burn
+  authorisation binds the release amount, not its destination, so
+  a release diverted to the operator would have booked as a
+  successful round trip. The MuSig2 release signature does commit
+  to the destination the user co-signs, but the ledger is the
+  acceptance record and must check it independently.
+- The pre-signed timelocked refund is recorded and gated
+  (research/sota-dlc.md R3, second slice): ``record_refund`` /
+  CLI ``refund-record`` book the validated refund (full lock back
+  to a bound payout address, signature verified, locktime at
+  least 6h ahead) before funding, and ``record_lock_broadcast``
+  / ``lock_verified`` refuse a lock whose UTXO no recorded
+  refund spends -- the ledger will not fund a 2-of-2 vault with
+  no unilateral exit. The CLI checks the gate before the
+  broadcast POST, not after the coins have moved. Mint refuses
+  a chain-locked vault with no refund, or whose refund locktime
+  is less than 6h ahead at mint time -- the lead demanded at
+  recording must still hold at issuance, or supply is born
+  against collateral spendable by the user alone almost
+  immediately. ``status()`` flags
+  ``no_refund_vaults`` / ``refund_matured_open_vaults`` for
+  legacy or hand-edited state. Until 2026-12-12 the refund was
+  operator discipline only: nothing stopped funding without
+  one, and the bricked-collateral failure it exists to prevent
+  would have been discovered only when the operator stalled.
+- Refund settlement closes that loop (R3, third slice):
+  ``refund-broadcast`` sends the recorded refund only after its
+  locktime matures (every local refusal -- bound payout,
+  settleable state, exact recorded txid -- decided before the
+  POST), and ``refund-chain`` / ``refund_verified`` book its
+  confirmation as LOCKED -> REFUNDED, paying the full lock
+  minus the miner fee, supply untouched because nothing was
+  minted. Settlement accepts the recorded txid and no other
+  spend. A refund settling against a MINTED/BURNED vault is
+  refused as an incident, not booked as a clean close: the
+  collateral would leave while the synthetic is outstanding,
+  and the expiry-term policy that resolves that case is still
+  open (research/sota-dlc.md Q6). Until now a stalled pre-mint
+  vault stayed LOCKED in the ledger forever, even after the
+  user recovered the collateral on chain.
+- The lock is re-checked unspent at mint, burn and liquidate:
+  ``lock-chain`` proves the UTXO at booking time, but each
+  transition may come hours or days later, after a cooperative
+  spend, a matured refund, or a reorg erased the backing. The
+  operator CLI now fetches the output's spend status plus the
+  lock tx's confirmation status
+  (``signet.fetch_lock_unspent_evidence``, fail-closed on API
+  failure) at all three and refuses unless the UTXO is still
+  there, still unspent, and still in the block lock-chain
+  pinned; a lock that was never chain-checked cannot mint,
+  burn or liquidate through the CLI at all. The evidence is
+  recorded on the vault and ``status()`` flags chain-locked
+  transitions without it
+  (``mint_lock_unspent_unchecked_vaults`` /
+  ``burn_lock_unspent_unchecked_vaults`` /
+  ``liquidation_lock_unspent_unchecked_vaults``). Until
+  2026-12-12 supply could be issued against backing that had
+  already left, undetectably until the release failed to
+  confirm; until later that day burn still destroyed supply
+  (and charged the redeem fee) for a release that could never
+  confirm, and liquidation still sized its draw and haircut
+  against phantom collateral, understating the loss. A spent
+  lock at any of the three is refused as an incident, state
+  unchanged, never booked as a clean transition.
+- Release broadcast is built (WP4 slice 2d): ``release-broadcast``
+  parses the raw signed Taproot release locally (exact shape, lock
+  UTXO, user script, fee decomposition, witness signature verified
+  against the vault output key over the BIP 341 sighash) and only
+  then POSTs it to the Signet API; ``--dry-run`` validates without
+  sending. The ledger records the broadcast and stays BURNED —
+  only ``release-chain`` confirmation closes the vault, and it must
+  confirm the same txid that was broadcast. A real broadcast still
+  waits on faucet coins for a funded vault.
+
+Insurance fund: target 5% of synthetic supply (WHITEPAPER.md
+section 3.5 / simulate.py INSURANCE_TARGET). ``fund`` seeds it
+(accounting); liquidation draws it down before recording a haircut.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import sys
+import time
+
+try:
+    import mldsa as _mldsa
+    import signet as _signet
+except ImportError:  # pragma: no cover - package-style import
+    from prototype import mldsa as _mldsa
+    from prototype import signet as _signet
+
+SATS_PER_BTC = 100_000_000
+BPS_DENOM = 10_000
+MINT_FEE_BPS = 10
+REDEEM_FEE_BPS = 10
+CLASS_A_TARGET_CR_BPS = 18_000
+LIQUIDATION_CR_BPS = 15_000
+INSURANCE_TARGET_BPS = 500  # 5% of synthetic supply
+# WHITEPAPER.md fee table: mint/redeem fees split 50% insurance
+# fund / 50% protocol treasury-LPs. Until 2026-12-11 the ledger
+# collected 100% as generic fees and the fund was seeded only by
+# hand -- the adversarial review's "fund does not refill" finding.
+FEE_INSURANCE_SHARE_BPS = 5_000
+ML_DSA_65_SIGNATURE_BYTES = 3_309
+ML_DSA_65_PUBLIC_KEY_BYTES = 1_952
+ATTESTATION_SCHEMA = "satoshi-mirror/oracle-attestation/v1"
+VAULT_ID_DOMAIN = b"SATOSHI-MIRROR/VAULT-ID/v1"
+VAULT_NONCE_BYTES = 16
+PHASE1_ASSETS = ("mSPY", "mAAPL")
+MAX_CLOCK_SKEW_SECS = 60
+# Kind-aware freshness (mirrors oracle.rs::default_max_age_secs).
+# A flat max age cannot serve both price kinds: a 1-minute TWAP is
+# stale in minutes, while an official close is the settlement fix
+# until the next session's close supersedes it — a Friday close is
+# ~65.5h old at Monday's open and 96h old at Tuesday's close after
+# a Monday holiday. 96h is also the signer's expiry
+# (oracle_fetch.EXPIRY_SECS), so policy and expiry agree; a longer
+# holiday stretch (e.g. Thanksgiving Wednesday -> Monday, 120h)
+# fails both, deliberately: by then the fix is four sessions old
+# and minting must wait for a live quote. Phase 1 compromise,
+# stated plainly: ORACLE_SPEC.md section 3 wants execution
+# (mint/redeem/liquidation) on a 1-minute TWAP and the fix only
+# for settlement; Phase 1 has no TWAP feed yet, so the close is
+# the execution price too, and this window is what makes a
+# weekend WP5 run possible. The collateral leg gets no such
+# compromise: BTC trades 24/7 and has no official close, so a
+# BTCUSD official_close attestation is refused outright below.
+OFFICIAL_CLOSE_MAX_AGE_SECS = 96 * 3_600
+TWAP_GRACE_SECS = 300  # delivery grace after the TWAP window ends
+# ORACLE_SPEC.md section 3 defines exactly two TWAP windows: 60s
+# (liquid) and 300s (illiquid / after-hours / AMM). The cap matters
+# because the freshness budget is window + grace: without it, a
+# 30-day "TWAP" would be usable for 30 days, laundering a month-old
+# average into a fresh execution price. Mirrors oracle.rs.
+MAX_TWAP_WINDOW_SECS = 300
+# Dispersion cap (ORACLE_SPEC.md sections 2/5): a source more than
+# 1% from the median is discarded and oracle disagreement over 1%
+# halts minting. Both Phase 1 legs now publish measured dispersion
+# (two-venue BTCUSD TWAP, two-vendor equity close; the producer
+# emits nothing on >1% disagreement), but until 2026-12-12 the
+# consumer never enforced it: mint defaulted max_confidence_bps to
+# None (no cap), the CLI never passed one, and liquidate did not
+# accept one at all -- a correctly signed attestation with
+# confidence_bps 5000, or 0 (unknown / single source), minted and
+# liquidated exactly like a tight one. Publishing dispersion the
+# consumer ignores is the Pyth unchecked-confidence failure mode:
+# the price is trusted precisely when the oracle says not to.
+# Mint/liquidate now apply this cap by default on BOTH legs; a
+# caller may tighten it, never widen it.
+MAX_CONFIDENCE_BPS = 100
+PRICE_KINDS = ("official_close", "twap")
+# Phase 1 provenance (ORACLE_SPEC.md section 2): the only
+# (kind, source) pairs the producer can emit -- equities are the
+# Nasdaq official close corroborated against Yahoo, BTCUSD is
+# the Kraken + Coinbase TWAP. Until 2026-12-12 the consumer
+# checked neither field beyond slug shape, so a correctly signed
+# attestation from a single vendor ("nasdaq" / "kraken") with a
+# claimed confidence_bps of 1, or an equity "twap" from a
+# hand-typed source (no such Phase 1 feed exists), minted and
+# liquidated exactly like the two-source print. The dispersion
+# cap trusts the signer's claimed spread; the source slug is
+# the only provenance signal in the payload, so mint/liquidate
+# now require it to name the spec'd two-source path. This does
+# not stop a compromised signer lying in the slug -- nothing in
+# the payload can -- it stops every path that is not even
+# claiming the spec'd provenance, and makes the claim explicit
+# and auditable in the recorded attestation.
+PHASE1_ATTESTATION_PROVENANCE = {
+    "mSPY": ("official_close", "nasdaq-yahoo"),
+    "mAAPL": ("official_close", "nasdaq-yahoo"),
+    "BTCUSD": ("twap", "kraken-coinbase"),
+}
+# Pre-signed refund (research/sota-dlc.md R3): timestamp-form
+# locktime only (BIP 65), at least 6h ahead when recorded --
+# mirrors mirror-vault refund-sign, so a refund the CLI would
+# refuse to sign cannot be booked through the library either.
+# The same lead is re-checked at mint: recording-time lead alone
+# lets a vault mint a minute before the refund matures.
+MIN_TIMESTAMP_LOCKTIME = 500_000_000
+REFUND_MIN_LEAD_SECS = 6 * 3_600
+
+STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
+          "REFUNDED", "LIQUIDATED", "DEFAULTED")
+
+
+class LedgerError(Exception):
+    """Any refused transition or invalid input. State is unchanged."""
+
+
+# ---------------------------------------------------------------- math
+
+def _round_half_up(num, den):
+    return (num + den // 2) // den
+
+
+def lock_sats(minted_value_usd_cents, cr_bps, btc_price_usd_cents):
+    """Sats to lock; mirrors terms.rs::lock_sats exactly."""
+    if btc_price_usd_cents <= 0:
+        raise LedgerError("BTC price must be positive")
+    num = minted_value_usd_cents * cr_bps * SATS_PER_BTC
+    den = BPS_DENOM * btc_price_usd_cents
+    return _round_half_up(num, den)
+
+
+def release_sats(locked_sats, redeem_fee_bps=REDEEM_FEE_BPS):
+    """Sats released on burn; mirrors terms.rs::release_sats."""
+    if not 0 <= redeem_fee_bps < BPS_DENOM:
+        raise LedgerError("redeem fee must be below 100%")
+    return _round_half_up(locked_sats * (BPS_DENOM - redeem_fee_bps),
+                          BPS_DENOM)
+
+
+def fee_cents(value_usd_cents, fee_bps):
+    return _round_half_up(value_usd_cents * fee_bps, BPS_DENOM)
+
+
+def split_fee(fee):
+    """(insurance, treasury) for a mint/redeem fee, WHITEPAPER.md
+    fee table. An odd cent goes to the insurance fund: the fund is
+    the solvency backstop, the treasury can wait a cent."""
+    insurance = _round_half_up(fee * FEE_INSURANCE_SHARE_BPS, BPS_DENOM)
+    return insurance, fee - insurance
+
+
+def collateral_value_cents(locked_sats, btc_price_usd_cents):
+    return _round_half_up(locked_sats * btc_price_usd_cents, SATS_PER_BTC)
+
+
+def cr_bps(collateral_cents, debt_cents):
+    if debt_cents <= 0:
+        raise LedgerError("debt must be positive")
+    return _round_half_up(collateral_cents * BPS_DENOM, debt_cents)
+
+
+def _at_or_below_liquidation_line(locked_sats, btc_price_usd_cents,
+                                  debt_cents_num, debt_cents_den=1):
+    """Exact liquidation-line test, no rounded bps in between.
+
+    The line is inclusive (WHITEPAPER.md sections 3.4/10.1,
+    simulate.py: "LIQ = at or below the liquidation line"): a
+    position sitting exactly on 150% is liquidated. Until
+    2026-12-12 the ledger compared the *rounded* ``cr_bps`` and
+    got the boundary backwards on both sides -- mint allowed
+    exactly 15,000 bps (born liquidatable) and liquidate refused
+    it. Rounding laundered the near-boundary too: collateral of
+    1,499.6 cents against 1,000 minted rounds to 1,500 cents /
+    15,000 bps, so a position already below the line minted and
+    could not be liquidated. Cross-multiplying the exact
+    rationals (collateral = locked_sats * price / SATS_PER_BTC
+    cents; debt = debt_cents_num / debt_cents_den cents, the
+    liquidation debt being minted * asset / mint price) decides
+    the boundary with no cent or bps rounding at all. The
+    recorded ``cr_bps`` stays a rounded display/accounting
+    figure; it no longer gates anything.
+    """
+    return (locked_sats * btc_price_usd_cents * debt_cents_den
+            * BPS_DENOM
+            <= LIQUIDATION_CR_BPS * debt_cents_num * SATS_PER_BTC)
+
+
+def derive_vault_id(user_pubkey_hex, asset, minted_value_usd_cents,
+                    collateral_ratio_bps, btc_price_usd_cents,
+                    lock_sats_amount, created_at_unix, nonce_hex):
+    """Canonical vault id; byte-identical to terms.rs::derive_vault_id.
+
+    sha256(domain || user_pubkey:33 || u8(asset_len) || asset ||
+    minted_value:u64be || collateral_ratio:u32be || btc_price:u64be ||
+    lock_sats:u64be || created_at:u64be || nonce:16). Every term is
+    bound (the old ledger/Rust encodings each omitted fields the
+    other had, so the same position had two ids), and the nonce
+    keeps identical same-second proposals distinct instead of
+    colliding in the ledger dict.
+    """
+    try:
+        pubkey = bytes.fromhex(user_pubkey_hex)
+        nonce = bytes.fromhex(nonce_hex)
+    except (TypeError, ValueError) as exc:
+        raise LedgerError(f"vault owner key / nonce is not hex: {exc}")
+    if len(pubkey) != 33 or pubkey[0] not in (0x02, 0x03):
+        raise LedgerError(
+            "user pubkey must be 33 compressed bytes (02/03 prefix), "
+            f"got {len(pubkey)} bytes")
+    if len(nonce) != VAULT_NONCE_BYTES:
+        raise LedgerError(
+            f"vault nonce must be {VAULT_NONCE_BYTES} bytes, "
+            f"got {len(nonce)}")
+    asset_bytes = asset.encode()
+    if not 1 <= len(asset_bytes) <= 255:
+        raise LedgerError("asset must be 1..=255 bytes")
+    preimage = (
+        VAULT_ID_DOMAIN + pubkey + bytes([len(asset_bytes)]) + asset_bytes
+        + minted_value_usd_cents.to_bytes(8, "big")
+        + collateral_ratio_bps.to_bytes(4, "big")
+        + btc_price_usd_cents.to_bytes(8, "big")
+        + lock_sats_amount.to_bytes(8, "big")
+        + created_at_unix.to_bytes(8, "big") + nonce)
+    return hashlib.sha256(preimage).hexdigest()
+
+
+# ------------------------------------------------- BIP 340 verification
+# Pure-Python verify-only implementation of BIP 340 (Schnorr over
+# secp256k1). Verification only: no secret keys ever enter this file.
+
+_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+      0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _tagged_hash(tag, msg):
+    tag_hash = hashlib.sha256(tag.encode()).digest()
+    return hashlib.sha256(tag_hash + tag_hash + msg).digest()
+
+
+def _lift_x(x):
+    if x >= _P:
+        return None
+    y_sq = (pow(x, 3, _P) + 7) % _P
+    y = pow(y_sq, (_P + 1) // 4, _P)
+    if pow(y, 2, _P) != y_sq:
+        return None
+    return (x, y if y % 2 == 0 else _P - y)
+
+
+def _point_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and y1 != y2:
+        return None
+    if p1 == p2:
+        slope = 3 * x1 * x1 * pow(2 * y1, _P - 2, _P) % _P
+    else:
+        slope = (y2 - y1) * pow(x2 - x1, _P - 2, _P) % _P
+    x3 = (slope * slope - x1 - x2) % _P
+    return (x3, (slope * (x1 - x3) - y1) % _P)
+
+
+def _point_mul(point, scalar):
+    result = None
+    addend = point
+    while scalar:
+        if scalar & 1:
+            result = _point_add(result, addend)
+        addend = _point_add(addend, addend)
+        scalar >>= 1
+    return result
+
+
+def bip340_verify(pubkey_xonly, signature, message):
+    """True iff `signature` (64 bytes) is a valid BIP 340 signature
+    of `message` under the x-only `pubkey_xonly` (32 bytes)."""
+    if len(pubkey_xonly) != 32 or len(signature) != 64:
+        return False
+    point = _lift_x(int.from_bytes(pubkey_xonly, "big"))
+    if point is None:
+        return False
+    r = int.from_bytes(signature[:32], "big")
+    s = int.from_bytes(signature[32:], "big")
+    if r >= _P or s >= _N:
+        return False
+    e = int.from_bytes(
+        _tagged_hash("BIP0340/challenge",
+                     signature[:32] + pubkey_xonly + message), "big") % _N
+    # R = s*G - e*P ; valid iff R is not infinity, has even y, x == r.
+    r_point = _point_add(_point_mul(_G, s),
+                         _point_mul(point, _N - e) if e else None)
+    return (r_point is not None and r_point[1] % 2 == 0
+            and r_point[0] == r)
+
+
+# ------------------------------------------- vault address derivation
+# BIP 327 MuSig2 key aggregation + BIP 341 key-path-only TapTweak +
+# BIP 350 bech32m, pure Python. This mirrors musig.rs/taproot.rs so
+# the ledger can derive the ONE address a vault's lock may pay from
+# the two recorded keys, instead of trusting an operator-supplied
+# address string. Pinned against `mirror-vault address` for the
+# secret-1/secret-2 test keys in tests/test_ledger.py.
+
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _parse_compressed_pubkey(pubkey_hex, label):
+    try:
+        raw = bytes.fromhex(pubkey_hex)
+    except (TypeError, ValueError) as exc:
+        raise LedgerError(f"{label} pubkey is not hex: {exc}")
+    if len(raw) != 33 or raw[0] not in (0x02, 0x03):
+        raise LedgerError(
+            f"{label} pubkey must be 33 compressed bytes "
+            f"(02/03 prefix), got {len(raw)} bytes")
+    x = int.from_bytes(raw[1:], "big")
+    point = _lift_x(x)
+    if point is None:
+        raise LedgerError(f"{label} pubkey is not a curve point")
+    # _lift_x returns the even-y root; flip for the 03 prefix.
+    if (point[1] % 2 == 1) != (raw[0] == 0x03):
+        point = (x, _P - point[1])
+    return raw, point
+
+
+def musig2_aggregate_xonly(pubkey_hexes):
+    """BIP 327 KeyAgg over compressed keys, x-only aggregate (bytes).
+
+    Keys are sorted by compressed serialization (BIP 327 sorting, as
+    in musig.rs); the second distinct key gets coefficient 1, every
+    other key a hash-derived coefficient -- that asymmetry is what
+    stops a rogue-key attack, so it is not optional detail.
+    """
+    parsed = [_parse_compressed_pubkey(pk, "vault party")
+              for pk in pubkey_hexes]
+    if len(parsed) < 2:
+        raise LedgerError("a vault needs at least two party keys")
+    parsed.sort(key=lambda item: item[0])
+    keys = [raw for raw, _ in parsed]
+    # Distinct means distinct x-coordinates, not just distinct
+    # compressed serializations: P and -P differ only in the 02/03
+    # prefix, and whoever knows the secret for P knows the negated
+    # secret for -P, so a user/HP pair sharing an x-coordinate is
+    # one secret holding both shares -- a 1-of-1 wallet wearing a
+    # 2-of-2 costume, spendable alone while supply is outstanding.
+    # Until 2026-12-12 only byte-identical keys were refused, so
+    # proposing the HP key as the negation of the user key derived
+    # a normal-looking vault address (reproduced in both this
+    # module and the Rust CLI).
+    if len({raw[1:] for raw in keys}) != len(keys):
+        raise LedgerError(
+            "vault party keys must be distinct keys with distinct "
+            "x-coordinates; the same key twice, or a key and its "
+            "negation (02/03 prefix flip), is one secret holding "
+            "both shares of a 2-of-2 vault")
+    list_hash = _tagged_hash("KeyAgg list", b"".join(keys))
+    second = next((k for k in keys[1:] if k != keys[0]), bytes(33))
+    aggregate = None
+    for raw, point in parsed:
+        if raw == second:
+            coeff = 1
+        else:
+            coeff = int.from_bytes(_tagged_hash(
+                "KeyAgg coefficient", list_hash + raw), "big") % _N
+            if coeff == 0:
+                raise LedgerError("MuSig2 coefficient is zero")
+        aggregate = _point_add(aggregate, _point_mul(point, coeff))
+    if aggregate is None:
+        raise LedgerError("MuSig2 aggregate is the point at infinity")
+    return aggregate[0].to_bytes(32, "big")
+
+
+def taproot_output_key(internal_xonly):
+    """BIP 341 key-path-only output key: internal + TapTweak*G."""
+    point = _lift_x(int.from_bytes(internal_xonly, "big"))
+    if point is None:
+        raise LedgerError("internal key is not a curve point")
+    tweak = int.from_bytes(
+        _tagged_hash("TapTweak", internal_xonly), "big")
+    if tweak >= _N:
+        raise LedgerError("TapTweak is not a valid scalar")
+    output = _point_add(point, _point_mul(_G, tweak))
+    if output is None:
+        raise LedgerError("Taproot output key is infinity")
+    return output[0].to_bytes(32, "big")
+
+
+def _bech32_signet(version, program):
+    """tb1... address for a witness program (BIP 173 v0 / BIP 350 v1+).
+
+    The checksum constant is the only difference: 1 for bech32
+    (v0), 0x2bc830a3 for bech32m (v1+). Mixing them up produces an
+    address every wallet rejects, so both are pinned by tests
+    against the BIP 173 / Rust ``mirror-vault`` outputs.
+    """
+    acc = bits = 0
+    data = [version]
+    for byte in program:
+        acc = (acc << 8) | byte
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            data.append((acc >> bits) & 31)
+    if bits:
+        data.append((acc << (5 - bits)) & 31)
+    hrp_expand = [ord(c) >> 5 for c in "tb"] + [0] + \
+        [ord(c) & 31 for c in "tb"]
+    const = 1 if version == 0 else 0x2BC830A3
+    polymod = _signet._bech32_polymod(
+        hrp_expand + data + [0] * 6) ^ const
+    checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
+    return "tb1" + "".join(
+        _BECH32_CHARSET[d] for d in data + checksum)
+
+
+def _bech32m_signet_p2tr(output_key):
+    """tb1p... address for a 32-byte witness-v1 program (BIP 350)."""
+    return _bech32_signet(1, output_key)
+
+
+# RIPEMD-160, pure Python fallback: hashlib only offers it when the
+# OpenSSL build ships the legacy provider, and an independent
+# builder without it must still derive the same payout address --
+# silently skipping the binding there would reopen the diversion
+# hole on exactly the machines nobody tested. Pinned against the
+# standard test vectors in tests/test_ledger.py.
+_RIPEMD160_R1 = (
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8,
+    3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12,
+    1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2,
+    4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13)
+_RIPEMD160_R2 = (
+    5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12,
+    6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2,
+    15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13,
+    8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14,
+    12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11)
+_RIPEMD160_S1 = (
+    11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8,
+    7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12,
+    11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5,
+    11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12,
+    9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11, 8, 5, 6)
+_RIPEMD160_S2 = (
+    8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6,
+    9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11,
+    9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5,
+    15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8,
+    8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13, 11, 11)
+
+
+def _ripemd160_pure(data):
+    def rol(x, n):
+        return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+    def f(j, x, y, z):
+        if j < 16:
+            return x ^ y ^ z
+        if j < 32:
+            return (x & y) | (~x & z)
+        if j < 48:
+            return (x | ~y) ^ z
+        if j < 64:
+            return (x & z) | (y & ~z)
+        return x ^ (y | ~z)
+
+    k1 = (0x00000000, 0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xA953FD4E)
+    k2 = (0x50A28BE6, 0x5C4DD124, 0x6D703EF3, 0x7A6D76E9, 0x00000000)
+    msg = bytearray(data)
+    bit_len = len(data) * 8
+    msg.append(0x80)
+    while len(msg) % 64 != 56:
+        msg.append(0)
+    msg += bit_len.to_bytes(8, "little")
+    h = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    for off in range(0, len(msg), 64):
+        words = [int.from_bytes(msg[off + 4 * i:off + 4 * i + 4],
+                                "little") for i in range(16)]
+        a1, b1, c1, d1, e1 = h
+        a2, b2, c2, d2, e2 = h
+        for j in range(80):
+            t = (rol((a1 + f(j, b1, c1, d1)
+                      + words[_RIPEMD160_R1[j]] + k1[j // 16])
+                     & 0xFFFFFFFF, _RIPEMD160_S1[j]) + e1) & 0xFFFFFFFF
+            a1, e1, d1, c1, b1 = e1, d1, rol(c1, 10), b1, t
+            t = (rol((a2 + f(79 - j, b2, c2, d2)
+                      + words[_RIPEMD160_R2[j]] + k2[j // 16])
+                     & 0xFFFFFFFF, _RIPEMD160_S2[j]) + e2) & 0xFFFFFFFF
+            a2, e2, d2, c2, b2 = e2, d2, rol(c2, 10), b2, t
+        h = [(h[1] + c1 + d2) & 0xFFFFFFFF,
+             (h[2] + d1 + e2) & 0xFFFFFFFF,
+             (h[3] + e1 + a2) & 0xFFFFFFFF,
+             (h[4] + a1 + b2) & 0xFFFFFFFF,
+             (h[0] + b1 + c2) & 0xFFFFFFFF]
+    return b"".join(x.to_bytes(4, "little") for x in h)
+
+
+def _hash160(data):
+    digest = hashlib.sha256(data).digest()
+    try:
+        return hashlib.new("ripemd160", digest).digest()
+    except (ValueError, TypeError):  # no legacy provider
+        return _ripemd160_pure(digest)
+
+
+def derive_user_payout_addresses(user_pubkey_hex):
+    """The only Signet addresses a release of this vault may pay.
+
+    Both are the owner's own key: P2WPKH over the compressed key
+    (what ``mirror-vault pubkey`` prints as the funding/payout
+    address, BIP 173) and P2TR over the x-only key with the
+    BIP 341 tweak. A release to any other address -- the HP's
+    wallet included -- is a diversion, not a payout, however exact
+    its amount and fee decomposition.
+    """
+    raw, _point = _parse_compressed_pubkey(user_pubkey_hex, "user")
+    return [_bech32_signet(0, _hash160(raw)),
+            _bech32m_signet_p2tr(taproot_output_key(raw[1:]))]
+
+
+def derive_vault_address(user_pubkey_hex, hp_pubkey_hex):
+    """The one Signet address this vault's lock may pay.
+
+    Returns aggregate / output key / address so the record shows
+    every step, not just the final string.
+    """
+    aggregate = musig2_aggregate_xonly(
+        [user_pubkey_hex, hp_pubkey_hex])
+    output = taproot_output_key(aggregate)
+    return {
+        "aggregate_pubkey": aggregate.hex(),
+        "taproot_output_key": output.hex(),
+        "vault_address": _bech32m_signet_p2tr(output),
+    }
+
+
+# ------------------------------------------------------- attestations
+
+def attestation_canonical_json(att):
+    """Byte-identical to oracle.rs::Attestation::canonical_json."""
+    return (
+        '{{"asset":"{asset}","confidence_bps":{confidence_bps},'
+        '"expires_at_unix":{expires_at_unix},"kind":"{kind}",'
+        '"observed_at_unix":{observed_at_unix},'
+        '"price_usd_cents":{price_usd_cents},"schema":"{schema}",'
+        '"source":"{source}","window_secs":{window_secs}}}'
+    ).format(schema=ATTESTATION_SCHEMA, **att)
+
+
+def default_max_age_secs(att):
+    """Kind-aware freshness policy; mirrors oracle.rs.
+
+    TWAP: the window itself plus a delivery grace — `observed_at`
+    is the window end, so a 1-minute TWAP (ORACLE_SPEC.md §3) is
+    usable for 6 minutes, a 5-minute TWAP for 10. Official close:
+    OFFICIAL_CLOSE_MAX_AGE_SECS (see the constant's comment).
+    """
+    if att["kind"] == "twap":
+        return att["window_secs"] + TWAP_GRACE_SECS
+    return OFFICIAL_CLOSE_MAX_AGE_SECS
+
+
+def _effective_confidence_cap(max_confidence_bps):
+    """Dispersion cap for mint/liquidate: default MAX_CONFIDENCE_BPS.
+
+    None means the spec cap, not "no cap" (that was the hole); an
+    explicit value may only tighten it. Widening past the
+    ORACLE_SPEC.md section 5 halt threshold, or a non-positive /
+    non-integer cap, is refused rather than silently applied.
+    """
+    if max_confidence_bps is None:
+        return MAX_CONFIDENCE_BPS
+    if (isinstance(max_confidence_bps, bool)
+            or not isinstance(max_confidence_bps, int)
+            or not 1 <= max_confidence_bps <= MAX_CONFIDENCE_BPS):
+        raise LedgerError(
+            f"max_confidence_bps {max_confidence_bps!r} must be an "
+            f"integer in 1..{MAX_CONFIDENCE_BPS} (ORACLE_SPEC.md "
+            "section 5: disagreement over 1% halts minting; the "
+            "cap may be tightened, never widened)")
+    return max_confidence_bps
+
+
+def _effective_max_age_secs(att, max_age_secs):
+    """Freshness budget for one attestation: the kind-aware
+    default is the widest policy, never a suggestion.
+
+    None means the default. An explicit value may only tighten
+    it. Until 2026-12-12 any explicit value overrode the default,
+    so a caller passing the equity leg's 96h budget -- which
+    ``liquidate`` shares across both legs -- verified a 3-day-old
+    BTCUSD TWAP as fresh (long expiry is signer-chosen and does
+    not bound age), and a 365-day budget verified a month-old
+    official close. Same shape as the dispersion cap: tighten,
+    never widen; a non-integer or negative budget is refused
+    rather than silently applied.
+    """
+    default = default_max_age_secs(att)
+    if max_age_secs is None:
+        return default
+    if (isinstance(max_age_secs, bool)
+            or not isinstance(max_age_secs, int)
+            or not 0 <= max_age_secs <= default):
+        raise LedgerError(
+            f"max_age_secs {max_age_secs!r} must be an integer "
+            f"in 0..{default} for a {att['kind']} attestation "
+            "(ORACLE_SPEC.md section 4: the kind-aware default "
+            "is the widest freshness policy; it may be "
+            "tightened, never widened)")
+    return max_age_secs
+
+
+def verify_attestation(signed, pinned_oracle_pubkey_hex, now_unix,
+                       max_age_secs=None, max_confidence_bps=None):
+    """Mirror oracle.rs::verify_attestation. Raises LedgerError.
+
+    `signed` is {"attestation": {...}, "oracle_pubkey": hex,
+    "signature": hex}. Returns the attestation dict on success.
+    `max_age_secs=None` applies the kind-aware default policy
+    (default_max_age_secs); an explicit value may only tighten
+    it (`_effective_max_age_secs` refuses a wider budget).
+    Field validation mirrors oracle.rs::Attestation::new, so the
+    Python verifier accepts exactly the payloads the Rust signer
+    can produce.
+    """
+    att = signed.get("attestation") or {}
+    if signed.get("oracle_pubkey") != pinned_oracle_pubkey_hex:
+        raise LedgerError("attestation signer is not the pinned oracle key")
+    required = ("asset", "price_usd_cents", "confidence_bps", "kind",
+                "window_secs", "source", "observed_at_unix",
+                "expires_at_unix")
+    if any(k not in att for k in required):
+        raise LedgerError("attestation is missing required fields")
+    if att["asset"] not in PHASE1_ASSETS + ("BTCUSD",):
+        raise LedgerError(f"asset {att['asset']!r} is not a Phase 1 asset")
+    if att["price_usd_cents"] <= 0:
+        raise LedgerError("attestation price must be positive")
+    if not 0 <= att["confidence_bps"] <= BPS_DENOM:
+        raise LedgerError("confidence_bps must be within 0..10000")
+    if att["kind"] not in PRICE_KINDS:
+        raise LedgerError(f"unknown price kind {att['kind']!r}")
+    if att["kind"] == "official_close" and att["window_secs"] != 0:
+        raise LedgerError("an official close has no TWAP window")
+    if att["kind"] == "twap" and att["window_secs"] <= 0:
+        raise LedgerError("a TWAP attestation must state its window")
+    if att["kind"] == "twap" and att["window_secs"] > MAX_TWAP_WINDOW_SECS:
+        raise LedgerError(
+            f"TWAP window {att['window_secs']}s exceeds the "
+            f"{MAX_TWAP_WINDOW_SECS}s maximum (ORACLE_SPEC.md section 3); "
+            "a longer window would stretch the freshness budget")
+    if att["asset"] == "BTCUSD" and att["kind"] == "official_close":
+        raise LedgerError(
+            "BTCUSD has no official close (24/7 market); "
+            "the collateral leg must be a TWAP")
+    source = att["source"]
+    if (not isinstance(source, str) or not 1 <= len(source) <= 64
+            or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-._"
+                   for c in source)):
+        # Same slug rule as oracle.rs: it is what lets the
+        # canonical JSON be a plain format with no escaping.
+        raise LedgerError(f"source {source!r} must be a slug [a-z0-9-._]")
+    if att["expires_at_unix"] <= att["observed_at_unix"]:
+        raise LedgerError("expiry must be after the observation time")
+    if att["observed_at_unix"] > now_unix + MAX_CLOCK_SKEW_SECS:
+        raise LedgerError("attestation is future-dated")
+    if now_unix > att["expires_at_unix"]:
+        raise LedgerError("attestation expired")
+    max_age_secs = _effective_max_age_secs(att, max_age_secs)
+    if now_unix - att["observed_at_unix"] > max_age_secs:
+        raise LedgerError(
+            f"attestation is stale: {att['kind']} age "
+            f"{now_unix - att['observed_at_unix']}s exceeds "
+            f"max {max_age_secs}s")
+    if max_confidence_bps is not None:
+        conf = att["confidence_bps"]
+        if conf == 0:
+            raise LedgerError(
+                "dispersion unknown (single source) and policy sets a cap")
+        if conf > max_confidence_bps:
+            raise LedgerError(f"dispersion {conf} bps exceeds policy cap")
+    digest = hashlib.sha256(
+        attestation_canonical_json(att).encode()).digest()
+    try:
+        pubkey = bytes.fromhex(signed["oracle_pubkey"])
+        signature = bytes.fromhex(signed["signature"])
+    except (KeyError, ValueError) as exc:
+        raise LedgerError(f"attestation signature is not hex: {exc}")
+    if not bip340_verify(pubkey, signature, digest):
+        raise LedgerError("oracle signature does not verify")
+    return att
+
+
+def _require_phase1_provenance(att, action):
+    """Refuse an attestation not claiming the spec'd source path.
+
+    Consumer policy, not format validation: ``verify_attestation``
+    stays byte-identical to the generic Rust verifier, and this
+    check runs where supply is issued or seized (mint/liquidate).
+    """
+    expected = PHASE1_ATTESTATION_PROVENANCE.get(att["asset"])
+    if expected is None or (att["kind"], att["source"]) != expected:
+        raise LedgerError(
+            f"{action} attestation for {att['asset']} claims "
+            f"kind={att['kind']!r} source={att['source']!r}, not "
+            f"the Phase 1 two-source path kind={expected[0]!r} "
+            f"source={expected[1]!r} (ORACLE_SPEC.md section 2); "
+            "refusing to price supply or a seizure on a print "
+            "that does not claim the spec'd provenance")
+
+
+def mint_message(vault):
+    """Canonical mint authorisation message (Schnorr half).
+
+    Binds the vault id (which itself binds owner, asset, value, CR,
+    BTC price, required lock, creation time and nonce), the asset,
+    the minted value and the required lock. The ML-DSA-65 half binds
+    the same terms through ``mldsa.mint_digest``.
+    """
+    return (
+        "satoshi-mirror/mint/v1|{vault_id}|{asset}|{value}|{lock}"
+        .format(vault_id=vault["vault_id"], asset=vault["asset"],
+                value=vault["minted_value_usd_cents"],
+                lock=vault["required_lock_sats"])
+    ).encode()
+
+
+def burn_message(vault):
+    """Canonical burn authorisation message (Schnorr half)."""
+    return (
+        "satoshi-mirror/burn/v1|{vault_id}|{asset}|{value}|{release}"
+        .format(vault_id=vault["vault_id"], asset=vault["asset"],
+                value=vault["minted_value_usd_cents"],
+                release=release_sats(vault["locked_sats"]))
+    ).encode()
+
+
+def mldsa_pubkey_fingerprint(mldsa_pubkey_hex):
+    """SHA-256 fingerprint of an ML-DSA-65 verifying key (hex).
+
+    The vault records this fingerprint at propose time instead of
+    the 1,952-byte key itself; mint/burn re-derive it from the
+    supplied key file and refuse any other key. A malformed or
+    wrong-size key is refused here, before any funding decision
+    relies on it.
+    """
+    if not isinstance(mldsa_pubkey_hex, str):
+        raise LedgerError("ML-DSA-65 pubkey must be hex")
+    try:
+        raw = bytes.fromhex(mldsa_pubkey_hex.strip())
+    except ValueError:
+        raise LedgerError("ML-DSA-65 pubkey is not hex")
+    if len(raw) != ML_DSA_65_PUBLIC_KEY_BYTES:
+        raise LedgerError(
+            f"ML-DSA-65 pubkey must be "
+            f"{ML_DSA_65_PUBLIC_KEY_BYTES} bytes, got {len(raw)}")
+    return hashlib.sha256(raw).hexdigest()
+
+
+# ------------------------------------------------------------- ledger
+
+class Ledger:
+    def __init__(self, state=None):
+        self.state = state or {
+            "vaults": {},
+            "synthetic_supply_cents": 0,
+            "fees_collected_cents": 0,
+            "insurance_fees_cents": 0,
+            "treasury_fees_cents": 0,
+            "insurance_fund_cents": 0,
+            "insurance_draws_cents": 0,
+            "haircuts_cents": 0,
+            "pinned_oracle_pubkey": None,
+            "latest_attestation_observed_at_unix": {},
+            "seq": 0,
+            "log": [],
+        }
+
+        # State files written before the fee split lack these.
+        self.state.setdefault("insurance_fees_cents", 0)
+        self.state.setdefault("treasury_fees_cents", 0)
+        # State files written before oracle pinning lack this; a
+        # minted vault in such a file is flagged in status().
+        self.state.setdefault("pinned_oracle_pubkey", None)
+        # State files written before attestation replay protection
+        # lack this; the effective high-water mark also scans the
+        # recorded mint/liquidation attestations, so a legacy file
+        # gains the guard on load instead of trusting the new key.
+        if not isinstance(
+                self.state.get(
+                    "latest_attestation_observed_at_unix"), dict):
+            self.state["latest_attestation_observed_at_unix"] = {}
+
+    def pin_oracle(self, pubkey_hex, now_unix):
+        """Pin the one oracle key this ledger trusts, out of band.
+
+        Until 2026-12-12 the "pinned" key was supplied per call --
+        and the runbook told the operator to read it from the
+        attestation JSON itself, so the signer pinned itself: any
+        fresh key could sign a fake SPY/BTC price and mint
+        undercollateralised supply or liquidate a healthy vault,
+        and ``verify_attestation`` would happily agree the signer
+        matched the "pin". The pin now lives in ledger state,
+        recorded once (``pin-oracle``, key read from the oracle
+        key file via ``oracle_fetch.py --pubkey-only``, never from
+        an attestation), and mint/liquidate refuse any other key.
+        Re-pinning the same key is idempotent; a different key is
+        refused -- rotation is a deliberate, visible act (new
+        ledger / Phase 2 threshold set), never a silent swap.
+        """
+        if not isinstance(pubkey_hex, str):
+            raise LedgerError("oracle pubkey must be hex")
+        pubkey_hex = pubkey_hex.strip().lower()
+        try:
+            raw = bytes.fromhex(pubkey_hex)
+        except ValueError:
+            raise LedgerError("oracle pubkey is not hex")
+        if len(raw) != 32 or _lift_x(int.from_bytes(raw, "big")) is None:
+            raise LedgerError(
+                "oracle pubkey must be a 32-byte x-only BIP 340 "
+                "public key (a curve point)")
+        pinned = self.state.get("pinned_oracle_pubkey")
+        if pinned is not None:
+            if pinned != pubkey_hex:
+                raise LedgerError(
+                    "a different oracle key is already pinned in "
+                    "this ledger; refusing to swap it silently "
+                    "(rotation needs a new ledger or a Phase 2 "
+                    "threshold-set change)")
+            return {"pinned_oracle_pubkey": pinned,
+                    "already_pinned": True}
+        self.state["pinned_oracle_pubkey"] = pubkey_hex
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": None, "from": None,
+            "to": "ORACLE_PINNED", "detail": pubkey_hex})
+        return {"pinned_oracle_pubkey": pubkey_hex,
+                "already_pinned": False}
+
+    def _require_pinned_oracle(self, supplied_pubkey_hex, action,
+                               require_pin=False):
+        """Effective oracle key for ``action``, checked vs the pin.
+
+        With a pin recorded, any other supplied key is refused
+        before any attestation is even verified. Without a pin,
+        the library path (tests, WP6 demo) still works but the
+        vault is flagged ``oracle_unpinned_vaults`` in status(),
+        so it can never pass as WP5 evidence; the operator CLI
+        passes ``require_pin=True`` and refuses outright.
+        """
+        supplied = (supplied_pubkey_hex or "").strip().lower()
+        pinned = self.state.get("pinned_oracle_pubkey")
+        if pinned is None:
+            if require_pin:
+                raise LedgerError(
+                    f"no oracle key is pinned in this ledger; "
+                    f"refusing to {action} against a key read "
+                    "from the attestation itself (pin it first: "
+                    "oracle_fetch.py --pubkey-only, then "
+                    "ledger.py pin-oracle)")
+            return supplied
+        if supplied != pinned:
+            raise LedgerError(
+                f"oracle key supplied for {action} is not the "
+                "key pinned in this ledger; refusing (a "
+                "self-declared signer is not the oracle)")
+        return pinned
+
+    @staticmethod
+    def _recorded_attestations(vault):
+        liquidation = vault.get("liquidation") or {}
+        for att in (vault.get("mint_attestation"),
+                    vault.get("mint_btc_attestation"),
+                    liquidation.get("btc_attestation"),
+                    liquidation.get("asset_attestation")):
+            if isinstance(att, dict) \
+                    and isinstance(att.get("asset"), str) \
+                    and isinstance(att.get("observed_at_unix"), int) \
+                    and not isinstance(
+                        att.get("observed_at_unix"), bool):
+                yield att
+
+    def _latest_attestation_observed_at(self, asset):
+        """Newest accepted observation for ``asset`` in this ledger.
+
+        The stored high-water mark is only a cache: recorded
+        mint/liquidation attestations count too, so a pre-guard
+        state file (or a hand-lowered cache) cannot re-open the
+        replay window.
+        """
+        candidates = []
+        stored = self.state.get(
+            "latest_attestation_observed_at_unix", {}).get(asset)
+        if isinstance(stored, int) and not isinstance(stored, bool):
+            candidates.append(stored)
+        for vault in self.state.get("vaults", {}).values():
+            for att in self._recorded_attestations(vault):
+                if att["asset"] == asset:
+                    candidates.append(att["observed_at_unix"])
+        return max(candidates) if candidates else None
+
+    def _require_attestation_not_replayed(self, att, action):
+        """Refuse a print older than one this ledger already used.
+
+        Freshness alone is a window, not an ordering: an official
+        close stays usable for 96h, so without this check the
+        operator could mint on Monday's close and then liquidate
+        the same vault on Friday's higher close -- still fresh,
+        correctly signed, and never the current price. The same
+        selection applies in reverse (an older low close hiding
+        debt) and to the BTCUSD leg inside its shorter window.
+        Equal timestamps stay legal: one close can mint several
+        vaults, and a liquidation may mark to the mint close.
+        """
+        latest = self._latest_attestation_observed_at(att["asset"])
+        if latest is not None \
+                and att["observed_at_unix"] < latest:
+            raise LedgerError(
+                f"{action} attestation for {att['asset']} was "
+                f"observed at {att['observed_at_unix']}, older "
+                f"than the {latest} print this ledger already "
+                "accepted; refusing to price on a replayed "
+                "attestation (fetch the current print)")
+
+    def _record_accepted_attestations(self, attestations):
+        latest = self.state.setdefault(
+            "latest_attestation_observed_at_unix", {})
+        if not isinstance(latest, dict):
+            latest = {}
+            self.state["latest_attestation_observed_at_unix"] = latest
+        for att in attestations:
+            current = latest.get(att["asset"])
+            if not isinstance(current, int) \
+                    or isinstance(current, bool) \
+                    or att["observed_at_unix"] > current:
+                latest[att["asset"]] = att["observed_at_unix"]
+
+    def _collect_fee(self, fee):
+        insurance, treasury = split_fee(fee)
+        self.state["fees_collected_cents"] += fee
+        self.state["insurance_fees_cents"] += insurance
+        self.state["treasury_fees_cents"] += treasury
+        self.state["insurance_fund_cents"] += insurance
+        return insurance, treasury
+
+    @classmethod
+    def load(cls, path):
+        if os.path.exists(path):
+            with open(path) as fh:
+                return cls(json.load(fh))
+        return cls()
+
+    def save(self, path):
+        # Unique tmp name (two writers must not share one tmp file),
+        # fsync before the atomic replace and fsync the directory
+        # after it: this file is the WP5 acceptance record, so a
+        # crash must leave either the old state or the new one,
+        # never a torn or vanished file.
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "w") as fh:
+            json.dump(self.state, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        dir_fd = os.open(os.path.dirname(os.path.abspath(path)),
+                         os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    # -- helpers
+    def _vault(self, vault_id):
+        try:
+            return self.state["vaults"][vault_id]
+        except KeyError:
+            raise LedgerError(f"unknown vault {vault_id!r}")
+
+    def _transition(self, vault, expected, new_state, now_unix, detail):
+        if vault["state"] != expected:
+            raise LedgerError(
+                f"vault is {vault['state']}, need {expected} "
+                f"to reach {new_state}")
+        vault["state"] = new_state
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault["vault_id"],
+            "from": expected, "to": new_state, "detail": detail})
+
+    def _require_lock_unspent(self, vault, evidence, require,
+                              action):
+        """The lock UTXO must still be there at ``action`` time.
+
+        ``lock-chain`` proved the UTXO at booking time; mint,
+        burn and liquidate may each come hours or days later,
+        after a cooperative spend, a matured refund, or a reorg
+        erased the backing. Acting on the booking alone would
+        issue supply against backing that left (mint), destroy
+        supply and charge a redeem fee for a release that can
+        never confirm (burn), or size the insurance draw and
+        haircut against collateral that no longer exists,
+        understating the loss (liquidate). A spent lock at any
+        of these points is an incident to resolve by hand, not
+        a clean transition, so the refusal leaves state
+        unchanged. The operator CLI always fetches fresh
+        evidence (``require=True``, fail-closed on API failure);
+        the library path may omit it, and ``status()`` flags
+        the unchecked transition so it never passes as WP5
+        evidence.
+        """
+        lock_ev = vault.get("lock_evidence")
+        if require and not lock_ev:
+            raise LedgerError(
+                f"this vault's lock was never chain-checked "
+                f"(no lock-chain evidence); refusing to {action} "
+                "against caller-supplied lock numbers (the "
+                "plain offline lock is a demo path, never "
+                f"backing for an operator {action})")
+        if require and evidence is None:
+            raise LedgerError(
+                f"no {action}-time lock-unspent evidence "
+                f"supplied; refusing to {action} on the "
+                "strength of the lock-chain booking alone -- "
+                "the UTXO may have been spent since it was "
+                "booked")
+        if evidence is None:
+            return
+        ev = evidence
+        if not lock_ev:
+            raise LedgerError(
+                "lock-unspent evidence supplied for a vault "
+                "with no chain-checked lock evidence to "
+                "match it against; refusing")
+        if ev.get("kind") != "lock_unspent" \
+                or ev.get("spent") is not False \
+                or ev.get("confirmed") is not True:
+            raise LedgerError(
+                "lock-unspent evidence does not say unspent "
+                f"and still confirmed; refusing to {action} "
+                "against backing the chain no longer shows "
+                "(a spent lock here is an incident, not a "
+                f"clean {action})")
+        if (ev.get("txid") or "").lower() != \
+                (vault.get("lock_txid") or "").lower() \
+                or ev.get("vout_index") != \
+                lock_ev.get("vout_index"):
+            raise LedgerError(
+                f"lock-unspent evidence names "
+                f"{ev.get('txid')}:{ev.get('vout_index')}, "
+                f"not this vault's lock UTXO "
+                f"{vault.get('lock_txid')}:"
+                f"{lock_ev.get('vout_index')}; evidence "
+                "about another output proves nothing here")
+        pinned_block = lock_ev.get("block_hash")
+        if pinned_block and (ev.get("block_hash") or "") \
+                .lower() != pinned_block.lower():
+            raise LedgerError(
+                "lock-unspent evidence puts the lock in "
+                f"block {ev.get('block_hash')}, not the "
+                f"block {pinned_block} lock-chain pinned; "
+                "the chain view changed under this vault, "
+                f"refusing to {action} until a human "
+                "re-checks it")
+
+    # -- UTXO / txid uniqueness
+    def _lock_claims(self):
+        """Map (txid, vout|None) -> {vault_ids} for every lock claim.
+
+        A claim is a booked lock, its chain evidence, or a recorded
+        broadcast (a reservation: the output is spoken for before
+        it confirms). ``vout`` is None when the record does not
+        name one (plain caller-supplied lock, legacy records) --
+        such a claim conservatively covers every output of the tx,
+        because the ledger cannot tell which one backed the vault.
+        """
+        claims = {}
+        for vid, v in self.state["vaults"].items():
+            seen = set()
+            for ev in (v.get("lock_evidence"), v.get("lock_broadcast")):
+                if ev and ev.get("txid"):
+                    seen.add((ev["txid"].lower(),
+                              ev.get("vout_index")))
+            if v.get("lock_txid") and not seen:
+                seen.add((v["lock_txid"].lower(), None))
+            for key in seen:
+                claims.setdefault(key, set()).add(vid)
+        return claims
+
+    def _release_claims(self):
+        """Map release txid -> {vault_ids} (booked or broadcast)."""
+        claims = {}
+        for vid, v in self.state["vaults"].items():
+            txids = {v["release_txid"].lower()} \
+                if v.get("release_txid") else set()
+            for ev in (v.get("release_evidence"),
+                       v.get("release_broadcast"),
+                       v.get("refund_broadcast"),
+                       v.get("refund_settlement_evidence"),
+                       v.get("seizure_broadcast"),
+                       v.get("seizure_evidence")):
+                if ev and ev.get("txid"):
+                    txids.add(ev["txid"].lower())
+            for txid in txids:
+                claims.setdefault(txid, set()).add(vid)
+        return claims
+
+    def _require_unclaimed_lock(self, vault, txid, vout_index=None):
+        """One UTXO backs one vault, never two.
+
+        Without this, the same confirmed lock output -- right
+        address, right amount -- could be booked against a second
+        vault (same party keys, fresh nonce) and minted against
+        twice: synthetic supply backed by sats counted twice.
+        The same tx funding two vaults through *different* outputs
+        stays legal; a claim with no recorded vout blocks the
+        whole tx, and a lock txid already booked as another
+        vault's release (or vice versa) is refused too -- one tx
+        is one event in this ledger.
+        """
+        txid = txid.lower()
+        for (claimed_txid, claimed_vout), vids in \
+                self._lock_claims().items():
+            if claimed_txid != txid or vids == {vault["vault_id"]}:
+                continue
+            if vout_index is None or claimed_vout is None \
+                    or claimed_vout == vout_index:
+                raise LedgerError(
+                    f"lock UTXO {txid}:{claimed_vout} already backs "
+                    f"vault(s) {sorted(vids)}; refusing to count the "
+                    "same sats as backing for a second vault")
+        for claimed_txid, vids in self._release_claims().items():
+            if claimed_txid == txid and vids != {vault["vault_id"]}:
+                raise LedgerError(
+                    f"tx {txid} is already booked as the release "
+                    f"of vault(s) {sorted(vids)}; refusing to also "
+                    "book it as a lock")
+
+    def _require_unclaimed_release(self, vault, txid):
+        """One release tx pays one vault, never two (mirror of
+        ``_require_unclaimed_lock`` for the spend side)."""
+        txid = txid.lower()
+        for claimed_txid, vids in self._release_claims().items():
+            if claimed_txid == txid and vids != {vault["vault_id"]}:
+                raise LedgerError(
+                    f"release tx {txid} already closes vault(s) "
+                    f"{sorted(vids)}; refusing to book the same "
+                    "payment as a second vault's release")
+        for (claimed_txid, _vout), vids in self._lock_claims().items():
+            if claimed_txid == txid and vids != {vault["vault_id"]}:
+                raise LedgerError(
+                    f"tx {txid} is already booked as the lock of "
+                    f"vault(s) {sorted(vids)}; refusing to also "
+                    "book it as a release")
+
+    # -- lifecycle
+    def propose(self, asset, minted_value_usd_cents, btc_price_usd_cents,
+                now_unix, user_pubkey_hex,
+                cr_bps_target=CLASS_A_TARGET_CR_BPS, nonce_hex=None,
+                hp_pubkey_hex=None, mldsa_pubkey_hex=None):
+        if asset not in PHASE1_ASSETS:
+            raise LedgerError(
+                f"asset {asset!r} is not a Phase 1 launch asset "
+                f"{PHASE1_ASSETS} (listing is a separate decision)")
+        if minted_value_usd_cents <= 0:
+            raise LedgerError("minted value must be positive")
+        # The Class A target is a floor, not a suggestion: both
+        # Phase 1 assets are Class A (WHITEPAPER.md section 3.4,
+        # 180% target / 150% line, a 30-point buffer). Until
+        # 2026-12-12 propose accepted any target above the line,
+        # so a 151% vault locked 31,789 sats for the US$ 10 demo
+        # mint instead of 37,895 -- supply born with a 1-point
+        # buffer the class pricing never agreed to, and
+        # status() did not flag it (thin_mint compared against
+        # the vault's own lowered target). A higher target stays
+        # legal (the WP6 shock demo proposes 200%); a lower one
+        # is a different risk class, not an operator choice.
+        if (isinstance(cr_bps_target, bool)
+                or not isinstance(cr_bps_target, int)
+                or cr_bps_target < CLASS_A_TARGET_CR_BPS):
+            raise LedgerError(
+                f"target CR {cr_bps_target!r} bps is below the "
+                f"Class A target {CLASS_A_TARGET_CR_BPS} bps "
+                "(WHITEPAPER.md section 3.4); Phase 1 assets are "
+                "Class A and the buffer is not negotiable at "
+                "propose time")
+        if now_unix < 0:
+            raise LedgerError("creation time must not be negative")
+        required_lock = lock_sats(
+            minted_value_usd_cents, cr_bps_target, btc_price_usd_cents)
+        if nonce_hex is None:
+            nonce_hex = secrets.token_hex(VAULT_NONCE_BYTES)
+        vault_id = derive_vault_id(
+            user_pubkey_hex, asset, minted_value_usd_cents,
+            cr_bps_target, btc_price_usd_cents, required_lock,
+            now_unix, nonce_hex)
+        if vault_id in self.state["vaults"]:
+            # Same terms + same nonce = same vault. Refuse loudly:
+            # overwriting would erase a live position's record.
+            raise LedgerError(
+                f"vault {vault_id} already exists; refusing to "
+                "overwrite it (propose again with a fresh nonce)")
+        # Bind the funding address now, from both party keys. A
+        # vault proposed without the HP key (offline demos, legacy
+        # records) records no expected address and the chain paths
+        # refuse it: an operator-supplied address string is not
+        # evidence of 2-of-2 backing.
+        binding = (derive_vault_address(user_pubkey_hex, hp_pubkey_hex)
+                   if hp_pubkey_hex else {})
+        # Fresh address per lock is a design rule (QUANTUM_WRAP_SPEC
+        # section 5, PHASE1_PLAN.md WP2), not operator discipline:
+        # the MuSig2 aggregate is a pure function of the two party
+        # keys, so reusing a key pair -- in either order -- reuses
+        # the vault address, linking the locks on chain and
+        # exposing the same aggregate key for both. Refuse a second
+        # vault at an address this ledger already knows, whatever
+        # state the first vault is in: a released vault's address
+        # stays burned.
+        reused = [vid for vid, v in self.state["vaults"].items()
+                  if binding.get("vault_address")
+                  and v.get("vault_address")
+                  == binding["vault_address"]]
+        if reused:
+            raise LedgerError(
+                f"vault address {binding['vault_address']} is "
+                f"already used by vault {reused[0]}; refusing to "
+                "reuse it (fresh address per lock -- generate "
+                "fresh user and HP keys for this vault)")
+        # Bind the release destination too, from the owner key
+        # alone: the burn authorisation binds the amount, not
+        # where it goes, so without this any tb1 address -- the
+        # HP's included -- would book as "the user was paid".
+        payout_addresses = derive_user_payout_addresses(
+            user_pubkey_hex)
+        # Bind the post-quantum half now, before funding: the
+        # ML-DSA-65 verifying key's fingerprint is recorded on the
+        # vault, and mint/burn refuse any other key. Until
+        # 2026-12-12 the key was supplied per mint/burn call, so a
+        # fresh keypair signed and pinned itself -- whoever held
+        # (or quantum-broke) the Schnorr key needed no ML-DSA seed
+        # at all, and the hybrid authorisation was one signature
+        # in two costumes. A vault proposed without the key
+        # (offline demos, legacy records) records no pin and is
+        # flagged in status(); the operator CLI requires the key
+        # file at propose and refuses unpinned mint/burn.
+        mldsa_fingerprint = (
+            mldsa_pubkey_fingerprint(mldsa_pubkey_hex)
+            if mldsa_pubkey_hex is not None else None)
+        vault = {
+            "vault_id": vault_id, "asset": asset, "state": "PROPOSED",
+            "user_pubkey": user_pubkey_hex.lower(),
+            "hp_pubkey": hp_pubkey_hex.lower() if hp_pubkey_hex else None,
+            "aggregate_pubkey": binding.get("aggregate_pubkey"),
+            "taproot_output_key": binding.get("taproot_output_key"),
+            "vault_address": binding.get("vault_address"),
+            "user_payout_addresses": payout_addresses,
+            "mldsa_pubkey_sha256": mldsa_fingerprint,
+            "vault_nonce": nonce_hex.lower(),
+            "minted_value_usd_cents": minted_value_usd_cents,
+            "collateral_ratio_bps": cr_bps_target,
+            "btc_price_usd_cents_at_propose": btc_price_usd_cents,
+            "required_lock_sats": required_lock,
+            "locked_sats": 0, "lock_txid": None, "release_txid": None,
+            # Chain-verification provenance: False until lock-chain /
+            # release-chain evidence is booked. A caller-supplied
+            # lock/release (offline demo, tests) must never be
+            # indistinguishable from a Signet-verified one -- WP5
+            # acceptance evidence depends on the difference.
+            "lock_chain_verified": False,
+            "release_chain_verified": False,
+            "created_at_unix": now_unix,
+        }
+        self.state["vaults"][vault_id] = vault
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault_id,
+            "from": None, "to": "PROPOSED",
+            "detail": f"{asset} US$ {minted_value_usd_cents / 100:.2f} "
+                      f"requires {vault['required_lock_sats']} sats"})
+        return vault
+
+    def lock(self, vault_id, txid, locked_sats, confirmations, now_unix,
+             chain_verified=False, lock_vout_index=None):
+        """Book a lock. ``chain_verified`` is set only by
+        ``lock_verified`` from signet evidence; the plain path is
+        caller-supplied numbers (offline demo/tests) and is recorded
+        as UNVERIFIED on the vault and in ``status()``. The plain
+        path names no vout, so its txid cannot back any other
+        vault either (``_require_unclaimed_lock``)."""
+        vault = self._vault(vault_id)
+        if len(txid) != 64 or any(c not in "0123456789abcdef"
+                                  for c in txid.lower()):
+            raise LedgerError("lock txid must be 64 hex characters")
+        if confirmations < 1:
+            raise LedgerError("lock needs at least 1 confirmation")
+        if locked_sats < vault["required_lock_sats"]:
+            raise LedgerError(
+                f"locked {locked_sats} sats is below the required "
+                f"{vault['required_lock_sats']} sats")
+        broadcast = vault.get("lock_broadcast")
+        if broadcast and broadcast.get("txid") != txid.lower():
+            raise LedgerError(
+                f"lock txid {txid} is not the broadcast lock "
+                f"{broadcast.get('txid')}; refusing to book a "
+                "different funding tx (a replacement is a human "
+                "decision, not a silent overwrite)")
+        self._require_unclaimed_lock(vault, txid, lock_vout_index)
+        self._transition(
+            vault, "PROPOSED", "LOCKED", now_unix,
+            f"lock {txid} {locked_sats} sats ({confirmations} conf)"
+            + ("" if chain_verified else
+               " [UNVERIFIED caller-supplied, not chain-checked]"))
+        vault["locked_sats"] = locked_sats
+        vault["lock_txid"] = txid
+        vault["lock_chain_verified"] = bool(chain_verified)
+        return vault
+
+    def _require_bound_vault_address(self, vault, evidence_address,
+                                     action):
+        expected = vault.get("vault_address")
+        if not expected:
+            raise LedgerError(
+                "vault was proposed without an HP key, so no vault "
+                f"address is bound to it; refusing {action} rather "
+                "than trusting an operator-supplied address (propose "
+                "again with both party keys)")
+        if evidence_address != expected:
+            raise LedgerError(
+                f"{action} evidence pays {evidence_address!r}, not "
+                f"this vault's bound MuSig2 address {expected!r}; "
+                "refusing to book a lock that is not the 2-of-2 "
+                "vault (a payment to any other address, however "
+                "well confirmed, is not this vault's backing)")
+
+    def _require_bound_payout_address(self, vault, evidence_address,
+                                      action):
+        """Refuse a release paying anyone but the vault owner.
+
+        The bound set is re-derived from the recorded owner key on
+        every check (deterministic, so pre-binding records with an
+        owner key are covered too); a stored list that disagrees
+        with the derivation is a tampered record and refuses.
+        """
+        owner = vault.get("user_pubkey")
+        if not owner:
+            raise LedgerError(
+                "vault record has no owner key (pre-unification "
+                f"ledger); refusing {action} rather than trusting "
+                "an operator-supplied payout address")
+        bound = derive_user_payout_addresses(owner)
+        stored = vault.get("user_payout_addresses")
+        if stored is not None and list(stored) != bound:
+            raise LedgerError(
+                "stored payout addresses do not match the owner "
+                f"key's derivation; refusing {action} on a "
+                "tampered record")
+        if evidence_address not in bound:
+            raise LedgerError(
+                f"{action} evidence pays {evidence_address!r}, "
+                f"not one of the vault owner's bound payout "
+                f"addresses {bound}; refusing to book a release "
+                "to a third party (the HP's wallet included) as "
+                "the user being paid")
+        return bound
+
+    def _require_refund_matches(self, vault, lock_txid, vout_index,
+                                locked_sats, action):
+        """Refuse funding a vault with no recorded unilateral exit.
+
+        The recorded refund must spend exactly this lock UTXO for
+        exactly this amount: a refund signed against a different
+        funding tx (replacement, operator error) does not rescue
+        this lock, however valid its signature.
+        """
+        refund = vault.get("refund_evidence")
+        if not refund:
+            raise LedgerError(
+                f"no pre-signed timelocked refund recorded for "
+                f"this vault; refusing {action} -- funding a 2-of-2 "
+                "vault without a unilateral exit bricks the "
+                "collateral if the operator stalls (sign the "
+                "refund, refund-record it, then fund)")
+        checks = (
+            (refund.get("lock_txid"), lock_txid, "lock txid"),
+            (refund.get("lock_vout_index"), vout_index,
+             "lock vout index"),
+            (refund.get("locked_sats"), locked_sats, "locked sats"),
+        )
+        for got, want, label in checks:
+            if got != want:
+                raise LedgerError(
+                    f"recorded refund {label} {got!r} does not "
+                    f"match this lock's {want!r}; refusing {action} "
+                    "-- that refund spends a different UTXO and "
+                    "cannot rescue this lock")
+
+    def record_refund(self, vault_id, evidence, now_unix):
+        """Book the validated pre-signed refund; state unchanged.
+
+        ``evidence`` comes from ``signet.validate_raw_refund_tx``
+        (CLI ``refund-record`` runs it with signature
+        verification). The ledger re-checks every field it gates
+        on, so a caller cannot pair refund evidence for another
+        vault, another destination, or a near/past locktime with
+        this one. Recording is allowed while PROPOSED (the
+        runbook order: sign + record before broadcasting the
+        lock), LOCKED or MINTED (a late co-sign still beats no
+        exit); a second, different refund is refused -- both
+        would remain valid spends, and the earlier locktime is
+        the one that governs, so silently replacing the record
+        would hide it.
+        """
+        vault = self._vault(vault_id)
+        if vault["state"] not in ("PROPOSED", "LOCKED", "MINTED"):
+            raise LedgerError(
+                f"vault is {vault['state']}; a refund is recorded "
+                "before funding or while the position is open, "
+                "not after burn/liquidation")
+        if evidence.get("kind") != "refund":
+            raise LedgerError(
+                f"evidence kind is {evidence.get('kind')!r}, not "
+                "'refund' (a cooperative release is not a "
+                "timelocked exit)")
+        if evidence.get("signature_verified") is not True:
+            raise LedgerError(
+                "refund evidence signature was not verified; "
+                "refusing to book an exit that may not spend")
+        if evidence.get("broadcast"):
+            raise LedgerError(
+                "refund evidence claims broadcast; a pre-signed "
+                "refund is held, never sent, until it matures")
+        self._require_bound_vault_address(
+            vault, evidence.get("vault_address"), "refund")
+        self._require_bound_payout_address(
+            vault, evidence.get("user_address"), "refund")
+        locked = evidence.get("locked_sats")
+        if not isinstance(locked, int) or isinstance(locked, bool) \
+                or locked < vault["required_lock_sats"]:
+            raise LedgerError(
+                f"refund locks {locked!r} sats, below the "
+                f"required {vault['required_lock_sats']} sats")
+        if vault.get("locked_sats") and locked != vault["locked_sats"]:
+            raise LedgerError(
+                f"refund prevout is {locked} sats, but this "
+                f"vault locked {vault['locked_sats']} sats; the "
+                "signature commits to the prevout amount, so this "
+                "refund cannot spend this lock")
+        if evidence.get("expected_release_sats") != locked \
+                or evidence.get("redeem_fee_sats") != 0:
+            raise LedgerError(
+                "refund must return the FULL lock (no redeem "
+                "fee); evidence does not decompose that way")
+        paid = evidence.get("paid_sats")
+        if not isinstance(paid, int) or isinstance(paid, bool) \
+                or not 0 < paid <= locked:
+            raise LedgerError(
+                f"refund pays {paid!r} sats, outside "
+                f"1..{locked}")
+        lock_txid = evidence.get("lock_txid")
+        if not isinstance(lock_txid, str) or len(lock_txid) != 64 \
+                or any(c not in "0123456789abcdef"
+                       for c in lock_txid.lower()):
+            raise LedgerError("refund lock txid is not 64 hex")
+        vout_index = evidence.get("lock_vout_index")
+        if not isinstance(vout_index, int) \
+                or isinstance(vout_index, bool) or vout_index < 0:
+            raise LedgerError(
+                "refund lock vout index is not a non-negative int")
+        locktime = evidence.get("locktime_unix")
+        if not isinstance(locktime, int) \
+                or isinstance(locktime, bool) \
+                or locktime < MIN_TIMESTAMP_LOCKTIME:
+            raise LedgerError(
+                f"refund locktime {locktime!r} is not a Unix "
+                "timestamp; a height-form or zero locktime would "
+                "not timelock the refund")
+        if locktime < now_unix + REFUND_MIN_LEAD_SECS:
+            raise LedgerError(
+                f"refund locktime {locktime} is less than "
+                f"{REFUND_MIN_LEAD_SECS // 3_600}h ahead of "
+                f"{now_unix}; it would mature on an open position "
+                "almost immediately (the chain cannot see the "
+                "mint)")
+        broadcast = vault.get("lock_broadcast")
+        if broadcast:
+            self._require_refund_evidence_matches(
+                evidence, broadcast.get("txid"),
+                broadcast.get("vout_index"),
+                broadcast.get("locked_sats"), "broadcast lock")
+        if vault.get("lock_txid"):
+            lock_ev = vault.get("lock_evidence") or {}
+            self._require_refund_evidence_matches(
+                evidence, vault["lock_txid"],
+                lock_ev.get("vout_index", vout_index),
+                vault["locked_sats"], "booked lock")
+        existing = vault.get("refund_evidence")
+        if existing:
+            if existing.get("txid") == evidence.get("txid"):
+                return vault
+            raise LedgerError(
+                f"a different refund {existing.get('txid')} "
+                f"(locktime {existing.get('locktime_unix')}) is "
+                f"already recorded; refusing "
+                f"{evidence.get('txid')} -- both remain valid "
+                "spends and the earlier locktime governs, so "
+                "replacing the record would hide it")
+        vault["refund_evidence"] = evidence
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault["vault_id"],
+            "from": vault["state"], "to": vault["state"],
+            "detail": f"pre-signed refund {evidence.get('txid')} "
+                      f"recorded: spends lock {lock_txid}:"
+                      f"{vout_index}, pays {paid} of {locked} sats "
+                      f"to {evidence.get('user_address')} after "
+                      f"locktime {locktime}"})
+        return vault
+
+    @staticmethod
+    def _require_refund_evidence_matches(evidence, lock_txid,
+                                         vout_index, locked_sats,
+                                         label):
+        checks = (
+            (evidence.get("lock_txid"), lock_txid, "lock txid"),
+            (evidence.get("lock_vout_index"), vout_index,
+             "lock vout index"),
+            (evidence.get("locked_sats"), locked_sats,
+             "locked sats"),
+        )
+        for got, want, field in checks:
+            if got != want:
+                raise LedgerError(
+                    f"refund {field} {got!r} does not match the "
+                    f"{label}'s {want!r}; refusing to book an "
+                    "exit that spends a different UTXO")
+
+    def lock_verified(self, vault_id, evidence, now_unix):
+        """Lock from chain-checked evidence (signet.verify_lock_tx).
+
+        The evidence's own numbers drive the transition: the ledger
+        re-checks the value against the vault's requirement here, so
+        a caller cannot pair evidence for a smaller lock with this
+        vault. The full evidence is recorded on the vault.
+        """
+        vault = self._vault(vault_id)
+        self._require_bound_vault_address(
+            vault, evidence.get("vault_address"), "lock")
+        if evidence.get("locked_sats", 0) < vault["required_lock_sats"]:
+            raise LedgerError(
+                f"evidence locks {evidence.get('locked_sats')} sats, "
+                f"below the required {vault['required_lock_sats']} sats")
+        # No recorded refund spending this UTXO, no lock booking:
+        # an externally broadcast lock must not bypass the gate
+        # record_lock_broadcast enforces. The refund can still be
+        # co-signed and recorded now, against the confirmed UTXO.
+        self._require_refund_matches(
+            vault, evidence.get("txid"), evidence.get("vout_index"),
+            evidence.get("locked_sats"), "lock")
+        broadcast = vault.get("lock_broadcast")
+        if broadcast:
+            checks = (
+                (evidence.get("txid"), broadcast.get("txid"),
+                 "lock txid"),
+                (evidence.get("vout_index"),
+                 broadcast.get("vout_index"), "lock vout index"),
+                (evidence.get("vault_address"),
+                 broadcast.get("vault_address"), "vault address"),
+                (evidence.get("locked_sats"),
+                 broadcast.get("locked_sats"), "locked sats"),
+            )
+            for got, want, label in checks:
+                if got != want:
+                    raise LedgerError(
+                        f"lock evidence {label} {got!r} does not "
+                        f"match the broadcast lock's {want!r}; "
+                        "refusing to book a different funding tx")
+        out = self.lock(vault_id, evidence["txid"],
+                        evidence["locked_sats"],
+                        evidence["confirmations"], now_unix,
+                        chain_verified=True,
+                        lock_vout_index=evidence.get("vout_index"))
+        vault["lock_evidence"] = evidence
+        return out
+
+    def _require_lock_broadcastable(self, vault, evidence):
+        """Every refusal decidable locally, before any POST.
+
+        Shared by ``record_lock_broadcast`` and the CLI (which
+        validates the raw tx, runs this, and only then broadcasts
+        -- a lock the ledger would refuse to book must never
+        reach the network, because the POST is what moves the
+        sats: re-running lock-broadcast on an already LOCKED
+        vault would otherwise send a second funding tx to the
+        vault address, stranding a UTXO outside the 1-input
+        release, and only the booking would be refused).
+        Returns the lock txid.
+        """
+        if vault["state"] != "PROPOSED":
+            raise LedgerError(
+                f"vault is {vault['state']}, need PROPOSED to "
+                "broadcast a lock")
+        if evidence.get("required_sats") != vault["required_lock_sats"]:
+            raise LedgerError(
+                f"broadcast evidence required "
+                f"{evidence.get('required_sats')!r} sats does not "
+                f"match this vault's {vault['required_lock_sats']}")
+        locked = evidence.get("locked_sats")
+        if not isinstance(locked, int) or isinstance(locked, bool) \
+                or locked < vault["required_lock_sats"]:
+            raise LedgerError(
+                f"broadcast evidence locks {locked!r} sats, below "
+                f"the required {vault['required_lock_sats']} sats")
+        vault_address = evidence.get("vault_address")
+        if not isinstance(vault_address, str) or \
+                not vault_address.startswith("tb1"):
+            raise LedgerError(
+                "broadcast evidence vault address is not a Signet "
+                "tb1 address")
+        self._require_bound_vault_address(
+            vault, vault_address, "lock broadcast")
+        vout_index = evidence.get("vout_index")
+        if not isinstance(vout_index, int) \
+                or isinstance(vout_index, bool) or vout_index < 0:
+            raise LedgerError(
+                "broadcast evidence vout index is not a "
+                "non-negative int")
+        txid = evidence.get("txid")
+        if not isinstance(txid, str) or len(txid) != 64 or \
+                any(c not in "0123456789abcdef" for c in txid.lower()):
+            raise LedgerError("broadcast evidence txid is not 64 hex")
+        # The funding gate: no recorded refund spending exactly
+        # this UTXO, no broadcast booking. The CLI checks the
+        # same gate before the POST, so the coins never move
+        # first and get refused after.
+        self._require_refund_matches(
+            vault, txid, vout_index, locked, "lock broadcast")
+        existing = vault.get("lock_broadcast")
+        if existing and existing.get("txid") != txid:
+            raise LedgerError(
+                f"a different lock tx {existing.get('txid')} was "
+                f"already broadcast for this vault; refusing {txid} "
+                "(resolve the replacement manually)")
+        # A broadcast reserves the UTXO: a second vault must not
+        # book (or broadcast against) the same output while this
+        # one waits for confirmation.
+        self._require_unclaimed_lock(vault, txid, vout_index)
+        return txid
+
+    def record_lock_broadcast(self, vault_id, evidence, now_unix):
+        """Record a validated/broadcast lock; vault stays PROPOSED.
+
+        Broadcast is not settlement — an unconfirmed funding tx is
+        replaceable (full RBF relays regardless of the BIP 125
+        signal), so the vault becomes LOCKED only when
+        ``lock_verified`` confirms this same txid/vout/value on
+        chain. A second, different lock txid is refused: it is a
+        replacement or an operator error, either way a human
+        decision. Re-recording the same txid is idempotent.
+        """
+        vault = self._vault(vault_id)
+        txid = self._require_lock_broadcastable(vault, evidence)
+        existing = vault.get("lock_broadcast")
+        if existing and existing.get("txid") == txid:
+            return vault
+        vault_address = evidence["vault_address"]
+        locked = evidence["locked_sats"]
+        vout_index = evidence["vout_index"]
+        vault["lock_broadcast"] = evidence
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault["vault_id"],
+            "from": "PROPOSED", "to": "PROPOSED",
+            "detail": f"lock broadcast {txid} pays {locked} sats to "
+                      f"{vault_address} (vout {vout_index}, "
+                      f"rbf_signaling="
+                      f"{evidence.get('rbf_signaling')}); awaiting "
+                      "lock-chain confirmation"})
+        return vault
+
+    def _verify_hybrid_authorisation(
+            self, vault, action, schnorr_message, user_pubkey_hex,
+            schnorr_signature_hex, mldsa_signature_hex,
+            mldsa_pubkey_hex, mldsa_verifier,
+            require_mldsa_pin=False):
+        """Both halves or no transition (fail closed, state unchanged).
+
+        Schnorr half: owner-only, over ``schnorr_message``. ML-DSA-65
+        half: ``mldsa_verifier(pubkey, signature)`` defaults to the
+        Rust binary via ``mldsa.py`` and is injectable only so unit
+        tests can exercise the ledger logic without cargo; the real
+        binary is exercised in tests/test_mldsa.py. Returns the
+        authorisation record stored on the vault.
+        """
+        if not user_pubkey_hex or not schnorr_signature_hex \
+                or not mldsa_signature_hex:
+            raise LedgerError(
+                f"{action} needs the hybrid authorisation (owner "
+                "Schnorr signature + ML-DSA-65 signature); refusing "
+                "to record an unauthorised transition")
+        try:
+            pubkey = bytes.fromhex(user_pubkey_hex)
+            signature = bytes.fromhex(schnorr_signature_hex)
+            mldsa = bytes.fromhex(mldsa_signature_hex)
+        except ValueError as exc:
+            raise LedgerError(f"{action} authorisation is not hex: {exc}")
+        if len(mldsa) != ML_DSA_65_SIGNATURE_BYTES:
+            raise LedgerError(
+                f"ML-DSA-65 signature must be "
+                f"{ML_DSA_65_SIGNATURE_BYTES} bytes, got {len(mldsa)}")
+        owner = vault.get("user_pubkey")
+        if not owner:
+            raise LedgerError(
+                "vault record has no owner key (pre-unification "
+                f"ledger); refusing {action} rather than accepting "
+                "any signer")
+        # Owner is stored compressed (33 bytes); BIP 340 signs under
+        # the x-only key (last 32). A valid signature from a
+        # different key must not act on someone else's vault.
+        if pubkey.hex() != owner[2:].lower():
+            raise LedgerError(
+                f"{action} signer is not the vault owner recorded "
+                "at propose")
+        digest = hashlib.sha256(schnorr_message).digest()
+        if not bip340_verify(pubkey, signature, digest):
+            raise LedgerError(
+                f"{action} Schnorr signature does not verify")
+        if not mldsa_pubkey_hex:
+            raise LedgerError(
+                f"{action} needs the pinned ML-DSA-65 pubkey; "
+                "refusing to record an unverified post-quantum "
+                "authorisation")
+        # The supplied key must be the one bound at propose time.
+        # Without this check any fresh ML-DSA-65 keypair verifies
+        # against itself and the post-quantum half is theatre.
+        # No pin recorded: the library path (tests, WP6 demo)
+        # still works but status() flags the vault
+        # mldsa_unpinned_vaults, so it cannot pass as WP5
+        # evidence; the operator CLI passes require_mldsa_pin.
+        fingerprint = mldsa_pubkey_fingerprint(mldsa_pubkey_hex)
+        pinned_fingerprint = vault.get("mldsa_pubkey_sha256")
+        if pinned_fingerprint is None:
+            if require_mldsa_pin:
+                raise LedgerError(
+                    f"vault has no ML-DSA-65 key bound at propose; "
+                    f"refusing to {action} against a key supplied "
+                    "with the signature itself (re-propose with "
+                    "the ML-DSA-65 pubkey file)")
+        elif fingerprint != pinned_fingerprint:
+            raise LedgerError(
+                f"ML-DSA-65 pubkey supplied for {action} is not "
+                "the key bound to this vault at propose; refusing "
+                "(a self-declared signer is not the owner)")
+        try:
+            mldsa_ok = mldsa_verifier(mldsa_pubkey_hex,
+                                      mldsa_signature_hex)
+        except _mldsa.MldsaError as exc:
+            raise LedgerError(str(exc))
+        if not mldsa_ok:
+            raise LedgerError(
+                f"{action} ML-DSA-65 signature does not verify over "
+                "the canonical digest")
+        return {
+            "user_pubkey": user_pubkey_hex,
+            "schnorr_verified": True,
+            "mldsa_signature_bytes": len(mldsa),
+            "mldsa_verified": True,
+            # Fingerprint, not the 1,952-byte key itself.
+            "mldsa_pubkey_sha256": fingerprint,
+        }
+
+    def mint(self, vault_id, signed_attestation, pinned_oracle_pubkey_hex,
+             now_unix, max_age_secs=None, max_confidence_bps=None,
+             user_pubkey_hex=None, schnorr_signature_hex=None,
+             mldsa_signature_hex=None, mldsa_pubkey_hex=None,
+             mldsa_verifier=None, signed_btc_attestation=None,
+             require_mldsa_pin=False, lock_unspent_evidence=None,
+             require_lock_unspent=False):
+        """Mint requires both oracle legs AND both hybrid halves.
+
+        The ML-DSA-65 half binds every term field (``mldsa.
+        mint_digest``, byte-identical to ``pqc.rs``); the Schnorr
+        half binds vault id, asset, value and required lock
+        (``mint_message``) and must come from the recorded owner.
+        ``mldsa_verifier(pubkey, signature)`` is injectable only for
+        unit tests; the default is the Rust binary.
+        PHASE1_PLAN.md WP2 step 4 always required this; until
+        2026-12-11 the ledger checked neither half.
+
+        The BTCUSD leg is the collateral check the asset leg cannot
+        do: the lock was sized at propose time from an
+        operator-supplied BTC price, and until 2026-12-12 nothing
+        re-priced the collateral at mint -- proposing at 10x the
+        real BTC price locked 3,789 sats and minted US$ 10 of
+        supply at an 18% real collateral ratio, far below the
+        150% liquidation line (a BTC crash between propose and
+        mint does the same thing honestly). Mint now requires a
+        fresh BTCUSD TWAP attestation from the same pinned oracle
+        and refuses, state unchanged, if the locked sats are worth
+        at or below the liquidation line against the minted value
+        (the line is inclusive, WHITEPAPER.md section 3.4, and the
+        comparison is exact -- ``_at_or_below_liquidation_line`` --
+        not the rounded bps): a vault must never be born
+        liquidatable. The floor is the
+        liquidation line, not the 180% target, because Phase 1 has
+        no top-up and no abort path -- a target floor would refuse
+        almost every honest mint whose lock confirmed after any
+        downtick and strand it in LOCKED. A mint that lands below
+        target but above the line is recorded (``mint_cr_bps``)
+        and flagged in ``status()`` as ``thin_mint_vaults`` so the
+        consumed buffer is visible, never silent.
+
+        The backing itself is re-checked at issuance too, when
+        ``lock_unspent_evidence`` is supplied (the operator CLI
+        always fetches it, ``require_lock_unspent=True``):
+        ``lock-chain`` proved the UTXO existed at booking time,
+        but mint may come hours or days later, after a cooperative
+        spend, a matured refund, or a reorg erased it. Until
+        2026-12-12 nothing re-asked the chain, so supply could be
+        issued against backing that had already left, and the
+        first symptom would be a release that can never confirm.
+        The evidence must name this vault's lock UTXO and say
+        unspent + still confirmed; it is recorded on the vault,
+        and ``status()`` flags chain-locked mints without it
+        (``mint_lock_unspent_unchecked_vaults``) so a library or
+        pre-guard mint never passes as WP5 evidence. The CLI
+        requirement also refuses a lock that was never
+        chain-checked at all: caller-supplied lock numbers are
+        not backing an operator mint may issue against.
+        """
+        vault = self._vault(vault_id)
+        if vault["state"] != "LOCKED":
+            raise LedgerError(f"vault is {vault['state']}, need LOCKED to mint")
+        oracle_pubkey = self._require_pinned_oracle(
+            pinned_oracle_pubkey_hex, "mint")
+        refund = vault.get("refund_evidence")
+        if vault.get("lock_chain_verified") and not refund:
+            raise LedgerError(
+                "chain-locked vault has no recorded pre-signed "
+                "refund; refusing to mint against collateral "
+                "with no unilateral exit (record the refund "
+                "first)")
+        if refund and refund.get("locktime_unix", 0) \
+                < now_unix + REFUND_MIN_LEAD_SECS:
+            # The 6h lead demanded when the refund was recorded
+            # must still hold at issuance, not only at recording:
+            # record at T with locktime T+6h, mint at T+6h-1m, and
+            # the supply is born against collateral the user can
+            # spend alone a minute later -- the matured-refund
+            # refusal below this threshold never got a chance to
+            # fire. Mint is the moment supply is created, so mint
+            # is where the lead is re-checked.
+            raise LedgerError(
+                f"recorded refund locktime "
+                f"{refund.get('locktime_unix')} is less than "
+                f"{REFUND_MIN_LEAD_SECS // 3_600}h ahead of "
+                f"{now_unix}; minting now would issue supply "
+                "against backing the user can spend alone almost "
+                "immediately (close or re-propose with a later "
+                "refund)")
+        self._require_lock_unspent(
+            vault, lock_unspent_evidence, require_lock_unspent,
+            "mint")
+        confidence_cap = _effective_confidence_cap(max_confidence_bps)
+        att = verify_attestation(signed_attestation,
+                                 pinned_oracle_pubkey_hex, now_unix,
+                                 max_age_secs, confidence_cap)
+        if att["asset"] != vault["asset"]:
+            raise LedgerError(
+                f"attestation is for {att['asset']}, vault is {vault['asset']}")
+        _require_phase1_provenance(att, "mint")
+        if signed_btc_attestation is None:
+            raise LedgerError(
+                "mint needs a fresh BTCUSD attestation to re-price "
+                "the collateral; refusing to mint against the "
+                "operator-supplied propose-time BTC price alone")
+        btc_att = verify_attestation(
+            signed_btc_attestation, pinned_oracle_pubkey_hex,
+            now_unix, None, confidence_cap)
+        if btc_att["asset"] != "BTCUSD":
+            raise LedgerError(
+                f"collateral attestation is for {btc_att['asset']}, "
+                "need BTCUSD")
+        _require_phase1_provenance(btc_att, "mint")
+        self._require_attestation_not_replayed(att, "mint")
+        self._require_attestation_not_replayed(btc_att, "mint")
+        collateral = collateral_value_cents(
+            vault["locked_sats"], btc_att["price_usd_cents"])
+        mint_cr = cr_bps(collateral,
+                         vault["minted_value_usd_cents"])
+        if _at_or_below_liquidation_line(
+                vault["locked_sats"], btc_att["price_usd_cents"],
+                vault["minted_value_usd_cents"]):
+            raise LedgerError(
+                f"collateral ratio at mint is {mint_cr} bps "
+                f"({vault['locked_sats']} sats worth {collateral} "
+                f"cents at the attested BTC price, against "
+                f"{vault['minted_value_usd_cents']} cents minted), "
+                f"at or below the {LIQUIDATION_CR_BPS} bps "
+                "liquidation line (inclusive); refusing to mint a "
+                "vault that is born liquidatable (re-propose at a "
+                "current BTC price)")
+        if mldsa_verifier is None:
+            def mldsa_verifier(pubkey, signature):
+                return _mldsa.verify_mint(
+                    pubkey, signature, vault["vault_id"], vault["asset"],
+                    vault["minted_value_usd_cents"],
+                    vault["collateral_ratio_bps"],
+                    vault["btc_price_usd_cents_at_propose"],
+                    vault["required_lock_sats"],
+                    vault["created_at_unix"])
+        authorisation = self._verify_hybrid_authorisation(
+            vault, "mint", mint_message(vault), user_pubkey_hex,
+            schnorr_signature_hex, mldsa_signature_hex,
+            mldsa_pubkey_hex, mldsa_verifier,
+            require_mldsa_pin=require_mldsa_pin)
+        fee = fee_cents(vault["minted_value_usd_cents"], MINT_FEE_BPS)
+        self._transition(vault, "LOCKED", "MINTED", now_unix,
+                         f"mint fee {fee} cents, attested "
+                         f"{att['asset']} {att['price_usd_cents']} cents "
+                         f"via {att['source']}; collateral "
+                         f"{collateral} cents, CR {mint_cr} bps at "
+                         f"attested BTC {btc_att['price_usd_cents']} "
+                         "cents; hybrid authorisation "
+                         "verified (Schnorr + ML-DSA-65)"
+                         + ("; lock UTXO re-checked unspent on "
+                            "chain at mint"
+                            if lock_unspent_evidence else ""))
+        vault["mint_fee_cents"] = fee
+        vault["mint_oracle_pubkey"] = oracle_pubkey
+        vault["mint_attestation"] = att
+        vault["mint_btc_attestation"] = btc_att
+        vault["mint_collateral_cents"] = collateral
+        vault["mint_cr_bps"] = mint_cr
+        vault["mint_authorisation"] = authorisation
+        if lock_unspent_evidence is not None:
+            vault["mint_lock_unspent_evidence"] = \
+                lock_unspent_evidence
+        self.state["synthetic_supply_cents"] += (
+            vault["minted_value_usd_cents"] - fee)
+        self._collect_fee(fee)
+        self._record_accepted_attestations((att, btc_att))
+        return vault
+
+    def burn(self, vault_id, user_pubkey_hex, schnorr_signature_hex,
+             mldsa_signature_hex, now_unix, mldsa_pubkey_hex=None,
+             mldsa_verifier=None, require_mldsa_pin=False,
+             lock_unspent_evidence=None, require_lock_unspent=False):
+        """Burn requires BOTH halves of the hybrid authorisation.
+
+        ``mldsa_pubkey_hex`` must be the ML-DSA-65 verifying key
+        bound to the vault at propose time (fingerprint check);
+        ``mldsa_verifier(pubkey, signature, vault_id, release_sats)``
+        defaults to the Rust binary via ``mldsa.verify_burn`` and is
+        injectable only so unit tests can exercise the ledger logic
+        without cargo. Missing key or verifier failure refuses the
+        burn (fail closed).
+
+        The backing is re-checked too, when evidence is supplied
+        (the operator CLI always fetches it): until 2026-12-12
+        burn trusted the mint-time state, so a lock spent since
+        mint -- matured refund, cooperative spend, reorg --
+        still burned cleanly, destroying the supply, charging
+        the redeem fee, and booking a release that could never
+        confirm. The user's claim record is worth more than a
+        clean-looking burn, so a spent lock refuses, state
+        unchanged, as an incident.
+        """
+        vault = self._vault(vault_id)
+        if vault["state"] != "MINTED":
+            raise LedgerError(f"vault is {vault['state']}, need MINTED to burn")
+        self._require_lock_unspent(
+            vault, lock_unspent_evidence, require_lock_unspent,
+            "burn")
+        if mldsa_verifier is None:
+            def verify(pubkey, signature):
+                return _mldsa.verify_burn(
+                    pubkey, signature, vault_id,
+                    release_sats(vault["locked_sats"]))
+        else:
+            def verify(pubkey, signature):
+                return mldsa_verifier(
+                    pubkey, signature, vault_id,
+                    release_sats(vault["locked_sats"]))
+        authorisation = self._verify_hybrid_authorisation(
+            vault, "burn", burn_message(vault), user_pubkey_hex,
+            schnorr_signature_hex, mldsa_signature_hex,
+            mldsa_pubkey_hex, verify,
+            require_mldsa_pin=require_mldsa_pin)
+        fee = fee_cents(vault["minted_value_usd_cents"], MINT_FEE_BPS)
+        redeem_fee = fee_cents(vault["minted_value_usd_cents"],
+                               REDEEM_FEE_BPS)
+        self._transition(
+            vault, "MINTED", "BURNED", now_unix,
+            f"release {release_sats(vault['locked_sats'])} sats; "
+            f"hybrid authorisation verified (Schnorr + ML-DSA-65)"
+            + ("; lock UTXO re-checked unspent on chain at burn"
+               if lock_unspent_evidence else ""))
+        vault["redeem_fee_cents"] = redeem_fee
+        vault["burn_authorisation"] = authorisation
+        if lock_unspent_evidence is not None:
+            vault["burn_lock_unspent_evidence"] = \
+                lock_unspent_evidence
+        self.state["synthetic_supply_cents"] -= (
+            vault["minted_value_usd_cents"] - fee)
+        self._collect_fee(redeem_fee)
+        return vault
+
+    def release(self, vault_id, txid, now_unix):
+        """Book a release from a caller-supplied txid only.
+
+        Offline demo/tests path: recorded UNVERIFIED. The operator
+        path is ``release_verified`` (release-chain), which books
+        the amount actually paid from chain-checked evidence.
+        """
+        vault = self._vault(vault_id)
+        if len(txid) != 64 or any(c not in "0123456789abcdef"
+                                  for c in txid.lower()):
+            raise LedgerError("release txid must be 64 hex characters")
+        self._require_unclaimed_release(vault, txid)
+        self._transition(
+            vault, "BURNED", "RELEASED", now_unix,
+            f"release {txid} {release_sats(vault['locked_sats'])} sats"
+            " [UNVERIFIED caller-supplied, not chain-checked]")
+        vault["release_txid"] = txid
+        vault["released_sats"] = release_sats(vault["locked_sats"])
+        vault["release_chain_verified"] = False
+        return vault
+
+    def _require_release_broadcastable(self, vault, evidence):
+        """Every refusal decidable locally, before any POST.
+
+        Shared by ``record_release_broadcast`` and the CLI (which
+        validates the raw tx, runs this, and only then broadcasts
+        -- a release the ledger would refuse to book must never
+        reach the network, because the POST is what moves the
+        sats: until 2026-12-12 the CLI checked only the payout
+        address before sending, so release-broadcast on a MINTED
+        (not yet burned) vault posted the cooperative spend --
+        collateral returned while the synthetic was outstanding --
+        and only the booking was refused; a second, different
+        signed release likewise posted before its refusal).
+        Returns the release txid.
+        """
+        if vault["state"] != "BURNED":
+            raise LedgerError(
+                f"vault is {vault['state']}, need BURNED to broadcast "
+                "a release")
+        lock_ev = vault.get("lock_evidence")
+        if not lock_ev:
+            raise LedgerError(
+                "release broadcast needs chain-checked lock evidence "
+                "(lock-chain first); refusing to spend against "
+                "caller-supplied lock numbers")
+        # A bound vault's release must spend the bound address,
+        # even if a hand-edited state file carries lock evidence
+        # naming another one.
+        if vault.get("vault_address") and \
+                evidence.get("vault_address") != vault["vault_address"]:
+            raise LedgerError(
+                f"release evidence vault address "
+                f"{evidence.get('vault_address')!r} is not this "
+                f"vault's bound MuSig2 address "
+                f"{vault['vault_address']!r}")
+        nominal = release_sats(vault["locked_sats"])
+        checks = (
+            (evidence.get("lock_txid"), vault["lock_txid"], "lock txid"),
+            (evidence.get("lock_vout_index"), lock_ev["vout_index"],
+             "lock vout index"),
+            (evidence.get("vault_address"), lock_ev["vault_address"],
+             "vault address"),
+            (evidence.get("locked_sats"), vault["locked_sats"],
+             "locked sats"),
+            (evidence.get("expected_release_sats"), nominal,
+             "nominal release"),
+        )
+        for got, want, label in checks:
+            if got != want:
+                raise LedgerError(
+                    f"broadcast evidence {label} {got!r} does not match "
+                    f"this vault's {want!r}")
+        paid = evidence.get("paid_sats")
+        if not isinstance(paid, int) or isinstance(paid, bool) or \
+                not 0 < paid <= nominal or \
+                paid + evidence.get("onchain_fee_sats", -1) != nominal or \
+                evidence.get("miner_fee_sats") != \
+                vault["locked_sats"] - paid or \
+                evidence.get("redeem_fee_sats") != \
+                vault["locked_sats"] - nominal:
+            raise LedgerError(
+                "broadcast evidence fee decomposition does not sum: "
+                "paid + on-chain fee must equal the nominal release")
+        if evidence.get("signature_verified") is not True:
+            raise LedgerError(
+                "broadcast evidence has no locally verified witness "
+                "signature; refusing to record it")
+        user_address = evidence.get("user_address")
+        self._require_bound_payout_address(
+            vault, user_address, "release broadcast")
+        txid = evidence.get("txid")
+        if not isinstance(txid, str) or len(txid) != 64 or \
+                any(c not in "0123456789abcdef" for c in txid.lower()):
+            raise LedgerError("broadcast evidence txid is not 64 hex")
+        existing = vault.get("release_broadcast")
+        if existing and existing.get("txid") != txid:
+            raise LedgerError(
+                f"a different release tx {existing.get('txid')} was "
+                f"already broadcast for this vault; refusing {txid} "
+                "(no RBF at sequence MAX — resolve manually)")
+        self._require_unclaimed_release(vault, txid)
+        return txid
+
+    def record_release_broadcast(self, vault_id, evidence, now_unix):
+        """Record a validated/broadcast release; vault stays BURNED.
+
+        Broadcast is not settlement: the vault closes only when
+        ``release_verified`` confirms this same txid on chain. A
+        second, different release txid is refused — sequence MAX
+        means no RBF, so a different spend of the lock UTXO is a
+        double-spend attempt or an operator error, either way a
+        human decision, not a silent overwrite. Re-recording the
+        same txid is idempotent (safe retry after a crash).
+        """
+        vault = self._vault(vault_id)
+        txid = self._require_release_broadcastable(vault, evidence)
+        existing = vault.get("release_broadcast")
+        if existing and existing.get("txid") == txid:
+            return vault
+        paid = evidence["paid_sats"]
+        nominal = release_sats(vault["locked_sats"])
+        user_address = evidence["user_address"]
+        vault["release_broadcast"] = evidence
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault["vault_id"],
+            "from": "BURNED", "to": "BURNED",
+            "detail": f"release broadcast {txid} pays {paid} sats to "
+                      f"{user_address} (nominal {nominal}, on-chain "
+                      f"fee {evidence['onchain_fee_sats']}); awaiting "
+                      "release-chain confirmation"})
+        return vault
+
+    def release_verified(self, vault_id, evidence, now_unix):
+        """Release from chain-checked evidence (signet.verify_release_tx).
+
+        The evidence is re-checked against this vault here, so a
+        caller cannot pair another vault's release (or tampered
+        numbers) with this one: lock txid/vout/address and locked
+        amount must match the recorded lock evidence, and the fee
+        decomposition must sum exactly. Books the amount actually
+        paid to the user, not the nominal release.
+        """
+        vault = self._vault(vault_id)
+        lock_ev = vault.get("lock_evidence")
+        if not lock_ev:
+            raise LedgerError(
+                "chain-checked release needs chain-checked lock "
+                "evidence (lock-chain first); refusing to verify a "
+                "release against caller-supplied lock numbers")
+        # A bound vault's release must spend the bound address,
+        # even if a hand-edited state file carries lock evidence
+        # naming another one.
+        if vault.get("vault_address") and \
+                evidence.get("vault_address") != vault["vault_address"]:
+            raise LedgerError(
+                f"release evidence vault address "
+                f"{evidence.get('vault_address')!r} is not this "
+                f"vault's bound MuSig2 address "
+                f"{vault['vault_address']!r}")
+        nominal = release_sats(vault["locked_sats"])
+        checks = (
+            (evidence.get("lock_txid"), vault["lock_txid"], "lock txid"),
+            (evidence.get("lock_vout_index"), lock_ev["vout_index"],
+             "lock vout index"),
+            (evidence.get("vault_address"), lock_ev["vault_address"],
+             "vault address"),
+            (evidence.get("locked_sats"), vault["locked_sats"],
+             "locked sats"),
+            (evidence.get("expected_release_sats"), nominal,
+             "nominal release"),
+        )
+        for got, want, label in checks:
+            if got != want:
+                raise LedgerError(
+                    f"release evidence {label} {got!r} does not match "
+                    f"this vault's {want!r}")
+        paid = evidence.get("paid_sats")
+        if not isinstance(paid, int) or isinstance(paid, bool) or \
+                not 0 < paid <= nominal:
+            raise LedgerError(
+                f"release evidence paid {paid!r} sats, outside "
+                f"1..{nominal}")
+        if paid + evidence.get("onchain_fee_sats", -1) != nominal or \
+                evidence.get("miner_fee_sats") != \
+                vault["locked_sats"] - paid or \
+                evidence.get("redeem_fee_sats") != \
+                vault["locked_sats"] - nominal:
+            raise LedgerError(
+                "release evidence fee decomposition does not sum: "
+                "paid + on-chain fee must equal the nominal release")
+        user_address = evidence.get("user_address")
+        self._require_bound_payout_address(
+            vault, user_address, "release")
+        txid = evidence.get("txid")
+        if not isinstance(txid, str) or len(txid) != 64 or \
+                any(c not in "0123456789abcdef" for c in txid.lower()):
+            raise LedgerError("release evidence txid is not 64 hex")
+        broadcast = vault.get("release_broadcast")
+        if broadcast and broadcast.get("txid") != txid:
+            raise LedgerError(
+                f"confirmed release {txid} is not the broadcast "
+                f"release {broadcast.get('txid')}; refusing to book "
+                "a different spend of the lock UTXO")
+        self._require_unclaimed_release(vault, txid)
+        self._transition(
+            vault, "BURNED", "RELEASED", now_unix,
+            f"release {txid} paid {paid} sats to {user_address} "
+            f"(nominal {nominal}, on-chain fee "
+            f"{evidence['onchain_fee_sats']}, "
+            f"{evidence.get('confirmations')} conf, chain-checked)")
+        vault["release_txid"] = txid
+        vault["released_sats"] = paid
+        vault["release_chain_verified"] = True
+        vault["release_evidence"] = evidence
+        return vault
+
+    def _require_recorded_refund_settlement(self, vault, evidence,
+                                              label):
+        """Evidence must be THE recorded pre-signed refund, exactly.
+
+        The recorded refund's txid was known before funding, so
+        settlement accepts that txid and no other: a different
+        spend of the lock UTXO -- even one with the same shape,
+        amounts and destination -- is not the exit both parties
+        pre-signed, and booking it as the refund would rewrite
+        what was agreed. Amounts must decompose as the full lock
+        (paid + miner fee, redeem fee zero) at the recorded
+        locktime, to a bound payout address.
+        """
+        recorded = vault.get("refund_evidence")
+        if not recorded:
+            raise LedgerError(
+                f"{label} needs a recorded pre-signed refund "
+                "(refund-record first); there is no agreed exit "
+                "to settle")
+        lock_ev = vault.get("lock_evidence")
+        if not lock_ev:
+            raise LedgerError(
+                f"{label} needs chain-checked lock evidence "
+                "(lock-chain first); refusing to settle against "
+                "caller-supplied lock numbers")
+        if vault.get("vault_address") and \
+                evidence.get("vault_address") != vault["vault_address"]:
+            raise LedgerError(
+                f"{label} evidence vault address "
+                f"{evidence.get('vault_address')!r} is not this "
+                f"vault's bound MuSig2 address "
+                f"{vault['vault_address']!r}")
+        checks = (
+            (evidence.get("kind"), "refund", "kind"),
+            (evidence.get("txid"), recorded.get("txid"), "txid"),
+            (evidence.get("lock_txid"), vault["lock_txid"],
+             "lock txid"),
+            (evidence.get("lock_vout_index"), lock_ev["vout_index"],
+             "lock vout index"),
+            (evidence.get("vault_address"), lock_ev["vault_address"],
+             "vault address"),
+            (evidence.get("locked_sats"), vault["locked_sats"],
+             "locked sats"),
+            (evidence.get("locktime_unix"),
+             recorded.get("locktime_unix"), "locktime"),
+            (evidence.get("redeem_fee_sats"), 0, "redeem fee"),
+        )
+        for got, want, field in checks:
+            if got != want:
+                raise LedgerError(
+                    f"{label} evidence {field} {got!r} does not "
+                    f"match this vault's recorded refund {want!r}")
+        paid = evidence.get("paid_sats")
+        if not isinstance(paid, int) or isinstance(paid, bool) or \
+                not 0 < paid <= vault["locked_sats"] or \
+                paid + evidence.get("miner_fee_sats", -1) != \
+                vault["locked_sats"] or \
+                evidence.get("onchain_fee_sats") != \
+                evidence.get("miner_fee_sats"):
+            raise LedgerError(
+                f"{label} evidence fee decomposition does not sum: "
+                "paid + miner fee must equal the full lock (a "
+                "refund charges no redeem fee)")
+        self._require_bound_payout_address(
+            vault, evidence.get("user_address"), label)
+        # Decidable locally, so decided here: a refund txid some
+        # other vault already claims must be refused before the
+        # broadcast POST, not after it (record_refund_broadcast
+        # re-checks through this same path).
+        self._require_unclaimed_release(vault, evidence["txid"])
+        return recorded
+
+    def _require_refund_settleable(self, vault, label):
+        if vault["state"] == "LOCKED":
+            return
+        if vault["state"] in ("MINTED", "BURNED"):
+            raise LedgerError(
+                f"vault is {vault['state']}; a refund settling "
+                "against an open position returns the collateral "
+                "while the synthetic is outstanding -- that is "
+                "an incident/default event, not a clean refund, "
+                "and this ledger will not book it as one "
+                "(status flags it; the expiry-term policy is "
+                "still open, research/sota-dlc.md Q6)")
+        raise LedgerError(
+            f"vault is {vault['state']}, need LOCKED (funded, "
+            f"not yet minted) to settle a refund via {label}")
+
+    def record_refund_broadcast(self, vault_id, evidence, now_unix):
+        """Record a validated/broadcast matured refund; stays LOCKED.
+
+        Broadcast is not settlement: the vault closes only when
+        ``refund_verified`` confirms this same txid on chain.
+        Re-recording the same txid is idempotent (safe retry).
+        """
+        vault = self._vault(vault_id)
+        self._require_refund_settleable(vault, "refund broadcast")
+        recorded = self._require_recorded_refund_settlement(
+            vault, evidence, "refund broadcast")
+        if evidence.get("signature_verified") is not True:
+            raise LedgerError(
+                "broadcast evidence has no locally verified witness "
+                "signature; refusing to record it")
+        if evidence.get("broadcast") is not True:
+            raise LedgerError(
+                "broadcast evidence does not claim broadcast; a "
+                "dry-run validation records nothing")
+        if now_unix < recorded["locktime_unix"]:
+            raise LedgerError(
+                f"refund locktime {recorded['locktime_unix']} has "
+                f"not matured at {now_unix}; refusing to record "
+                "a broadcast the network would reject as non-final")
+        existing = vault.get("refund_broadcast")
+        if existing:
+            if existing.get("txid") == evidence["txid"]:
+                return vault
+            raise LedgerError(
+                f"a different refund tx {existing.get('txid')} was "
+                "already broadcast for this vault; refusing "
+                f"{evidence['txid']}")
+        self._require_unclaimed_release(vault, evidence["txid"])
+        vault["refund_broadcast"] = evidence
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault["vault_id"],
+            "from": "LOCKED", "to": "LOCKED",
+            "detail": f"refund broadcast {evidence['txid']} pays "
+                      f"{evidence['paid_sats']} sats to "
+                      f"{evidence['user_address']} (full lock "
+                      f"{vault['locked_sats']}, miner fee "
+                      f"{evidence['miner_fee_sats']}); awaiting "
+                      "refund-chain confirmation"})
+        return vault
+
+    def refund_verified(self, vault_id, evidence, now_unix):
+        """Settle a confirmed refund: LOCKED -> REFUNDED.
+
+        Pre-mint only: no synthetic was issued against this
+        vault, so returning the full lock closes it cleanly and
+        supply does not move. Books the amount actually paid.
+        """
+        vault = self._vault(vault_id)
+        self._require_refund_settleable(vault, "refund-chain")
+        self._require_recorded_refund_settlement(
+            vault, evidence, "refund-chain")
+        confirmations = evidence.get("confirmations")
+        if not isinstance(confirmations, int) or \
+                isinstance(confirmations, bool) or confirmations < 1:
+            raise LedgerError(
+                "refund-chain evidence carries no confirmation "
+                "count; an unconfirmed refund settles nothing")
+        broadcast = vault.get("refund_broadcast")
+        if broadcast and broadcast.get("txid") != evidence["txid"]:
+            raise LedgerError(
+                f"confirmed refund {evidence['txid']} is not the "
+                f"broadcast refund {broadcast.get('txid')}; "
+                "refusing to book a different spend of the lock "
+                "UTXO")
+        self._require_unclaimed_release(vault, evidence["txid"])
+        paid = evidence["paid_sats"]
+        self._transition(
+            vault, "LOCKED", "REFUNDED", now_unix,
+            f"refund {evidence['txid']} paid {paid} sats to "
+            f"{evidence['user_address']} (full lock "
+            f"{vault['locked_sats']}, miner fee "
+            f"{evidence['miner_fee_sats']}, {confirmations} conf, "
+            "chain-checked; no synthetic was minted)")
+        vault["refund_txid"] = evidence["txid"]
+        vault["refunded_sats"] = paid
+        vault["refund_chain_verified"] = True
+        vault["refund_settlement_evidence"] = evidence
+        return vault
+
+    def _require_seizure_broadcastable(self, vault, evidence):
+        """Every refusal decidable locally, before any POST.
+
+        Shared by ``record_seizure_broadcast`` and the CLI (which
+        validates the raw tx, runs this, and only then broadcasts
+        -- a seizure the ledger would refuse to book must never
+        reach the network, because the POST is what moves the
+        sats). Returns the seizure txid.
+        """
+        if vault["state"] not in ("LIQUIDATED", "DEFAULTED"):
+            raise LedgerError(
+                f"vault is {vault['state']}, need LIQUIDATED or "
+                "DEFAULTED to broadcast a seized-collateral "
+                "disposition; spending a live position's lock "
+                "is not a seizure")
+        lock_ev = vault.get("lock_evidence")
+        if not lock_ev:
+            raise LedgerError(
+                "seizure broadcast needs chain-checked lock "
+                "evidence (lock-chain first); refusing to spend "
+                "against caller-supplied lock numbers")
+        if vault.get("vault_address") and \
+                evidence.get("vault_address") != vault["vault_address"]:
+            raise LedgerError(
+                f"seizure evidence vault address "
+                f"{evidence.get('vault_address')!r} is not this "
+                f"vault's bound MuSig2 address "
+                f"{vault['vault_address']!r}")
+        checks = (
+            (evidence.get("kind"), "seizure", "kind"),
+            (evidence.get("lock_txid"), vault["lock_txid"],
+             "lock txid"),
+            (evidence.get("lock_vout_index"), lock_ev["vout_index"],
+             "lock vout index"),
+            (evidence.get("vault_address"), lock_ev["vault_address"],
+             "vault address"),
+            (evidence.get("locked_sats"), vault["locked_sats"],
+             "locked sats"),
+        )
+        for got, want, field in checks:
+            if got != want:
+                raise LedgerError(
+                    f"seizure evidence {field} {got!r} does not "
+                    f"match this vault's {want!r}")
+        outputs = evidence.get("outputs")
+        if not isinstance(outputs, list) or not outputs:
+            raise LedgerError(
+                "seizure evidence carries no outputs; nothing "
+                "was seized")
+        for output in outputs:
+            if not isinstance(output, dict) or \
+                    not isinstance(output.get("address"), str) or \
+                    not output["address"].startswith("tb1") or \
+                    not isinstance(output.get("sats"), int) or \
+                    isinstance(output.get("sats"), bool) or \
+                    output["sats"] <= 0:
+                raise LedgerError(
+                    f"seizure evidence output {output!r} is not a "
+                    "positive Signet payment")
+            if output["address"] == lock_ev["vault_address"]:
+                raise LedgerError(
+                    "seizure pays the vault address itself; the "
+                    "sats would still sit in the vault, so that "
+                    "is not a disposition")
+        seized = sum(o["sats"] for o in outputs)
+        if evidence.get("seized_sats") != seized or \
+                seized + evidence.get("miner_fee_sats", -1) != \
+                vault["locked_sats"]:
+            raise LedgerError(
+                "seizure evidence decomposition does not sum: "
+                "outputs + miner fee must equal the full lock")
+        if evidence.get("signature_verified") is not True:
+            raise LedgerError(
+                "broadcast evidence has no locally verified "
+                "witness signature; refusing to record it")
+        txid = evidence.get("txid")
+        if not isinstance(txid, str) or len(txid) != 64 or \
+                any(c not in "0123456789abcdef" for c in txid.lower()):
+            raise LedgerError("broadcast evidence txid is not 64 hex")
+        recorded_refund = vault.get("refund_evidence") or {}
+        if recorded_refund.get("txid", "").lower() == txid.lower():
+            raise LedgerError(
+                "this tx is the recorded pre-signed refund; it "
+                "returns the full lock on top of the written-off "
+                "synthetic (double recovery) and will not be "
+                "broadcast as a seizure -- treat it as an incident")
+        existing = vault.get("seizure_broadcast")
+        if existing and existing.get("txid", "").lower() != txid.lower():
+            raise LedgerError(
+                f"a different seizure tx {existing.get('txid')} "
+                f"was already broadcast for this vault; refusing "
+                f"{txid} (no RBF at sequence MAX -- resolve "
+                "manually)")
+        booked = vault.get("seizure_txid")
+        if booked and booked.lower() != txid.lower():
+            raise LedgerError(
+                f"a different seizure tx {booked} was already "
+                f"booked for this vault; refusing {txid}")
+        self._require_unclaimed_release(vault, txid)
+        return txid
+
+    def record_seizure_broadcast(self, vault_id, evidence, now_unix):
+        """Record a validated/broadcast seizure; state unchanged.
+
+        Broadcast is not settlement: the collateral stays
+        flagged unsettled (and the matured-refund flag stays up)
+        until ``seizure_verified`` confirms this same txid on
+        chain. A second, different seizure txid is refused --
+        sequence MAX means no RBF, so a different spend is a
+        double-spend attempt or an operator error. Re-recording
+        the same txid is idempotent. Honest limit: signing the
+        seizure needs both party keys (cooperative), so a
+        liquidated user who refuses cannot be seized against
+        this way; the non-cooperative path is the DLC CET
+        machinery (research/sota-dlc.md), not this ledger.
+        """
+        vault = self._vault(vault_id)
+        txid = self._require_seizure_broadcastable(vault, evidence)
+        existing = vault.get("seizure_broadcast")
+        if existing and existing.get("txid", "").lower() == txid.lower():
+            return vault
+        vault["seizure_broadcast"] = evidence
+        destinations = ", ".join(
+            f"{o['sats']} sats to {o['address']}"
+            for o in evidence["outputs"])
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault["vault_id"],
+            "from": vault["state"], "to": vault["state"],
+            "detail": f"seizure broadcast {txid} disposes of the "
+                      f"lock: {destinations} (miner fee "
+                      f"{evidence['miner_fee_sats']}); awaiting "
+                      "seizure-chain confirmation -- collateral "
+                      "still unsettled until then"})
+        return vault
+
+    def seizure_verified(self, vault_id, evidence, now_unix):
+        """Book the seized-collateral disposition of a liquidated
+        or defaulted vault from chain-checked evidence
+        (signet.verify_seizure_tx).
+
+        Liquidation is accounting only; this records where the
+        locked sats actually went when the lock UTXO was spent,
+        clearing ``liquidation_collateral_unsettled_vaults``. The
+        state stays LIQUIDATED/DEFAULTED (the distinction is the
+        haircut record) and supply does not move -- it was
+        written off at liquidation. Destination policy (fund,
+        user residual, keeper) is not settled in Phase 1, so
+        outputs are recorded verbatim, not judged; what is
+        refused is booking anything that is not this vault's
+        lock spend, the recorded pre-signed refund (that is the
+        double-recovery incident, never a seizure), or a second
+        different disposition. Re-booking the same txid is
+        idempotent (safe retry after a crash).
+        """
+        vault = self._vault(vault_id)
+        if vault["state"] not in ("LIQUIDATED", "DEFAULTED"):
+            raise LedgerError(
+                f"vault is {vault['state']}, need LIQUIDATED or "
+                "DEFAULTED to book a seized-collateral disposition; "
+                "spending a live position's lock is not a seizure")
+        lock_ev = vault.get("lock_evidence")
+        if not lock_ev:
+            raise LedgerError(
+                "seizure-chain needs chain-checked lock evidence "
+                "(lock-chain first); refusing to verify a seizure "
+                "against caller-supplied lock numbers")
+        if vault.get("vault_address") and \
+                evidence.get("vault_address") != vault["vault_address"]:
+            raise LedgerError(
+                f"seizure evidence vault address "
+                f"{evidence.get('vault_address')!r} is not this "
+                f"vault's bound MuSig2 address "
+                f"{vault['vault_address']!r}")
+        checks = (
+            (evidence.get("kind"), "seizure", "kind"),
+            (evidence.get("lock_txid"), vault["lock_txid"],
+             "lock txid"),
+            (evidence.get("lock_vout_index"), lock_ev["vout_index"],
+             "lock vout index"),
+            (evidence.get("vault_address"), lock_ev["vault_address"],
+             "vault address"),
+            (evidence.get("locked_sats"), vault["locked_sats"],
+             "locked sats"),
+        )
+        for got, want, field in checks:
+            if got != want:
+                raise LedgerError(
+                    f"seizure evidence {field} {got!r} does not "
+                    f"match this vault's {want!r}")
+        outputs = evidence.get("outputs")
+        if not isinstance(outputs, list) or not outputs:
+            raise LedgerError(
+                "seizure evidence carries no outputs; nothing "
+                "was seized")
+        for output in outputs:
+            if not isinstance(output, dict) or \
+                    not isinstance(output.get("address"), str) or \
+                    not output["address"].startswith("tb1") or \
+                    not isinstance(output.get("sats"), int) or \
+                    isinstance(output.get("sats"), bool) or \
+                    output["sats"] <= 0:
+                raise LedgerError(
+                    f"seizure evidence output {output!r} is not a "
+                    "positive Signet payment")
+            if output["address"] == lock_ev["vault_address"]:
+                raise LedgerError(
+                    "seizure pays the vault address itself; the "
+                    "sats would still sit in the vault, so that "
+                    "is not a disposition")
+        seized = sum(o["sats"] for o in outputs)
+        if evidence.get("seized_sats") != seized or \
+                seized + evidence.get("miner_fee_sats", -1) != \
+                vault["locked_sats"]:
+            raise LedgerError(
+                "seizure evidence decomposition does not sum: "
+                "outputs + miner fee must equal the full lock")
+        confirmations = evidence.get("confirmations")
+        if not isinstance(confirmations, int) or \
+                isinstance(confirmations, bool) or confirmations < 1:
+            raise LedgerError(
+                "seizure evidence carries no confirmation count; "
+                "an unconfirmed spend settles nothing")
+        txid = evidence.get("txid")
+        if not isinstance(txid, str) or len(txid) != 64 or \
+                any(c not in "0123456789abcdef" for c in txid.lower()):
+            raise LedgerError("seizure evidence txid is not 64 hex")
+        recorded_refund = vault.get("refund_evidence") or {}
+        if recorded_refund.get("txid", "").lower() == txid.lower():
+            raise LedgerError(
+                "this tx is the recorded pre-signed refund; it "
+                "returns the full lock on top of the written-off "
+                "synthetic (double recovery) and will not be "
+                "booked as a seizure -- treat it as an incident")
+        broadcast = vault.get("seizure_broadcast")
+        if broadcast and broadcast.get("txid", "").lower() != \
+                txid.lower():
+            raise LedgerError(
+                f"confirmed seizure {txid} is not the broadcast "
+                f"seizure {broadcast.get('txid')}; refusing to "
+                "book a different spend of the lock UTXO")
+        existing = vault.get("seizure_txid")
+        if existing:
+            if existing.lower() == txid.lower():
+                return vault
+            raise LedgerError(
+                f"a different seizure tx {existing} was already "
+                f"booked for this vault; refusing {txid} (the "
+                "lock UTXO spends once -- resolve manually)")
+        self._require_unclaimed_release(vault, txid)
+        vault["seizure_txid"] = txid
+        vault["seized_sats"] = seized
+        vault["seizure_chain_verified"] = True
+        vault["seizure_evidence"] = evidence
+        if vault.get("liquidation") is not None:
+            vault["liquidation"]["collateral_sats_unsettled"] = 0
+        destinations = ", ".join(
+            f"{o['sats']} sats to {o['address']}" for o in outputs)
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault["vault_id"],
+            "from": vault["state"], "to": vault["state"],
+            "detail": f"seizure {txid} disposed of the lock: "
+                      f"{destinations} (miner fee "
+                      f"{evidence['miner_fee_sats']}, "
+                      f"{confirmations} conf, chain-checked; "
+                      "destination policy not judged)"})
+        return vault
+
+    def liquidate(self, vault_id, signed_btc_attestation,
+                  signed_asset_attestation, pinned_oracle_pubkey_hex,
+                  now_unix, max_age_secs=None,
+                  lock_unspent_evidence=None,
+                  require_lock_unspent=False,
+                  max_confidence_bps=None):
+        """Manual liquidation, gated by the math: refused only while
+        the attested collateral ratio is strictly above the 150%
+        line -- the line is inclusive (WHITEPAPER.md sections
+        3.4/10.1), so a position sitting exactly on it liquidates,
+        decided by exact cross-multiplication, not rounded bps
+        (``_at_or_below_liquidation_line``). The
+        oracle attests prices; this ledger decides (WP3 correction).
+        Freshness is kind-aware per leg by default: the BTCUSD leg
+        must be a fresh TWAP (minutes), the equity leg may be the
+        last official close (up to 96h) — the leg that moves 24/7
+        is the one that must be live.
+
+        The backing is re-checked too, when evidence is supplied
+        (the operator CLI always fetches it): until 2026-12-12
+        the draw and haircut were sized from ``locked_sats``
+        alone, so a lock spent since mint -- matured refund,
+        cooperative spend, reorg -- liquidated against phantom
+        collateral and understated the loss the fund and the
+        holders actually bear. A spent lock refuses, state
+        unchanged, as an incident; booking it as an ordinary
+        price liquidation would hide exactly the failure the
+        insurance accounting exists to surface.
+        """
+        vault = self._vault(vault_id)
+        if vault["state"] != "MINTED":
+            raise LedgerError(
+                f"vault is {vault['state']}, need MINTED to liquidate")
+        oracle_pubkey = self._require_pinned_oracle(
+            pinned_oracle_pubkey_hex, "liquidate")
+        self._require_lock_unspent(
+            vault, lock_unspent_evidence, require_lock_unspent,
+            "liquidate")
+        # Same dispersion cap as mint, both legs: a wide or
+        # unknown-dispersion print must not seize a vault either.
+        # (Redemption/burn takes no price and never halts on
+        # dispersion -- ORACLE_SPEC.md section 5.)
+        confidence_cap = _effective_confidence_cap(max_confidence_bps)
+        btc_att = verify_attestation(signed_btc_attestation,
+                                     pinned_oracle_pubkey_hex, now_unix,
+                                     max_age_secs, confidence_cap)
+        asset_att = verify_attestation(signed_asset_attestation,
+                                       pinned_oracle_pubkey_hex, now_unix,
+                                       max_age_secs, confidence_cap)
+        if btc_att["asset"] != "BTCUSD" or asset_att["asset"] != vault["asset"]:
+            raise LedgerError("liquidation needs BTCUSD + vault-asset prices")
+        _require_phase1_provenance(btc_att, "liquidate")
+        _require_phase1_provenance(asset_att, "liquidate")
+        self._require_attestation_not_replayed(btc_att, "liquidate")
+        self._require_attestation_not_replayed(asset_att, "liquidate")
+        # Debt scales with the mirrored asset since mint: units minted
+        # at the mint attestation price, valued at the current price.
+        mint_price = vault["mint_attestation"]["price_usd_cents"]
+        debt = _round_half_up(
+            vault["minted_value_usd_cents"] * asset_att["price_usd_cents"],
+            mint_price)
+        collateral = collateral_value_cents(vault["locked_sats"],
+                                            btc_att["price_usd_cents"])
+        ratio = cr_bps(collateral, debt)
+        if not _at_or_below_liquidation_line(
+                vault["locked_sats"], btc_att["price_usd_cents"],
+                vault["minted_value_usd_cents"]
+                * asset_att["price_usd_cents"], mint_price):
+            raise LedgerError(
+                f"collateral ratio {ratio} bps is above the "
+                f"{LIQUIDATION_CR_BPS} bps liquidation line "
+                "(inclusive); refusing")
+        gap = max(0, debt - collateral)
+        draw = min(gap, self.state["insurance_fund_cents"])
+        haircut = gap - draw
+        new_state = "DEFAULTED" if haircut > 0 else "LIQUIDATED"
+        self._transition(
+            vault, "MINTED", new_state, now_unix,
+            f"CR {ratio} bps, debt {debt} cents, collateral "
+            f"{collateral} cents, fund draw {draw} cents, "
+            f"haircut {haircut} cents"
+            + ("; lock UTXO re-checked unspent on chain at "
+               "liquidation" if lock_unspent_evidence else ""))
+        vault["liquidation"] = {
+            "cr_bps": ratio, "debt_cents": debt,
+            "collateral_cents": collateral, "fund_draw_cents": draw,
+            "haircut_cents": haircut,
+            # Accounting only: this transition moves no sats. The
+            # full lock remains in the vault UTXO, unsettled, until
+            # a seized-collateral settlement is booked (status
+            # flags it as liquidation_collateral_unsettled_vaults).
+            "collateral_sats_unsettled": vault["locked_sats"],
+            "lock_unspent_evidence": lock_unspent_evidence,
+            "oracle_pubkey": oracle_pubkey,
+            "btc_attestation": btc_att, "asset_attestation": asset_att}
+        self.state["insurance_fund_cents"] -= draw
+        self.state["insurance_draws_cents"] += draw
+        self.state["haircuts_cents"] += haircut
+        fee = fee_cents(vault["minted_value_usd_cents"], MINT_FEE_BPS)
+        self.state["synthetic_supply_cents"] -= (
+            vault["minted_value_usd_cents"] - fee)
+        self._record_accepted_attestations((btc_att, asset_att))
+        return vault
+
+    def fund_insurance(self, cents, now_unix):
+        if cents <= 0:
+            raise LedgerError("funding must be positive")
+        self.state["insurance_fund_cents"] += cents
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": None, "from": None,
+            "to": "INSURANCE_FUNDED", "detail": f"+{cents} cents"})
+        return self.state["insurance_fund_cents"]
+
+    def status(self, now_unix=None):
+        supply = self.state["synthetic_supply_cents"]
+        # When each vault minted / liquidated, from the transition
+        # log: the stale-attestation flag below ages the recorded
+        # attestations at the moment they were consumed, not now.
+        minted_at, liquidated_at = {}, {}
+        for entry in self.state["log"]:
+            if entry.get("to") == "MINTED":
+                minted_at[entry.get("vault_id")] = entry.get("at_unix")
+            elif entry.get("to") in ("LIQUIDATED", "DEFAULTED"):
+                liquidated_at[entry.get("vault_id")] = \
+                    entry.get("at_unix")
+
+        def _stale_at_use(att, used_at):
+            return (
+                isinstance(att, dict)
+                and att.get("kind") in PRICE_KINDS
+                and isinstance(att.get("window_secs"), int)
+                and isinstance(att.get("observed_at_unix"), int)
+                and isinstance(used_at, int)
+                and used_at - att["observed_at_unix"]
+                > default_max_age_secs(att))
+
+        # Replay audit: walk the transition log in order and flag
+        # any mint/liquidation priced on a print older than one
+        # an earlier transition already accepted for that asset.
+        # Mint/liquidate now refuse to create these, so a flagged
+        # vault is pre-guard or hand-edited state. A liquidation
+        # marked to a print older than its own mint flags even
+        # when the log is missing the mint entry.
+        replayed_attestation_vaults = set()
+        latest_by_asset = {}
+        for entry in self.state["log"]:
+            vault = self.state["vaults"].get(entry.get("vault_id"))
+            if vault is None:
+                continue
+            if entry.get("to") == "MINTED":
+                atts = (vault.get("mint_attestation"),
+                        vault.get("mint_btc_attestation"))
+            elif entry.get("to") in ("LIQUIDATED", "DEFAULTED"):
+                liquidation = vault.get("liquidation") or {}
+                atts = (liquidation.get("btc_attestation"),
+                        liquidation.get("asset_attestation"))
+            else:
+                continue
+            for att in atts:
+                if not isinstance(att, dict) \
+                        or not isinstance(att.get("asset"), str) \
+                        or not isinstance(
+                            att.get("observed_at_unix"), int) \
+                        or isinstance(
+                            att.get("observed_at_unix"), bool):
+                    continue
+                latest = latest_by_asset.get(att["asset"])
+                if latest is not None \
+                        and att["observed_at_unix"] < latest:
+                    replayed_attestation_vaults.add(
+                        vault["vault_id"])
+                if latest is None \
+                        or att["observed_at_unix"] > latest:
+                    latest_by_asset[att["asset"]] = \
+                        att["observed_at_unix"]
+        for vid, vault in self.state["vaults"].items():
+            liquidation = vault.get("liquidation") or {}
+            for mint_att, liq_att in (
+                    (vault.get("mint_attestation"),
+                     liquidation.get("asset_attestation")),
+                    (vault.get("mint_btc_attestation"),
+                     liquidation.get("btc_attestation"))):
+                if isinstance(mint_att, dict) \
+                        and isinstance(liq_att, dict) \
+                        and isinstance(
+                            mint_att.get("observed_at_unix"), int) \
+                        and isinstance(
+                            liq_att.get("observed_at_unix"), int) \
+                        and liq_att["observed_at_unix"] \
+                        < mint_att["observed_at_unix"]:
+                    replayed_attestation_vaults.add(vid)
+        latest_attestation_observed_at_unix = {
+            asset: self._latest_attestation_observed_at(asset)
+            for asset in PHASE1_ASSETS + ("BTCUSD",)
+            if self._latest_attestation_observed_at(asset)
+            is not None}
+
+        return {
+            "vaults": {vid: v["state"]
+                       for vid, v in self.state["vaults"].items()},
+            # Vaults whose lock/release was booked from caller-
+            # supplied numbers, never chain-checked. Non-empty means
+            # this ledger cannot serve as WP5 acceptance evidence
+            # for those vaults. Legacy records predate the flags:
+            # recorded evidence counts as verified, its absence
+            # does not.
+            "unverified_lock_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("lock_txid")
+                and not v.get("lock_chain_verified")
+                and "lock_evidence" not in v),
+            # Vaults with no HP key bound at propose: the chain
+            # paths refuse them, so they can never become WP5
+            # evidence; listed so the operator re-proposes instead
+            # of discovering it at lock time.
+            "unbound_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if not v.get("vault_address")),
+            "unverified_release_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("release_txid")
+                and not v.get("release_chain_verified")
+                and "release_evidence" not in v),
+            # Chain evidence that is not fully proven: booked
+            # evidence lacking the locally verified Merkle proof
+            # or the raw-content binding (``--tx-json`` offline
+            # fixtures, pre-guard records, hand-edited state).
+            # The Merkle proof alone binds only the txid; without
+            # the raw binding the JSON contents were trusted, so
+            # a flagged vault is not WP5 acceptance evidence
+            # however chain-checked it claims to be.
+            "unproven_chain_evidence_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if any(
+                    isinstance(v.get(key), dict) and not (
+                        (v[key].get("merkle_proof") or {}).get(
+                            "proof_verified")
+                        and (v[key].get("raw_tx") or {}).get(
+                            "contents_verified"))
+                    for key in ("lock_evidence", "release_evidence",
+                                "refund_settlement_evidence",
+                                "seizure_evidence"))),
+            # Backing counted twice / one payment closing two
+            # vaults. The entry points refuse to create these, so
+            # a non-empty list means a pre-guard or hand-edited
+            # state file -- audit before trusting any total.
+            "duplicate_lock_utxos": sorted(
+                f"{txid}:{vout}" for (txid, vout), vids
+                in self._lock_claims().items() if len(vids) > 1),
+            "duplicate_release_txids": sorted(
+                txid for txid, vids in self._release_claims().items()
+                if len(vids) > 1),
+            # Vault addresses shared by two vaults: propose refuses
+            # to create these (fresh address per lock), so a
+            # non-empty list means a pre-guard or hand-edited state
+            # file whose locks are linked on chain.
+            "reused_vault_addresses": sorted(
+                addr for addr in {
+                    v.get("vault_address")
+                    for v in self.state["vaults"].values()}
+                if addr and sum(
+                    1 for v in self.state["vaults"].values()
+                    if v.get("vault_address") == addr) > 1),
+            # Party keys sharing an x-coordinate (identical, or
+            # negations of each other): one secret holds both
+            # shares, so the "2-of-2" lock is spendable alone.
+            # Propose refuses to create these since 2026-12-12
+            # (before that only byte-identical keys were refused),
+            # so a non-empty list means pre-guard or hand-edited
+            # state whose backing was never really co-signed.
+            "single_secret_party_key_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if isinstance(v.get("user_pubkey"), str)
+                and isinstance(v.get("hp_pubkey"), str)
+                and len(v["user_pubkey"]) == 66
+                and len(v["hp_pubkey"]) == 66
+                and v["user_pubkey"][2:].lower()
+                == v["hp_pubkey"][2:].lower()),
+            # Vaults minted below their target CR (BTC fell, or
+            # the propose price was optimistic, between propose
+            # and mint): above the liquidation line or the mint
+            # would have been refused, but part of the buffer is
+            # already consumed. The comparison floor is the
+            # Class A target, not only the vault's own target:
+            # a pre-guard or hand-edited vault that proposed at
+            # 151% and minted at 160% is thin against the class
+            # buffer even though it beat its own lowered target.
+            # A minted vault with no recorded mint CR predates
+            # the collateral check -- its ratio at mint is
+            # unknown, so it is flagged too.
+            "thin_mint_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("mint_attestation") is not None
+                and (v.get("mint_cr_bps") is None
+                     or v["mint_cr_bps"]
+                     < max(v["collateral_ratio_bps"],
+                           CLASS_A_TARGET_CR_BPS))),
+            # Chain-locked vaults minted without a mint-time
+            # re-check that the lock UTXO was still unspent
+            # (library/demo path, or pre-guard state): the
+            # backing was proven at booking time, never at
+            # issuance, so the mint is not WP5 evidence.
+            "mint_lock_unspent_unchecked_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("mint_attestation") is not None
+                and v.get("lock_chain_verified")
+                and not v.get("mint_lock_unspent_evidence")),
+            # Same re-check at the two exits: a chain-locked
+            # vault burned or liquidated without fresh
+            # lock-unspent evidence (library/demo path, or
+            # pre-guard state) may have destroyed supply, or
+            # sized a draw/haircut, against backing that had
+            # already left -- not WP5 evidence either.
+            "burn_lock_unspent_unchecked_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("burn_authorisation") is not None
+                and v.get("lock_chain_verified")
+                and not v.get("burn_lock_unspent_evidence")),
+            "liquidation_lock_unspent_unchecked_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("liquidation") is not None
+                and v.get("lock_chain_verified")
+                and not v["liquidation"].get(
+                    "lock_unspent_evidence")),
+            # Chain-funded vaults with no recorded refund: the
+            # funding gate refuses to create these, so a
+            # non-empty list means legacy or hand-edited state
+            # whose collateral has no unilateral exit.
+            "no_refund_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if not v.get("refund_evidence")
+                and (v.get("lock_broadcast")
+                     or v.get("lock_chain_verified"))),
+            # Refund locktime already passed while the collateral
+            # UTXO is still unspent in the ledger (not RELEASED /
+            # REFUNDED, no seizure booked): the user can spend
+            # the collateral alone, whatever the ledger says the
+            # position is. LIQUIDATED and DEFAULTED count too --
+            # liquidation here is accounting only and does not
+            # move the UTXO, so a matured refund after liquidation
+            # would return the full lock on top of the written-off
+            # synthetic (double recovery). Once a seizure is
+            # booked the UTXO is spent and the refund can no
+            # longer settle. Needs a clock; without now_unix the
+            # list is empty (unknown, not "none matured").
+            "refund_matured_open_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if now_unix is not None
+                and v["state"] in ("PROPOSED", "LOCKED", "MINTED",
+                                   "BURNED", "LIQUIDATED",
+                                   "DEFAULTED")
+                and not v.get("seizure_txid")
+                and v.get("refund_evidence")
+                and v["refund_evidence"].get("locktime_unix", 0)
+                <= now_unix),
+            # Liquidated/defaulted vaults whose locked collateral
+            # has no recorded on-chain disposition (no seizure,
+            # release or refund tx booked): the debt was written
+            # off in this ledger, but the sats still sit in the
+            # 2-of-2 vault and the pre-signed refund will mature
+            # against them. Non-empty is the normal state right
+            # after a liquidation -- it stays flagged until
+            # seizure-chain books the disposition; it must never
+            # be read as "collateral recovered".
+            "liquidation_collateral_unsettled_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v["state"] in ("LIQUIDATED", "DEFAULTED")
+                and v.get("lock_txid")
+                and not v.get("seizure_txid")
+                and not v.get("release_txid")
+                and not v.get("refund_txid")),
+            # Seizure broadcast but not yet chain-confirmed:
+            # broadcast is not settlement, so these vaults also
+            # stay in liquidation_collateral_unsettled_vaults
+            # until seizure-chain books the same txid.
+            "seizure_broadcast_unconfirmed_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("seizure_broadcast")
+                and not v.get("seizure_txid")),
+            # Oracle trust: the pinned key (None = never pinned),
+            # vaults minted with no pin in state (library/demo
+            # path, or pre-pinning state -- never WP5 evidence),
+            # and vaults whose recorded mint/liquidation oracle
+            # key is not the pinned one (pre-guard or hand-edited
+            # state; a legacy mint with no recorded key counts,
+            # its signer is unknown).
+            "pinned_oracle_pubkey":
+                self.state.get("pinned_oracle_pubkey"),
+            "oracle_unpinned_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("mint_attestation") is not None
+                and not self.state.get("pinned_oracle_pubkey")),
+            "oracle_key_mismatch_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if self.state.get("pinned_oracle_pubkey")
+                and ((v.get("mint_attestation") is not None
+                      and v.get("mint_oracle_pubkey")
+                      != self.state["pinned_oracle_pubkey"])
+                     or (v.get("liquidation")
+                         and v["liquidation"].get("oracle_pubkey")
+                         != self.state["pinned_oracle_pubkey"]))),
+            # Dispersion trust: vaults minted or liquidated on an
+            # attestation whose published dispersion was unknown
+            # (0) or over the 1% cap -- pre-guard or hand-edited
+            # state, since mint/liquidate now refuse both. Such a
+            # transition priced supply or seized collateral on a
+            # print the oracle itself flagged as untrustworthy;
+            # never WP5 evidence.
+            "wide_dispersion_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if any(
+                    att is not None
+                    and not 1 <= att.get("confidence_bps", 0)
+                    <= MAX_CONFIDENCE_BPS
+                    for att in (
+                        v.get("mint_attestation"),
+                        v.get("mint_btc_attestation"),
+                        (v.get("liquidation") or {}).get(
+                            "btc_attestation"),
+                        (v.get("liquidation") or {}).get(
+                            "asset_attestation")))),
+            # Provenance trust: vaults minted or liquidated on an
+            # attestation not claiming the Phase 1 two-source
+            # path (kind + source slug) -- pre-guard or
+            # hand-edited state, since mint/liquidate now refuse
+            # both. A single-vendor print, or an equity TWAP no
+            # Phase 1 feed produces, priced that transition;
+            # never WP5 evidence.
+            "wrong_source_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if any(
+                    att is not None
+                    and (att.get("kind"), att.get("source"))
+                    != PHASE1_ATTESTATION_PROVENANCE.get(
+                        att.get("asset"))
+                    for att in (
+                        v.get("mint_attestation"),
+                        v.get("mint_btc_attestation"),
+                        (v.get("liquidation") or {}).get(
+                            "btc_attestation"),
+                        (v.get("liquidation") or {}).get(
+                            "asset_attestation")))),
+            # Freshness trust: vaults minted or liquidated on an
+            # attestation already older than its kind-aware
+            # budget at the moment it was consumed -- pre-guard
+            # state from when an explicit max_age_secs could
+            # widen the budget (liquidate shared one budget
+            # across both legs, so the equity leg's 96h could
+            # freshen a days-old BTC TWAP), or hand-edited state.
+            # Such a transition priced supply or seized
+            # collateral on a stale print; never WP5 evidence.
+            "stale_attestation_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if _stale_at_use(v.get("mint_attestation"),
+                                 minted_at.get(vid))
+                or _stale_at_use(v.get("mint_btc_attestation"),
+                                 minted_at.get(vid))
+                or _stale_at_use(
+                    (v.get("liquidation") or {}).get(
+                        "btc_attestation"),
+                    liquidated_at.get(vid))
+                or _stale_at_use(
+                    (v.get("liquidation") or {}).get(
+                        "asset_attestation"),
+                    liquidated_at.get(vid))),
+            # Replay trust: vaults minted or liquidated on a
+            # print older than one an earlier transition already
+            # accepted for that asset -- fresh and correctly
+            # signed, but selected from the past (an official
+            # close stays usable for 96h). Mint/liquidate now
+            # refuse both legs, so a flagged vault is pre-guard
+            # or hand-edited state; never WP5 evidence. The
+            # high-water marks are exposed so the operator can
+            # see which print the next transition must not
+            # precede.
+            "replayed_attestation_vaults": sorted(
+                replayed_attestation_vaults),
+            "latest_attestation_observed_at_unix":
+                latest_attestation_observed_at_unix,
+            # Post-quantum trust: vaults whose mint/burn was
+            # authorised with no ML-DSA-65 key bound at propose
+            # (library/demo path or pre-binding state -- the
+            # supplied key pinned itself, never WP5 evidence),
+            # and vaults whose recorded authorisation fingerprint
+            # is not the bound one (pre-guard or hand-edited
+            # state).
+            "mldsa_unpinned_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if not v.get("mldsa_pubkey_sha256")
+                and (v.get("mint_authorisation")
+                     or v.get("burn_authorisation"))),
+            "mldsa_key_mismatch_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("mldsa_pubkey_sha256")
+                and any(
+                    v.get(key)
+                    and v[key].get("mldsa_pubkey_sha256")
+                    != v["mldsa_pubkey_sha256"]
+                    for key in ("mint_authorisation",
+                                "burn_authorisation"))),
+            "synthetic_supply_cents": supply,
+            "fees_collected_cents": self.state["fees_collected_cents"],
+            "insurance_fees_cents": self.state["insurance_fees_cents"],
+            "treasury_fees_cents": self.state["treasury_fees_cents"],
+            "insurance_shortfall_cents": max(0, _round_half_up(
+                supply * INSURANCE_TARGET_BPS, BPS_DENOM)
+                - self.state["insurance_fund_cents"]),
+            "insurance_fund_cents": self.state["insurance_fund_cents"],
+            "insurance_target_cents": _round_half_up(
+                supply * INSURANCE_TARGET_BPS, BPS_DENOM),
+            "insurance_draws_cents": self.state["insurance_draws_cents"],
+            "haircuts_cents": self.state["haircuts_cents"],
+        }
+
+
+# ------------------------------------------------------------------ CLI
+
+def _load_json_arg(path):
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def _fetch_lock_unspent_or_refuse(ledger, vault_id, action):
+    """Fresh lock-unspent evidence for an operator transition.
+
+    Re-asks the chain at ``action`` time: lock-chain proved the
+    UTXO at booking time, but a cooperative spend, a matured
+    refund, or a reorg since then means the backing is gone.
+    Fail-closed: an API failure refuses the transition, it does
+    not waive the check. A lock that was never chain-checked
+    refuses before any network call.
+    """
+    vault = ledger._vault(vault_id)
+    lock_ev = vault.get("lock_evidence")
+    if not lock_ev:
+        raise LedgerError(
+            f"{action} needs chain-checked lock evidence "
+            f"(lock-chain first); refusing to {action} "
+            "against caller-supplied lock numbers")
+    try:
+        return _signet.fetch_lock_unspent_evidence(
+            vault["lock_txid"], lock_ev["vout_index"],
+            expected_block_hash=lock_ev.get("block_hash"))
+    except _signet.SignetError as exc:
+        raise LedgerError(str(exc))
+
+
+def _main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Satoshi Mirror Phase 1 ledger (Signet prototype, "
+                    "accounting only, no real value)")
+    parser.add_argument("--ledger", default="prototype/ledger-state.json")
+    parser.add_argument("--now", type=int, default=None,
+                        help="override current Unix time (testing)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("propose")
+    p.add_argument("asset", choices=PHASE1_ASSETS)
+    p.add_argument("value_cents", type=int)
+    p.add_argument("btc_price_cents", type=int)
+    p.add_argument("user_pubkey_hex",
+                   help="owner's 33-byte compressed public key (hex)")
+    p.add_argument("hp_pubkey_hex",
+                   help="operator (HP) 33-byte compressed public key "
+                        "(hex); the vault address is derived from "
+                        "both keys and bound to the vault")
+    p.add_argument("mldsa_pubkey_hex_file",
+                   help="file holding the owner's ML-DSA-65 "
+                        "verifying key (hex, mirror-mldsa pubkey); "
+                        "its fingerprint is bound to the vault "
+                        "and mint/burn refuse any other key")
+    p.add_argument("--nonce", default=None,
+                   help="16-byte vault nonce (hex); random if omitted, "
+                        "recorded on the vault either way")
+
+    p = sub.add_parser("lock", help="UNVERIFIED offline lock "
+                       "(caller-supplied numbers; operator path is "
+                       "lock-chain)")
+    p.add_argument("vault_id"); p.add_argument("txid")
+    p.add_argument("locked_sats", type=int)
+    p.add_argument("confirmations", type=int)
+    p.add_argument("--unverified-offline", action="store_true",
+                   help="acknowledge this lock is not chain-checked "
+                        "and will be recorded UNVERIFIED")
+
+    p = sub.add_parser("lock-chain")
+    p.add_argument("vault_id"); p.add_argument("txid")
+    p.add_argument("vault_address")
+    p.add_argument("--tx-json", default=None,
+                   help="verify this saved API tx JSON instead of fetching")
+    p.add_argument("--tip-height", type=int, default=None,
+                   help="chain tip height (required with --tx-json)")
+
+    p = sub.add_parser("lock-broadcast")
+    p.add_argument("vault_id"); p.add_argument("vault_address")
+    p.add_argument("raw_tx_hex_file",
+                   help="file holding the signed lock (funding) tx "
+                        "hex from the user's Signet wallet")
+    p.add_argument("--dry-run", action="store_true",
+                   help="validate the raw tx locally, send nothing, "
+                        "record nothing")
+
+    p = sub.add_parser("refund-record")
+    p.description = ("validate + record the pre-signed timelocked "
+                     "refund (required before lock-broadcast / "
+                     "lock-chain)")
+    p.add_argument("vault_id"); p.add_argument("lock_txid")
+    p.add_argument("lock_vout", type=int)
+    p.add_argument("locked_sats", type=int)
+    p.add_argument("user_address")
+    p.add_argument("locktime_unix", type=int)
+    p.add_argument("raw_tx_hex_file",
+                   help="file holding the signed refund tx hex "
+                        "(mirror-vault refund-sign)")
+    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+                   help="cap on the refund tx fee (default 1110 = "
+                        "111 vB at the demo 10 sat/vB)")
+
+    p = sub.add_parser("mint")
+    p.add_argument("vault_id"); p.add_argument("attestation_json")
+    p.add_argument("btc_attestation_json",
+                   help="fresh BTCUSD TWAP attestation JSON "
+                        "(oracle_fetch.py BTCUSD); the collateral "
+                        "is re-priced against it before minting")
+    p.add_argument("oracle_pubkey_hex")
+    p.add_argument("user_pubkey_hex",
+                   help="owner x-only pubkey (Schnorr half signer)")
+    p.add_argument("schnorr_signature_hex",
+                   help="owner Schnorr signature over mint_message "
+                        "(mirror-vault mint-sign)")
+    p.add_argument("mldsa_signature_hex_file")
+    p.add_argument("mldsa_pubkey_hex_file",
+                   help="ML-DSA-65 verifying key bound at propose (hex file)")
+
+    p = sub.add_parser("burn")
+    p.add_argument("vault_id"); p.add_argument("user_pubkey_hex")
+    p.add_argument("schnorr_signature_hex")
+    p.add_argument("mldsa_signature_hex_file")
+    p.add_argument("mldsa_pubkey_hex_file",
+                   help="ML-DSA-65 verifying key bound at propose (hex file)")
+
+    p = sub.add_parser("release", help="UNVERIFIED offline release "
+                       "(caller-supplied txid; operator path is "
+                       "release-chain)")
+    p.add_argument("vault_id"); p.add_argument("txid")
+    p.add_argument("--unverified-offline", action="store_true",
+                   help="acknowledge this release is not chain-checked "
+                        "and will be recorded UNVERIFIED")
+
+    p = sub.add_parser("release-chain")
+    p.add_argument("vault_id"); p.add_argument("txid")
+    p.add_argument("user_address")
+    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+                   help="cap on the release tx fee (default 1110 = "
+                        "111 vB at the demo 10 sat/vB)")
+    p.add_argument("--tx-json", default=None,
+                   help="verify this saved API tx JSON instead of fetching")
+    p.add_argument("--tip-height", type=int, default=None,
+                   help="chain tip height (required with --tx-json)")
+
+    p = sub.add_parser("release-broadcast")
+    p.add_argument("vault_id"); p.add_argument("user_address")
+    p.add_argument("raw_tx_hex_file",
+                   help="file holding the signed release tx hex "
+                        "(from the Rust vault signer)")
+    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+                   help="cap on the release tx fee (default 1110 = "
+                        "111 vB at the demo 10 sat/vB)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="validate the raw tx locally, send nothing, "
+                        "record nothing")
+
+    p = sub.add_parser("refund-broadcast")
+    p.description = ("broadcast the recorded pre-signed refund "
+                     "after its locktime matures (pre-mint "
+                     "LOCKED vaults only; --dry-run validates "
+                     "and sends nothing)")
+    p.add_argument("vault_id"); p.add_argument("user_address")
+    p.add_argument("raw_tx_hex_file",
+                   help="file holding the signed refund tx hex "
+                        "(the refund-tx.hex from refund-record)")
+    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+                   help="cap on the refund tx fee (default 1110 = "
+                        "111 vB at the demo 10 sat/vB)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="validate the raw tx locally, send nothing, "
+                        "record nothing")
+
+    p = sub.add_parser("refund-chain")
+    p.description = ("confirm the recorded refund on chain and "
+                     "close a pre-mint vault as REFUNDED")
+    p.add_argument("vault_id"); p.add_argument("txid")
+    p.add_argument("user_address")
+    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+                   help="cap on the refund tx fee (default 1110 = "
+                        "111 vB at the demo 10 sat/vB)")
+    p.add_argument("--tx-json", default=None,
+                   help="verify this saved API tx JSON instead of fetching")
+    p.add_argument("--tip-height", type=int, default=None,
+                   help="chain tip height (required with --tx-json)")
+
+    p = sub.add_parser("seizure-chain")
+    p.description = ("confirm the seized-collateral disposition "
+                     "of a LIQUIDATED/DEFAULTED vault on chain "
+                     "and book where the locked sats went "
+                     "(outputs recorded verbatim; destination "
+                     "policy is not judged)")
+    p.add_argument("vault_id"); p.add_argument("txid")
+    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+                   help="cap on the seizure tx fee (default 1110 = "
+                        "111 vB at the demo 10 sat/vB)")
+    p.add_argument("--tx-json", default=None,
+                   help="verify this saved API tx JSON instead of fetching")
+    p.add_argument("--tip-height", type=int, default=None,
+                   help="chain tip height (required with --tx-json)")
+
+    p = sub.add_parser("seizure-broadcast")
+    p.description = ("broadcast the cooperative seized-collateral "
+                     "disposition of a LIQUIDATED/DEFAULTED vault "
+                     "(mirror-vault seizure-sign; needs both party "
+                     "keys; --dry-run validates and sends nothing; "
+                     "settlement still needs seizure-chain)")
+    p.add_argument("vault_id")
+    p.add_argument("raw_tx_hex_file",
+                   help="file holding the signed seizure tx hex")
+    p.add_argument("--max-onchain-fee-sats", type=int, default=None,
+                   help="cap on the seizure tx fee (default: "
+                        "10 sat/vB x measured vsize)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="validate the raw tx locally, send nothing, "
+                        "record nothing")
+
+    p = sub.add_parser("liquidate")
+    p.add_argument("vault_id"); p.add_argument("btc_attestation_json")
+    p.add_argument("asset_attestation_json")
+    p.add_argument("oracle_pubkey_hex")
+
+    p = sub.add_parser("pin-oracle")
+    p.description = ("pin the one trusted oracle x-only pubkey "
+                     "in ledger state (read it from the oracle "
+                     "key file via oracle_fetch.py "
+                     "--pubkey-only, never from an attestation "
+                     "JSON)")
+    p.add_argument("oracle_pubkey_hex")
+
+    p = sub.add_parser("fund")
+    p.add_argument("cents", type=int)
+
+    sub.add_parser("status")
+
+    args = parser.parse_args(argv)
+    now = args.now if args.now is not None else int(time.time())
+    ledger = Ledger.load(args.ledger)
+    try:
+        if args.command == "propose":
+            with open(args.mldsa_pubkey_hex_file) as fh:
+                mldsa_pubkey_hex = fh.read().strip()
+            out = ledger.propose(args.asset, args.value_cents,
+                                 args.btc_price_cents, now,
+                                 args.user_pubkey_hex,
+                                 nonce_hex=args.nonce,
+                                 hp_pubkey_hex=args.hp_pubkey_hex,
+                                 mldsa_pubkey_hex=mldsa_pubkey_hex)
+        elif args.command == "lock":
+            if not args.unverified_offline:
+                raise LedgerError(
+                    "plain lock books caller-supplied numbers with no "
+                    "chain check; use lock-chain for a Signet lock, or "
+                    "pass --unverified-offline for an offline demo "
+                    "(recorded UNVERIFIED, never WP5 evidence)")
+            out = ledger.lock(args.vault_id, args.txid, args.locked_sats,
+                              args.confirmations, now)
+        elif args.command == "lock-chain":
+            vault = ledger._vault(args.vault_id)
+            ledger._require_bound_vault_address(
+                vault, args.vault_address, "lock")
+            try:
+                if args.tx_json:
+                    if args.tip_height is None:
+                        raise LedgerError("--tx-json needs --tip-height")
+                    evidence = _signet.verify_lock_tx(
+                        _load_json_arg(args.tx_json), args.tip_height,
+                        args.vault_address, vault["required_lock_sats"],
+                        expected_txid=args.txid)
+                else:
+                    evidence = _signet.fetch_lock_evidence(
+                        args.txid, args.vault_address,
+                        vault["required_lock_sats"])
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+            out = ledger.lock_verified(args.vault_id, evidence, now)
+        elif args.command == "lock-broadcast":
+            vault = ledger._vault(args.vault_id)
+            ledger._require_bound_vault_address(
+                vault, args.vault_address, "lock broadcast")
+            with open(args.raw_tx_hex_file) as fh:
+                raw_hex = fh.read().strip()
+            try:
+                # Validate + every ledger refusal first: a lock
+                # the ledger would not book (wrong state, a
+                # different lock already broadcast, a UTXO
+                # another vault claims, no recorded refund
+                # spending it) must never reach the POST,
+                # because the POST moves the sats.
+                checked = _signet.validate_raw_lock_tx(
+                    raw_hex, args.vault_address,
+                    vault["required_lock_sats"])
+                ledger._require_lock_broadcastable(vault, checked)
+                if args.dry_run:
+                    out = checked
+                else:
+                    evidence = _signet.broadcast_lock_tx(
+                        raw_hex, args.vault_address,
+                        vault["required_lock_sats"])
+                    out = ledger.record_lock_broadcast(
+                        args.vault_id, evidence, now)
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+        elif args.command == "refund-record":
+            vault = ledger._vault(args.vault_id)
+            ledger._require_bound_vault_address(
+                vault, vault.get("vault_address"), "refund")
+            ledger._require_bound_payout_address(
+                vault, args.user_address, "refund")
+            with open(args.raw_tx_hex_file) as fh:
+                raw_hex = fh.read().strip()
+            try:
+                evidence = _signet.validate_raw_refund_tx(
+                    raw_hex, args.lock_txid, args.lock_vout,
+                    vault["vault_address"], args.locked_sats,
+                    args.user_address, args.locktime_unix,
+                    args.max_onchain_fee_sats,
+                    schnorr_verifier=bip340_verify)
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+            out = ledger.record_refund(args.vault_id, evidence, now)
+        elif args.command == "pin-oracle":
+            out = ledger.pin_oracle(args.oracle_pubkey_hex, now)
+        elif args.command == "mint":
+            ledger._require_pinned_oracle(args.oracle_pubkey_hex,
+                                          "mint", require_pin=True)
+            lock_unspent = _fetch_lock_unspent_or_refuse(
+                ledger, args.vault_id, "mint")
+            with open(args.mldsa_signature_hex_file) as fh:
+                mldsa_hex = fh.read().strip()
+            with open(args.mldsa_pubkey_hex_file) as fh:
+                mldsa_pubkey_hex = fh.read().strip()
+            out = ledger.mint(args.vault_id,
+                              _load_json_arg(args.attestation_json),
+                              args.oracle_pubkey_hex, now,
+                              signed_btc_attestation=_load_json_arg(
+                                  args.btc_attestation_json),
+                              user_pubkey_hex=args.user_pubkey_hex,
+                              schnorr_signature_hex=(
+                                  args.schnorr_signature_hex),
+                              mldsa_signature_hex=mldsa_hex,
+                              mldsa_pubkey_hex=mldsa_pubkey_hex,
+                              require_mldsa_pin=True,
+                              lock_unspent_evidence=lock_unspent,
+                              require_lock_unspent=True)
+        elif args.command == "burn":
+            # Re-ask the chain before destroying supply: a lock
+            # spent since mint means the release can never
+            # confirm, and a clean burn would erase the claim.
+            lock_unspent = _fetch_lock_unspent_or_refuse(
+                ledger, args.vault_id, "burn")
+            with open(args.mldsa_signature_hex_file) as fh:
+                mldsa_hex = fh.read().strip()
+            with open(args.mldsa_pubkey_hex_file) as fh:
+                mldsa_pubkey_hex = fh.read().strip()
+            out = ledger.burn(args.vault_id, args.user_pubkey_hex,
+                              args.schnorr_signature_hex, mldsa_hex, now,
+                              mldsa_pubkey_hex=mldsa_pubkey_hex,
+                              require_mldsa_pin=True,
+                              lock_unspent_evidence=lock_unspent,
+                              require_lock_unspent=True)
+        elif args.command == "release":
+            if not args.unverified_offline:
+                raise LedgerError(
+                    "plain release books a caller-supplied txid with "
+                    "no chain check; use release-chain for a Signet "
+                    "release, or pass --unverified-offline for an "
+                    "offline demo (recorded UNVERIFIED, never WP5 "
+                    "evidence)")
+            out = ledger.release(args.vault_id, args.txid, now)
+        elif args.command == "release-chain":
+            vault = ledger._vault(args.vault_id)
+            ledger._require_bound_payout_address(
+                vault, args.user_address, "release")
+            lock_ev = vault.get("lock_evidence")
+            if not lock_ev:
+                raise LedgerError(
+                    "release-chain needs chain-checked lock evidence "
+                    "(lock-chain first)")
+            common = (vault["lock_txid"], lock_ev["vout_index"],
+                      lock_ev["vault_address"], vault["locked_sats"],
+                      args.user_address,
+                      release_sats(vault["locked_sats"]),
+                      args.max_onchain_fee_sats)
+            try:
+                if args.tx_json:
+                    if args.tip_height is None:
+                        raise LedgerError("--tx-json needs --tip-height")
+                    evidence = _signet.verify_release_tx(
+                        _load_json_arg(args.tx_json), args.tip_height,
+                        *common, expected_txid=args.txid)
+                else:
+                    evidence = _signet.fetch_release_evidence(
+                        args.txid, *common)
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+            out = ledger.release_verified(args.vault_id, evidence, now)
+        elif args.command == "release-broadcast":
+            vault = ledger._vault(args.vault_id)
+            # Before any broadcast: a diverted release must be
+            # refused here, not after the POST has moved the coins
+            # and only the booking is refused.
+            ledger._require_bound_payout_address(
+                vault, args.user_address, "release broadcast")
+            lock_ev = vault.get("lock_evidence")
+            if not lock_ev:
+                raise LedgerError(
+                    "release-broadcast needs chain-checked lock "
+                    "evidence (lock-chain first)")
+            with open(args.raw_tx_hex_file) as fh:
+                raw_hex = fh.read().strip()
+            common = (vault["lock_txid"], lock_ev["vout_index"],
+                      lock_ev["vault_address"], vault["locked_sats"],
+                      args.user_address,
+                      release_sats(vault["locked_sats"]),
+                      args.max_onchain_fee_sats)
+            try:
+                # Validate + every ledger refusal first: a
+                # release the ledger would not book (vault not
+                # BURNED yet -- collateral back while supply is
+                # outstanding -- a different release already
+                # broadcast, a txid another vault claims) must
+                # never reach the POST, because the POST moves
+                # the sats.
+                checked = _signet.validate_raw_release_tx(
+                    raw_hex, *common,
+                    schnorr_verifier=bip340_verify)
+                ledger._require_release_broadcastable(vault, checked)
+                if args.dry_run:
+                    out = checked
+                else:
+                    evidence = _signet.broadcast_release_tx(
+                        raw_hex, *common,
+                        schnorr_verifier=bip340_verify)
+                    out = ledger.record_release_broadcast(
+                        args.vault_id, evidence, now)
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+        elif args.command == "refund-broadcast":
+            vault = ledger._vault(args.vault_id)
+            # Every refusal that can be decided locally happens
+            # before the POST: bound payout, settleable state,
+            # recorded refund, maturity, and the raw tx being
+            # exactly that recorded refund.
+            ledger._require_bound_payout_address(
+                vault, args.user_address, "refund broadcast")
+            ledger._require_refund_settleable(
+                vault, "refund broadcast")
+            recorded = vault.get("refund_evidence")
+            lock_ev = vault.get("lock_evidence")
+            if not recorded or not lock_ev:
+                raise LedgerError(
+                    "refund-broadcast needs a recorded refund and "
+                    "chain-checked lock evidence (refund-record + "
+                    "lock-chain first)")
+            with open(args.raw_tx_hex_file) as fh:
+                raw_hex = fh.read().strip()
+            common = (vault["lock_txid"], lock_ev["vout_index"],
+                      lock_ev["vault_address"], vault["locked_sats"],
+                      args.user_address, recorded["locktime_unix"],
+                      args.max_onchain_fee_sats)
+            try:
+                if args.dry_run:
+                    out = _signet.validate_raw_refund_tx(
+                        raw_hex, *common,
+                        schnorr_verifier=bip340_verify)
+                    ledger._require_recorded_refund_settlement(
+                        vault, out, "refund broadcast")
+                else:
+                    checked = _signet.validate_raw_refund_tx(
+                        raw_hex, *common,
+                        schnorr_verifier=bip340_verify)
+                    ledger._require_recorded_refund_settlement(
+                        vault, checked, "refund broadcast")
+                    evidence = _signet.broadcast_refund_tx(
+                        raw_hex, *common, now,
+                        schnorr_verifier=bip340_verify)
+                    out = ledger.record_refund_broadcast(
+                        args.vault_id, evidence, now)
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+        elif args.command == "refund-chain":
+            vault = ledger._vault(args.vault_id)
+            ledger._require_bound_payout_address(
+                vault, args.user_address, "refund-chain")
+            ledger._require_refund_settleable(vault, "refund-chain")
+            recorded = vault.get("refund_evidence")
+            lock_ev = vault.get("lock_evidence")
+            if not recorded or not lock_ev:
+                raise LedgerError(
+                    "refund-chain needs a recorded refund and "
+                    "chain-checked lock evidence (refund-record + "
+                    "lock-chain first)")
+            if args.txid.lower() != recorded["txid"].lower():
+                raise LedgerError(
+                    f"refund txid {args.txid} is not the recorded "
+                    f"pre-signed refund {recorded['txid']}; "
+                    "refusing to settle a different spend")
+            common = (vault["lock_txid"], lock_ev["vout_index"],
+                      lock_ev["vault_address"], vault["locked_sats"],
+                      args.user_address, recorded["locktime_unix"],
+                      args.max_onchain_fee_sats)
+            try:
+                if args.tx_json:
+                    if args.tip_height is None:
+                        raise LedgerError("--tx-json needs --tip-height")
+                    evidence = _signet.verify_refund_tx(
+                        _load_json_arg(args.tx_json), args.tip_height,
+                        *common, expected_txid=args.txid)
+                else:
+                    evidence = _signet.fetch_refund_evidence(
+                        args.txid, *common)
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+            out = ledger.refund_verified(args.vault_id, evidence, now)
+        elif args.command == "seizure-chain":
+            vault = ledger._vault(args.vault_id)
+            if vault["state"] not in ("LIQUIDATED", "DEFAULTED"):
+                raise LedgerError(
+                    f"vault is {vault['state']}, need LIQUIDATED "
+                    "or DEFAULTED to book a seized-collateral "
+                    "disposition")
+            lock_ev = vault.get("lock_evidence")
+            if not lock_ev:
+                raise LedgerError(
+                    "seizure-chain needs chain-checked lock "
+                    "evidence (lock-chain first)")
+            recorded = vault.get("refund_evidence") or {}
+            if recorded.get("txid", "").lower() == args.txid.lower():
+                raise LedgerError(
+                    "this txid is the recorded pre-signed refund; "
+                    "it returns the full lock on top of the "
+                    "written-off synthetic (double recovery) and "
+                    "will not be booked as a seizure -- treat it "
+                    "as an incident")
+            common = (vault["lock_txid"], lock_ev["vout_index"],
+                      lock_ev["vault_address"], vault["locked_sats"],
+                      args.max_onchain_fee_sats)
+            try:
+                if args.tx_json:
+                    if args.tip_height is None:
+                        raise LedgerError("--tx-json needs --tip-height")
+                    evidence = _signet.verify_seizure_tx(
+                        _load_json_arg(args.tx_json), args.tip_height,
+                        *common, expected_txid=args.txid)
+                else:
+                    evidence = _signet.fetch_seizure_evidence(
+                        args.txid, *common)
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+            out = ledger.seizure_verified(args.vault_id, evidence, now)
+        elif args.command == "seizure-broadcast":
+            vault = ledger._vault(args.vault_id)
+            lock_ev = vault.get("lock_evidence")
+            if not lock_ev:
+                raise LedgerError(
+                    "seizure-broadcast needs chain-checked lock "
+                    "evidence (lock-chain first)")
+            with open(args.raw_tx_hex_file) as fh:
+                raw_hex = fh.read().strip()
+            common = (vault["lock_txid"], lock_ev["vout_index"],
+                      lock_ev["vault_address"], vault["locked_sats"],
+                      args.max_onchain_fee_sats)
+            try:
+                # Validate + every ledger refusal first: a seizure
+                # the ledger would not book must never reach the
+                # POST, because the POST moves the sats.
+                checked = _signet.validate_raw_seizure_tx(
+                    raw_hex, *common, schnorr_verifier=bip340_verify)
+                ledger._require_seizure_broadcastable(vault, checked)
+                if args.dry_run:
+                    out = checked
+                else:
+                    evidence = _signet.broadcast_seizure_tx(
+                        raw_hex, *common,
+                        schnorr_verifier=bip340_verify)
+                    out = ledger.record_seizure_broadcast(
+                        args.vault_id, evidence, now)
+            except _signet.SignetError as exc:
+                raise LedgerError(str(exc))
+        elif args.command == "liquidate":
+            ledger._require_pinned_oracle(args.oracle_pubkey_hex,
+                                          "liquidate",
+                                          require_pin=True)
+            # Re-ask the chain before sizing the draw/haircut:
+            # a lock spent since mint is phantom collateral,
+            # and liquidating against it understates the loss.
+            lock_unspent = _fetch_lock_unspent_or_refuse(
+                ledger, args.vault_id, "liquidate")
+            out = ledger.liquidate(
+                args.vault_id, _load_json_arg(args.btc_attestation_json),
+                _load_json_arg(args.asset_attestation_json),
+                args.oracle_pubkey_hex, now,
+                lock_unspent_evidence=lock_unspent,
+                require_lock_unspent=True)
+        elif args.command == "fund":
+            out = {"insurance_fund_cents":
+                   ledger.fund_insurance(args.cents, now)}
+        else:
+            out = ledger.status(now_unix=now)
+    except LedgerError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    ledger.save(args.ledger)
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
+@contextlib.contextmanager
+def _ledger_file_lock(ledger_path, blocking=True):
+    """Exclusive advisory lock for one ledger state file.
+
+    Every CLI command is load -> dispatch -> save, and dispatch can
+    sit on a network fetch for seconds. Without a lock, two
+    overlapping commands each save the state they loaded: the
+    second save silently erases the first command's transition
+    (reproduced 2026-12-12: a stale save took a funded insurance
+    balance from 500 cents back to 0; the same shape erases a
+    mint, a broadcast record, or a refund booking while the sats
+    have already moved). ``status`` saves too, so even a read
+    could clobber a concurrent write. The lock is held for the
+    whole command, broadcast POST included -- serialising the
+    operator is the point. Advisory only: a writer that ignores
+    the lock (hand-editing the JSON) is still possible, which is
+    what the status() audit flags exist for.
+    """
+    lock_path = ledger_path + ".lock"
+    try:
+        fh = open(lock_path, "a+")
+    except OSError as exc:
+        raise LedgerError(
+            f"cannot open ledger lock file {lock_path}: {exc}")
+    try:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fh, flags)
+        except BlockingIOError:
+            raise LedgerError(
+                f"ledger {ledger_path} is locked by another "
+                "command; refusing to run against stale state")
+        yield
+    finally:
+        fh.close()  # closing releases the flock
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "-h" in argv or "--help" in argv:
+        return _main(argv)
+    # Peek at --ledger (argparse owns real validation in _main);
+    # the lock must be held before _main loads the state.
+    ledger_path = "prototype/ledger-state.json"
+    for i, arg in enumerate(argv):
+        if arg == "--ledger" and i + 1 < len(argv):
+            ledger_path = argv[i + 1]
+        elif arg.startswith("--ledger="):
+            ledger_path = arg.split("=", 1)[1]
+    try:
+        with _ledger_file_lock(ledger_path):
+            return _main(argv)
+    except LedgerError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

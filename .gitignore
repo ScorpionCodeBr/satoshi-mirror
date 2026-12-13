@@ -1,2 +1,5 @@
 # Build output (never committed)
 /prototype/target/
+# Local ledger state + Python bytecode (never committed)
+/prototype/ledger-state.json
+__pycache__/

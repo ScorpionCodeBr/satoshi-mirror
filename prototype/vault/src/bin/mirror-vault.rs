@@ -1,0 +1,576 @@
+//! Operator CLI for the Phase 1 vault (PHASE1_PLAN.md WP4/WP5).
+//!
+//! Until 2026-12-11 the vault library could derive the funding
+//! address and sign the release, but no command exposed either:
+//! even with faucet coins an operator could not run WP5 without
+//! writing Rust. This binary is that missing operator surface.
+//! It never broadcasts and never touches mainnet; the ledger's
+//! `lock-broadcast` / `release-broadcast` remain the only senders,
+//! and they re-validate everything locally before POSTing.
+//!
+//! Secrets travel on stdin, one hex value per line, never argv
+//! (same protocol as `mirror-mldsa`, so they stay out of `ps`):
+//!
+//!   mirror-vault pubkey
+//!     stdin:  secret_key_hex (32 bytes)
+//!     stdout: compressed_pubkey_hex, xonly_pubkey_hex,
+//!             signet_p2wpkh_address (the funding address: send
+//!             faucet coins here, spend them with lock-sign)
+//!   mirror-vault lock-sign <utxo_txid> <vout> <utxo_sats>
+//!                          <vault_signet_address> <lock_sats>
+//!                          <fee_rate_sat_vb>
+//!     stdin:  funding_secret_key_hex (owns the P2WPKH UTXO)
+//!     stdout: raw_tx_hex, txid, change_sats, onchain_fee_sats
+//!             (1-input funding tx: exactly one vault output of
+//!             lock_sats, change back to the funding address;
+//!             BIP 143 ECDSA, self-verified before emitting.
+//!             The shared node is unsynced and knows no UTXOs,
+//!             so the operator names the UTXO explicitly --
+//!             read it from the public Signet API.)
+//!   mirror-vault address
+//!     stdin:  user_pubkey_hex, hp_pubkey_hex (33-byte compressed)
+//!     stdout: aggregate_xonly_hex, taproot_output_key_hex,
+//!             signet_p2tr_address, signet_p2wsh_address
+//!   mirror-vault mint-sign <vault_id_hex> <asset> <value_cents>
+//!                          <required_lock_sats>
+//!     stdin:  owner_secret_key_hex
+//!     stdout: schnorr_signature_hex
+//!             (signs SHA-256 of the ledger's canonical mint
+//!             message, byte-identical to `ledger.mint_message`;
+//!             the ML-DSA-65 half signs `mldsa.py mint-digest`)
+//!   mirror-vault burn-sign <vault_id_hex> <asset> <value_cents>
+//!                          <locked_sats>
+//!     stdin:  owner_secret_key_hex
+//!     stdout: schnorr_signature_hex, release_sats
+//!             (signs SHA-256 of the ledger's canonical burn
+//!             message, byte-identical to `ledger.burn_message`)
+//!   mirror-vault release-sign <lock_txid> <vout> <locked_sats>
+//!                             <user_signet_address> <fee_rate_sat_vb>
+//!     stdin:  user_secret_key_hex, hp_secret_key_hex
+//!     stdout: raw_tx_hex, txid, paid_sats, onchain_fee_sats
+//!   mirror-vault refund-sign <lock_txid> <vout> <locked_sats>
+//!                            <user_signet_address> <fee_rate_sat_vb>
+//!                            <locktime_unix>
+//!     stdin:  user_secret_key_hex, hp_secret_key_hex
+//!     stdout: raw_tx_hex, txid, paid_sats, onchain_fee_sats,
+//!             locktime_unix
+//!             (timelocked refund of the FULL lock, no redeem fee,
+//!             pre-signed BEFORE the lock tx is broadcast — the
+//!             lock txid is already known then. Locktime must be
+//!             a Unix timestamp at least MIN_REFUND_DELAY_SECS
+//!             ahead; the user stores the signed raw tx and can
+//!             broadcast it alone after the locktime if the
+//!             cooperative release never happens.)
+//!   mirror-vault seizure-sign <lock_txid> <vout> <locked_sats>
+//!                             <fee_rate_sat_vb> <residual_signet_address>
+//!                             [<address>:<sats> ...]
+//!     stdin:  user_secret_key_hex, hp_secret_key_hex
+//!     stdout: raw_tx_hex, txid, seized_sats, onchain_fee_sats,
+//!             residual_sats
+//!             (cooperative disposition of a LIQUIDATED/DEFAULTED
+//!             vault's lock: fixed outputs paid exactly, residual
+//!             last, full lock minus only the miner fee. Needs
+//!             BOTH keys -- a liquidated user who refuses cannot
+//!             be seized against this way; that non-cooperative
+//!             path is the DLC CET machinery, not this command.
+//!             Paying the vault address itself is refused.)
+//!
+//! Nonce seeds and BIP 340 aux randomness are fresh bytes from
+//! /dev/urandom per invocation — reusing a MuSig2 nonce seed
+//! across messages leaks the secret key, so there is deliberately
+//! no flag to supply one. Phase 1 test keys hold no value; never
+//! feed this binary a key that does. A mainnet user address is
+//! refused, not converted.
+
+use std::io::Read;
+use std::process::ExitCode;
+use std::str::FromStr;
+
+use bitcoin::address::{Address, NetworkUnchecked};
+use bitcoin::blockdata::locktime::absolute::LockTime;
+use bitcoin::blockdata::transaction::Version;
+use bitcoin::consensus::serialize;
+use bitcoin::hashes::Hash;
+use bitcoin::key::CompressedPublicKey;
+use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+use bitcoin::{
+    Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+};
+use mirror_vault::musig::aggregate_keys;
+use mirror_vault::p2wsh::{p2wsh_address, witness_script};
+use mirror_vault::release::{
+    attach_signature, build_refund_tx, build_release_tx, build_seizure_tx, release_sighash,
+    sign_release, tweaked_key_agg_ctx, verify_release_signature, MIN_REFUND_DELAY_SECS,
+};
+use mirror_vault::taproot::{funding_address, taproot_output_key};
+use mirror_vault::terms::{release_sats, REDEEM_FEE_BPS};
+use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
+use sha2::{Digest, Sha256};
+
+fn stdin_lines() -> Vec<String> {
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut buf);
+    buf.lines().map(|l| l.trim().to_string()).collect()
+}
+
+fn fresh_random_32() -> Result<[u8; 32], String> {
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("reading /dev/urandom failed: {e}"))?;
+    Ok(bytes)
+}
+
+fn parse_secret(hex_str: &str) -> Result<SecretKey, String> {
+    let bytes: [u8; 32] = hex::decode(hex_str)
+        .map_err(|_| "secret key is not hex".to_string())?
+        .try_into()
+        .map_err(|_| "secret key must be 32 bytes hex".to_string())?;
+    SecretKey::from_byte_array(bytes).map_err(|e| format!("invalid secret key: {e}"))
+}
+
+fn parse_pubkey(hex_str: &str) -> Result<PublicKey, String> {
+    let bytes = hex::decode(hex_str).map_err(|_| "public key is not hex".to_string())?;
+    if bytes.len() != 33 {
+        return Err(format!(
+            "public key must be 33-byte compressed, got {} bytes",
+            bytes.len()
+        ));
+    }
+    PublicKey::from_slice(&bytes).map_err(|e| format!("invalid public key: {e}"))
+}
+
+fn two_lines<'a>(lines: &'a [String], what: &str) -> Result<(&'a str, &'a str), String> {
+    if lines.len() != 2 {
+        return Err(format!("{what} needs exactly 2 hex lines on stdin"));
+    }
+    Ok((&lines[0], &lines[1]))
+}
+
+/// Signet P2WPKH address for a key: where faucet coins land and
+/// where lock-sign sends change. The bitcoin crate pins secp256k1
+/// 0.29 while this binary signs with 0.31, so the boundary goes
+/// through the 33-byte compressed serialization (same bytes).
+fn funding_address_of(pk: &PublicKey) -> Result<Address, String> {
+    let compressed = CompressedPublicKey::from_slice(&pk.serialize())
+        .map_err(|e| format!("compressed pubkey conversion failed: {e}"))?;
+    Ok(Address::p2wpkh(&compressed, Network::Signet))
+}
+
+fn run() -> Result<Vec<String>, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = args.first().map(String::as_str).unwrap_or("");
+    let lines = stdin_lines();
+    let secp = Secp256k1::new();
+    match mode {
+        "pubkey" => {
+            let secret = lines
+                .first()
+                .ok_or("pubkey needs the secret key hex on stdin")?;
+            let sk = parse_secret(secret)?;
+            let pk = PublicKey::from_secret_key(&secp, &sk);
+            let (xonly, _) = pk.x_only_public_key();
+            let funding = funding_address_of(&pk)?;
+            Ok(vec![
+                hex::encode(pk.serialize()),
+                hex::encode(xonly.serialize()),
+                funding.to_string(),
+            ])
+        }
+        "address" => {
+            let (a, b) = two_lines(&lines, "address")?;
+            let pubkeys = [parse_pubkey(a)?, parse_pubkey(b)?];
+            // x-only comparison: a key and its negation (02/03
+            // prefix flip) are one secret holding both shares.
+            if pubkeys[0].x_only_public_key().0 == pubkeys[1].x_only_public_key().0 {
+                return Err(
+                    "user and HP keys share an x-coordinate (identical or negations); \
+                     a 2-of-2 vault needs two distinct keys"
+                        .into(),
+                );
+            }
+            let internal = aggregate_keys(&pubkeys)?;
+            let output = taproot_output_key(&internal)?;
+            let p2tr = funding_address(&internal, Network::Signet)?;
+            let p2wsh = p2wsh_address(&witness_script(&pubkeys), Network::Signet);
+            Ok(vec![
+                hex::encode(internal.serialize()),
+                hex::encode(output.serialize()),
+                p2tr.to_string(),
+                p2wsh.to_string(),
+            ])
+        }
+
+        "lock-sign" => {
+            if args.len() != 7 {
+                return Err("usage: mirror-vault lock-sign <utxo_txid> <vout> \
+                     <utxo_sats> <vault_signet_address> <lock_sats> \
+                     <fee_rate_sat_vb> (funding secret key hex on stdin)"
+                    .into());
+            }
+            let utxo_txid =
+                Txid::from_str(&args[1]).map_err(|e| format!("invalid UTXO txid: {e}"))?;
+            let vout: u32 = args[2]
+                .parse()
+                .map_err(|_| "vout must be an integer".to_string())?;
+            let utxo_sats: u64 = args[3]
+                .parse()
+                .map_err(|_| "utxo_sats must be an integer".to_string())?;
+            let vault_address = Address::<NetworkUnchecked>::from_str(&args[4])
+                .map_err(|e| format!("invalid vault address: {e}"))?
+                .require_network(Network::Signet)
+                .map_err(|e| format!("vault address is not a Signet address: {e}"))?;
+            let lock_sats: u64 = args[5]
+                .parse()
+                .map_err(|_| "lock_sats must be an integer".to_string())?;
+            let fee_rate: u64 = args[6]
+                .parse()
+                .map_err(|_| "fee_rate_sat_vb must be an integer".to_string())?;
+            if lock_sats == 0 || fee_rate == 0 {
+                return Err("lock_sats and fee_rate_sat_vb must be positive".into());
+            }
+            let secret = lines
+                .first()
+                .ok_or("lock-sign needs the funding secret key hex on stdin")?;
+            let sk = parse_secret(secret)?;
+            let pk = PublicKey::from_secret_key(&secp, &sk);
+            let funding_address = funding_address_of(&pk)?;
+            if vault_address == funding_address {
+                return Err(
+                    "vault address equals the funding address; refusing to lock to self".into(),
+                );
+            }
+            // Fee measured on the signed shape: witness is a
+            // DER signature (72-byte ceiling incl. sighash byte)
+            // plus the 33-byte compressed pubkey.
+            let skeleton = |change_sats: u64, witness: Witness| Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(utxo_txid, vout),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness,
+                }],
+                output: vec![
+                    TxOut {
+                        value: Amount::from_sat(lock_sats),
+                        script_pubkey: vault_address.script_pubkey(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(change_sats),
+                        script_pubkey: funding_address.script_pubkey(),
+                    },
+                ],
+            };
+            let placeholder = Witness::from_slice(&[&[0u8; 72][..], &pk.serialize()[..]]);
+            let vsize = skeleton(0, placeholder).vsize() as u64;
+            let fee = vsize.checked_mul(fee_rate).ok_or("fee overflows u64")?;
+            let change = utxo_sats
+                .checked_sub(lock_sats)
+                .and_then(|rest| rest.checked_sub(fee))
+                .ok_or_else(|| {
+                    format!(
+                        "UTXO of {utxo_sats} sats cannot fund a {lock_sats}-sat lock \
+                         plus {fee} sats fee at {fee_rate} sat/vB"
+                    )
+                })?;
+            // P2WPKH dust limit: a change output at or below it
+            // would be non-standard; refuse instead of silently
+            // donating the remainder to miners.
+            if change <= 294 {
+                return Err(format!(
+                    "change would be {change} sats (dust); use a larger UTXO \
+                     or a lower fee rate"
+                ));
+            }
+            let mut tx = skeleton(change, Witness::default());
+            let mut cache = SighashCache::new(&tx);
+            let sighash = cache
+                .p2wpkh_signature_hash(
+                    0,
+                    &funding_address.script_pubkey(),
+                    Amount::from_sat(utxo_sats),
+                    EcdsaSighashType::All,
+                )
+                .map_err(|e| format!("BIP 143 sighash failed: {e}"))?;
+            let msg = secp256k1::Message::from_digest(*sighash.as_byte_array());
+            let sig = secp.sign_ecdsa(msg, &sk);
+            // Self-check before emitting, same rule as release-sign.
+            secp.verify_ecdsa(msg, &sig, &pk)
+                .map_err(|e| format!("lock signature self-check failed: {e}"))?;
+            let mut sig_bytes = sig.serialize_der().to_vec();
+            sig_bytes.push(EcdsaSighashType::All as u8);
+            tx.input[0].witness = Witness::from_slice(&[&sig_bytes[..], &pk.serialize()[..]]);
+            Ok(vec![
+                hex::encode(serialize(&tx)),
+                tx.compute_txid().to_string(),
+                change.to_string(),
+                fee.to_string(),
+            ])
+        }
+        "mint-sign" | "burn-sign" => {
+            // Both sign SHA-256 of the ledger's canonical message
+            // (ledger.mint_message / ledger.burn_message); they
+            // differ only in the domain word and the amount bound
+            // (required lock for mint, release for burn).
+            let mint = mode == "mint-sign";
+            if args.len() != 5 {
+                return Err(format!(
+                    "usage: mirror-vault {mode} <vault_id_hex> <asset> \
+                     <value_cents> <{}> (secret key hex on stdin)",
+                    if mint {
+                        "required_lock_sats"
+                    } else {
+                        "locked_sats"
+                    }
+                ));
+            }
+            let vault_id = &args[1];
+            if vault_id.len() != 64 || hex::decode(vault_id).is_err() {
+                return Err("vault_id must be 32 bytes hex".into());
+            }
+            let asset = &args[2];
+            if asset != "mSPY" && asset != "mAAPL" {
+                return Err(format!("Phase 1 assets are mSPY/mAAPL, got {asset}"));
+            }
+            let value_cents: u64 = args[3]
+                .parse()
+                .map_err(|_| "value_cents must be an integer".to_string())?;
+            let amount_sats: u64 = args[4].parse().map_err(|_| {
+                format!(
+                    "{} must be an integer",
+                    if mint {
+                        "required_lock_sats"
+                    } else {
+                        "locked_sats"
+                    }
+                )
+            })?;
+            let bound_sats = if mint {
+                amount_sats
+            } else {
+                release_sats(amount_sats, REDEEM_FEE_BPS)
+            };
+            let message = format!(
+                "satoshi-mirror/{}/v1|{vault_id}|{asset}|{value_cents}|{bound_sats}",
+                if mint { "mint" } else { "burn" }
+            );
+            let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
+            let secret = lines
+                .first()
+                .ok_or_else(|| format!("{mode} needs the owner secret key hex on stdin"))?;
+            let sk = parse_secret(secret)?;
+            let keypair = Keypair::from_secret_key(&secp, &sk);
+            let aux = fresh_random_32()?;
+            let sig = secp.sign_schnorr_with_aux_rand(&digest, &keypair, &aux);
+            if mint {
+                Ok(vec![hex::encode(sig.to_byte_array())])
+            } else {
+                Ok(vec![
+                    hex::encode(sig.to_byte_array()),
+                    bound_sats.to_string(),
+                ])
+            }
+        }
+        "release-sign" | "refund-sign" | "seizure-sign" => {
+            let refund = mode == "refund-sign";
+            let seizure = mode == "seizure-sign";
+            if (!seizure && args.len() != if refund { 7 } else { 6 })
+                || (seizure && args.len() < 6)
+            {
+                return Err(format!(
+                    "usage: mirror-vault {mode} <lock_txid> <vout> \
+                     <locked_sats> {} \
+                     (user and HP secret key hex on stdin)",
+                    if seizure {
+                        "<fee_rate_sat_vb> <residual_signet_address> \
+                         [<address>:<sats> ...]"
+                    } else if refund {
+                        "<user_signet_address> <fee_rate_sat_vb> <locktime_unix>"
+                    } else {
+                        "<user_signet_address> <fee_rate_sat_vb>"
+                    }
+                ));
+            }
+            let lock_txid =
+                Txid::from_str(&args[1]).map_err(|e| format!("invalid lock txid: {e}"))?;
+            let vout: u32 = args[2]
+                .parse()
+                .map_err(|_| "vout must be an integer".to_string())?;
+            let locked_sats: u64 = args[3]
+                .parse()
+                .map_err(|_| "locked_sats must be an integer".to_string())?;
+            // Signet only, enforced by the address type: a mainnet
+            // (bc1...) or testnet3 address is refused, never paid.
+            // Seizure swaps the fee/residual order and adds fixed
+            // <address>:<sats> outputs after them.
+            let parse_signet = |text: &str, what: &str| {
+                Address::<NetworkUnchecked>::from_str(text)
+                    .map_err(|e| format!("invalid {what} address: {e}"))?
+                    .require_network(Network::Signet)
+                    .map_err(|e| format!("{what} address is not a Signet address: {e}"))
+            };
+            let (user_address, fee_rate): (Address, u64) = if seizure {
+                let fee_rate: u64 = args[4]
+                    .parse()
+                    .map_err(|_| "fee_rate_sat_vb must be an integer".to_string())?;
+                (parse_signet(&args[5], "residual")?, fee_rate)
+            } else {
+                let fee_rate: u64 = args[5]
+                    .parse()
+                    .map_err(|_| "fee_rate_sat_vb must be an integer".to_string())?;
+                (parse_signet(&args[4], "user")?, fee_rate)
+            };
+            let mut fixed_outputs: Vec<(Address, u64)> = Vec::new();
+            if seizure {
+                for spec in &args[6..] {
+                    let (addr_text, sats_text) = spec
+                        .rsplit_once(':')
+                        .ok_or_else(|| format!("fixed output {spec:?} is not <address>:<sats>"))?;
+                    let sats: u64 = sats_text
+                        .parse()
+                        .map_err(|_| format!("fixed output {spec:?} sats is not an integer"))?;
+                    fixed_outputs.push((parse_signet(addr_text, "fixed output")?, sats));
+                }
+            }
+            // Refund only: the locktime must leave a real window
+            // for the cooperative path to happen first (R3). A
+            // locktime in the past or minutes ahead would make
+            // the refund an immediate unilateral exit that races
+            // the mint it is supposed to backstop.
+            let locktime_unix: Option<u32> = if refund {
+                let parsed: u32 = args[6]
+                    .parse()
+                    .map_err(|_| "locktime_unix must be an integer".to_string())?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| format!("system clock before epoch: {e}"))?
+                    .as_secs();
+                if (parsed as u64) < now + MIN_REFUND_DELAY_SECS {
+                    return Err(format!(
+                        "refund locktime {parsed} is less than {MIN_REFUND_DELAY_SECS}s \
+                         ahead of now ({now}); the refund must leave a real \
+                         window for the cooperative release first"
+                    ));
+                }
+                Some(parsed)
+            } else {
+                None
+            };
+
+            let (a, b) = two_lines(&lines, mode)?;
+            let mut parties = [parse_secret(a)?, parse_secret(b)?]
+                .map(|sk| (PublicKey::from_secret_key(&secp, &sk), sk));
+            // x-only comparison: negated secrets give negated
+            // pubkeys, still one secret holding both shares.
+            if parties[0].0.x_only_public_key().0 == parties[1].0.x_only_public_key().0 {
+                return Err(
+                    "user and HP keys share an x-coordinate (identical or negations); \
+                     a 2-of-2 vault needs two distinct keys"
+                        .into(),
+                );
+            }
+            // sign_release expects BIP 327 sorted order.
+            parties.sort_by_key(|(pk, _)| pk.serialize());
+            let pubkeys = [parties[0].0, parties[1].0];
+            let secret_keys = [parties[0].1, parties[1].1];
+
+            let internal = aggregate_keys(&pubkeys)?;
+            let vault_address = funding_address(&internal, Network::Signet)?;
+            // A seizure paying the vault itself is not a
+            // disposition (the sats would still sit in the 2-of-2);
+            // the ledger refuses to book it, so refuse to sign it.
+            if seizure
+                && (user_address == vault_address
+                    || fixed_outputs.iter().any(|(a, _)| *a == vault_address))
+            {
+                return Err(
+                    "seizure pays the vault address itself; that is not a disposition".into(),
+                );
+            }
+            let mut tx = if seizure {
+                build_seizure_tx(
+                    &lock_txid,
+                    vout,
+                    locked_sats,
+                    &fixed_outputs,
+                    &user_address,
+                    fee_rate,
+                )?
+            } else {
+                match locktime_unix {
+                    Some(locktime) => build_refund_tx(
+                        &lock_txid,
+                        vout,
+                        locked_sats,
+                        &user_address,
+                        fee_rate,
+                        locktime,
+                    )?,
+                    None => {
+                        build_release_tx(&lock_txid, vout, locked_sats, &user_address, fee_rate)?
+                    }
+                }
+            };
+            let sighash = release_sighash(&tx, &vault_address.script_pubkey(), locked_sats)?;
+            let ctx = tweaked_key_agg_ctx(&pubkeys)?;
+            let nonce_seeds = [fresh_random_32()?, fresh_random_32()?];
+            let sig = sign_release(&ctx, &secret_keys, &nonce_seeds, &sighash)?;
+            // Self-check before emitting: a signature that does not
+            // verify against the Taproot output key never leaves.
+            let output_key = taproot_output_key(&internal)?;
+            verify_release_signature(&output_key, &sig, &sighash)?;
+            attach_signature(&mut tx, &sig);
+            if seizure {
+                let seized: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+                let residual = tx.output.last().map(|o| o.value.to_sat()).unwrap_or(0);
+                return Ok(vec![
+                    hex::encode(serialize(&tx)),
+                    tx.compute_txid().to_string(),
+                    seized.to_string(),
+                    (locked_sats - seized).to_string(),
+                    residual.to_string(),
+                ]);
+            }
+            let paid = tx.output[0].value.to_sat();
+            // Refund nominal is the full lock (no redeem fee);
+            // release nominal is the lock minus the redeem fee.
+            let nominal = if refund {
+                locked_sats
+            } else {
+                release_sats(locked_sats, REDEEM_FEE_BPS)
+            };
+            let mut out = vec![
+                hex::encode(serialize(&tx)),
+                tx.compute_txid().to_string(),
+                paid.to_string(),
+                (nominal - paid).to_string(),
+            ];
+            if let Some(locktime) = locktime_unix {
+                out.push(locktime.to_string());
+            }
+            Ok(out)
+        }
+        _ => Err(
+            "usage: mirror-vault pubkey|address|lock-sign|mint-sign|burn-sign|release-sign|refund-sign|seizure-sign \
+             (secrets as hex lines on stdin; see module docs)"
+                .into(),
+        ),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("mirror-vault: {message}");
+            ExitCode::from(2)
+        }
+    }
+}

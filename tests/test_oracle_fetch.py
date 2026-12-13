@@ -1,0 +1,371 @@
+"""WP3 second-slice tests: live-close fetch + signing (oracle_fetch.py).
+
+Offline: fixture JSON in Nasdaq's exact historical-quote shape. The session
+dates are the real December 2026 calendar (10 Dec 2026 was a
+Thursday; 11 Dec a Friday), and the SPY close reuses the registry's
+8 Dec 2026 figure, US$ 724.36.
+"""
+
+import io
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+import ledger as L  # noqa: E402
+import oracle_fetch as O  # noqa: E402
+
+import json
+
+def nasdaq_json(rows, symbol="SPY"):
+    return json.dumps({"data": {"symbol": symbol, "tradesTable": {
+        "rows": [{"date": d, "close": c, "volume": "1,000",
+                  "open": "1", "high": "1", "low": "1"}
+                 for d, c in rows]}}})
+
+# Real Nasdaq rows for 7-8 Dec 2026 (SPY close has no $ prefix;
+# AAPL's does — the parser must accept both).
+FIXTURE = nasdaq_json([("12/08/2026", "724.36"),
+                       ("12/07/2026", "723.00")])
+# 2026-12-09 12:00 UTC: after the 8 Dec 16:00 ET (= 21:00 UTC) close.
+NOW = O.close_unix(date(2026, 12, 8)) + 15 * 3_600
+
+
+def yahoo_json(rows, symbol="SPY", currency="USD"):
+    """Yahoo chart shape: timestamps are the 09:30 ET session
+    open (6.5h before the 16:00 close), closes unadjusted
+    floats, adjclose present and deliberately different."""
+    return json.dumps({"chart": {"error": None, "result": [{
+        "meta": {"symbol": symbol, "currency": currency},
+        "timestamp": [O.close_unix(d) - 23_400 for d, _ in rows],
+        "indicators": {
+            "quote": [{"close": [c for _, c in rows]}],
+            "adjclose": [{"adjclose": [1.0 for _ in rows]}],
+        }}]}})
+
+
+# Yahoo's 8 Dec 2026 SPY close as served live (float noise and
+# all); rounds to the same 72,436 cents Nasdaq published.
+YAHOO_FIXTURE = yahoo_json([(date(2026, 12, 7), 723.0),
+                            (date(2026, 12, 8), 724.3599853515625)])
+SECRET = bytes(31) + b"\x03"  # BIP 340 test vector 0 secret
+
+
+class TestBip340Sign(unittest.TestCase):
+    def test_vector_0_reproduced_exactly(self):
+        self.assertEqual(
+            O.bip340_pubkey(SECRET).hex(),
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")
+        sig = O.bip340_sign(SECRET, bytes(32), aux_rand=bytes(32))
+        self.assertEqual(
+            sig.hex(),
+            "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215"
+            "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0")
+
+    def test_out_of_range_secret_refused(self):
+        with self.assertRaises(O.OracleError):
+            O.bip340_sign(bytes(32), bytes(32), aux_rand=bytes(32))
+
+
+class TestParse(unittest.TestCase):
+    def test_latest_close_parsed_to_cents(self):
+        session, cents = O.parse_nasdaq_json(FIXTURE, "mSPY", NOW)
+        self.assertEqual(session, date(2026, 12, 8))
+        self.assertEqual(cents, 72_436)
+
+    def test_close_timestamp_is_1600_new_york(self):
+        # December: EST is UTC-5, so 16:00 ET = 21:00 UTC.
+        import calendar
+        self.assertEqual(
+            O.close_unix(date(2026, 12, 8)),
+            calendar.timegm((2026, 12, 8, 21, 0, 0, 0, 0, 0)))
+        # July: EDT is UTC-4, so 16:00 ET = 20:00 UTC.
+        self.assertEqual(
+            O.close_unix(date(2026, 7, 8)),
+            calendar.timegm((2026, 7, 8, 20, 0, 0, 0, 0, 0)))
+
+    def test_unclosed_bar_refused(self):
+        # One hour before the 8 Dec close, the 8 Dec bar is intraday.
+        before_close = O.close_unix(date(2026, 12, 8)) - 3_600
+        with self.assertRaises(O.OracleError):
+            O.parse_nasdaq_json(FIXTURE, "mSPY", before_close)
+
+    def test_unknown_asset_and_garbage_refused(self):
+        with self.assertRaises(O.OracleError):
+            O.parse_nasdaq_json(FIXTURE, "mNVDA", NOW)
+        with self.assertRaises(O.OracleError):
+            O.parse_nasdaq_json("nope", "mSPY", NOW)
+        with self.assertRaises(O.OracleError):
+            O.parse_nasdaq_json(
+                nasdaq_json([("12/08/2026", "0")]), "mSPY", NOW)
+        with self.assertRaises(O.OracleError):  # wrong symbol
+            O.parse_nasdaq_json(
+                nasdaq_json([("12/08/2026", "724.36")], symbol="QQQ"),
+                "mSPY", NOW)
+
+    def test_half_up_cent_rounding(self):
+        _, cents = O.parse_nasdaq_json(
+            nasdaq_json([("12/08/2026", "$724.365")]), "mSPY", NOW)
+        self.assertEqual(cents, 72_437)
+
+
+class TestSignedAttestation(unittest.TestCase):
+    def fetch(self, fixture=FIXTURE, yahoo=YAHOO_FIXTURE, now=NOW):
+        def opener(request, timeout=None):
+            if "query1.finance.yahoo.com" in request.full_url:
+                return io.BytesIO(yahoo.encode())
+            self.assertIn("/SPY/historical", request.full_url)
+            return io.BytesIO(fixture.encode())
+        return O.fetch_signed_attestation("mSPY", SECRET, now,
+                                          opener=opener)
+
+    def test_round_trip_verifies_in_ledger(self):
+        signed = self.fetch()
+        att = L.verify_attestation(
+            signed, signed["oracle_pubkey"], NOW, max_age_secs=86_400)
+        self.assertEqual(att["price_usd_cents"], 72_436)
+        self.assertEqual(att["kind"], "official_close")
+        self.assertEqual(att["source"], "nasdaq-yahoo")
+        # Exact agreement is a measured spread, floored at 1 bp:
+        # 0 means unknown dispersion in this format.
+        self.assertEqual(att["confidence_bps"], 1)
+
+    def test_corroborated_close_passes_dispersion_cap(self):
+        # The equity leg was refused by any capped policy while
+        # it was single-source (confidence 0); corroborated, it
+        # passes the same 1% cap the BTCUSD leg passes.
+        signed = self.fetch()
+        L.verify_attestation(signed, signed["oracle_pubkey"], NOW,
+                             max_age_secs=86_400,
+                             max_confidence_bps=100)
+
+    def test_small_spread_published_nasdaq_price_attested(self):
+        # Yahoo 10 bps over Nasdaq: the spread is published and
+        # the attested price stays the Nasdaq official close,
+        # never a mean neither vendor printed.
+        yahoo = yahoo_json([(date(2026, 12, 8), 725.08)])
+        signed = self.fetch(yahoo=yahoo)
+        att = signed["attestation"]
+        self.assertEqual(att["price_usd_cents"], 72_436)
+        self.assertEqual(att["confidence_bps"], 10)
+        self.assertEqual(
+            O.corroborate_equity_close(72_436, 72_436), (72_436, 1))
+
+    def test_disagreement_or_missing_session_emits_nothing(self):
+        # >1% apart: with two sources there is no median to
+        # discard against, so the round is skipped.
+        with self.assertRaises(O.OracleError):
+            self.fetch(yahoo=yahoo_json(
+                [(date(2026, 12, 8), 740.00)]))
+        # Yahoo has not printed the Nasdaq session yet (stale
+        # second source): corroborating 7 Dec proves nothing
+        # about the 8 Dec close.
+        with self.assertRaises(O.OracleError):
+            self.fetch(yahoo=yahoo_json(
+                [(date(2026, 12, 7), 724.36)]))
+        # Wrong symbol, wrong currency, null close, chart error.
+        for bad in (yahoo_json([(date(2026, 12, 8), 724.36)],
+                               symbol="QQQ"),
+                    yahoo_json([(date(2026, 12, 8), 724.36)],
+                               currency="EUR"),
+                    yahoo_json([(date(2026, 12, 8), None)]),
+                    json.dumps({"chart": {"error": {"code": "x"},
+                                          "result": None}}),
+                    "nope"):
+            with self.assertRaises(O.OracleError):
+                O.parse_yahoo_json(bad, "mSPY", date(2026, 12, 8))
+
+    def test_weekend_close_verifies_under_kind_aware_policy(self):
+        # Friday 11 Dec close, checked Monday 14 Dec 09:00 ET:
+        # ~65.5 hours old. The old flat 24h gate refused it all
+        # weekend; the kind-aware default (official close: 96h)
+        # accepts it, and expiry (also 96h) agrees.
+        friday = date(2026, 12, 11)
+        monday_open = O.close_unix(date(2026, 12, 14)) - 6.5 * 3_600
+        signed = O.sign_attestation(
+            O.build_attestation("mSPY", friday, 72_436), SECRET)
+        age_h = (monday_open - signed["attestation"]
+                 ["observed_at_unix"]) / 3_600
+        self.assertAlmostEqual(age_h, 65.5, places=1)
+        self.assertEqual(
+            L.default_max_age_secs(signed["attestation"]),
+            O.EXPIRY_SECS)
+        L.verify_attestation(signed, signed["oracle_pubkey"],
+                             int(monday_open))
+        # A caller may still impose a tighter policy explicitly.
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(signed, signed["oracle_pubkey"],
+                                 int(monday_open), max_age_secs=86_400)
+        # Past 96h (Tuesday's close after a Monday holiday) both
+        # policy and expiry refuse it.
+        too_old = (signed["attestation"]["observed_at_unix"]
+                   + O.EXPIRY_SECS + 1)
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(signed, signed["oracle_pubkey"],
+                                 too_old)
+
+
+BTC_NOW = 1_766_000_040  # exactly on a minute boundary
+
+
+def btc_ohlc_json(vwaps, now=BTC_NOW, drop_start=None):
+    """Venue-shaped 1-minute candles ending with the last
+    completed minute, plus a still-forming current minute whose
+    wild VWAP must never enter the TWAP."""
+    newest = now - 60
+    starts = [newest - 60 * i for i in range(len(vwaps) - 1, -1, -1)]
+    rows = [[s, "1", "1", "1", "1", str(v), "1", 1]
+            for s, v in zip(starts, vwaps) if s != drop_start]
+    rows.append([now, "1", "1", "1", "1", "1.00", "1", 1])
+    return json.dumps({"error": [], "result": {
+        "XXBTZUSD": rows, "last": now}})
+
+
+def coinbase_json(closes, now=BTC_NOW, drop_start=None):
+    """Coinbase-shaped candles [time, low, high, open, close,
+    volume], newest first, plus a still-forming current minute
+    whose wild close must never enter the TWAP."""
+    newest = now - 60
+    starts = [newest - 60 * i for i in range(len(closes))]
+    rows = [[s, 1, 1, 1, float(c), 1]
+            for s, c in zip(starts, closes) if s != drop_start]
+    rows.insert(0, [now, 1, 1, 1, 1.00, 1])
+    return json.dumps(rows)
+
+
+class TestBtcTwap(unittest.TestCase):
+    """BTCUSD collateral leg: 5-minute TWAP for ledger mint."""
+
+    VWAPS = ["47500.00", "47600.00", "47400.00", "47500.00",
+             "47600.00"]  # mean US$ 47,520.00
+
+    def test_twap_of_completed_minutes_only(self):
+        observed, cents = O.parse_btc_ohlc_json(
+            btc_ohlc_json(self.VWAPS), BTC_NOW)
+        self.assertEqual(observed, BTC_NOW)
+        self.assertEqual(cents, 4_752_000)
+
+    def test_gapped_or_stale_series_refused(self):
+        with self.assertRaises(O.OracleError):  # one minute missing
+            O.parse_btc_ohlc_json(
+                btc_ohlc_json(self.VWAPS, drop_start=BTC_NOW - 180),
+                BTC_NOW)
+        with self.assertRaises(O.OracleError):  # series is old
+            O.parse_btc_ohlc_json(btc_ohlc_json(self.VWAPS),
+                                  BTC_NOW + 3_600)
+        with self.assertRaises(O.OracleError):  # venue error
+            O.parse_btc_ohlc_json(
+                json.dumps({"error": ["EGeneral:Invalid arguments"],
+                            "result": {}}), BTC_NOW)
+        with self.assertRaises(O.OracleError):  # garbage
+            O.parse_btc_ohlc_json("nope", BTC_NOW)
+
+    def test_signed_btc_attestation_verifies_in_ledger(self):
+        # Coinbase closes average US$ 47,567.52 -- 10 bps over
+        # the Kraken VWAP TWAP (47,520.00) -- so the attested
+        # price is the venue mean and the spread is published,
+        # not the old single-source confidence 0.
+        def opener(request, timeout=None):
+            if "pair=XBTUSD" in request.full_url:
+                return io.BytesIO(btc_ohlc_json(self.VWAPS).encode())
+            self.assertIn("BTC-USD/candles", request.full_url)
+            return io.BytesIO(
+                coinbase_json(["47567.52"] * 5).encode())
+        signed = O.fetch_signed_attestation(
+            "BTCUSD", SECRET, BTC_NOW, opener=opener)
+        att = L.verify_attestation(
+            signed, signed["oracle_pubkey"], BTC_NOW)
+        self.assertEqual(att["asset"], "BTCUSD")
+        self.assertEqual(att["kind"], "twap")
+        self.assertEqual(att["window_secs"], 300)
+        self.assertEqual(att["source"], "kraken-coinbase")
+        self.assertEqual(att["confidence_bps"], 10)
+        self.assertEqual(att["price_usd_cents"], 4_754_376)
+        self.assertEqual(att["expires_at_unix"], BTC_NOW + 600)
+        # Measured dispersion passes a 1% capped policy.
+        L.verify_attestation(signed, signed["oracle_pubkey"],
+                             BTC_NOW, max_confidence_bps=100)
+        # Past window+grace the ledger refuses it: the mint-time
+        # collateral price cannot be replayed hours later.
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(signed, signed["oracle_pubkey"],
+                                 BTC_NOW + 601)
+
+    def test_coinbase_leg_same_window_no_gaps(self):
+        cents = O.parse_coinbase_candles_json(
+            coinbase_json(["47500.00", "47600.00", "47400.00",
+                           "47500.00", "47600.00"]), BTC_NOW)
+        self.assertEqual(cents, 4_752_000)
+        with self.assertRaises(O.OracleError):  # one minute missing
+            O.parse_coinbase_candles_json(
+                coinbase_json(["47520.00"] * 5,
+                              drop_start=BTC_NOW - 180), BTC_NOW)
+        with self.assertRaises(O.OracleError):  # not a list
+            O.parse_coinbase_candles_json(
+                json.dumps({"message": "error"}), BTC_NOW)
+
+    def test_venue_disagreement_over_1pct_emits_nothing(self):
+        # Exactly 100 bps apart attests, confidence 100; past
+        # it the round is skipped (no median to discard against
+        # with two venues), however fresh both legs are.
+        self.assertEqual(O.combine_btc_venues(9_950, 10_050),
+                         (10_000, 100))
+        with self.assertRaises(O.OracleError):
+            O.combine_btc_venues(9_949, 10_051)
+        # Identical venues: measured spread floors at 1 bp,
+        # never 0 -- 0 means unknown dispersion in this format.
+        self.assertEqual(O.combine_btc_venues(4_752_000, 4_752_000),
+                         (4_752_000, 1))
+
+        def opener(request, timeout=None):
+            if "pair=XBTUSD" in request.full_url:
+                return io.BytesIO(btc_ohlc_json(self.VWAPS).encode())
+            # ~2% over Kraken: one venue is wrong, and with two
+            # venues the producer cannot tell which.
+            return io.BytesIO(
+                coinbase_json(["48470.40"] * 5).encode())
+        with self.assertRaises(O.OracleError):
+            O.fetch_signed_attestation(
+                "BTCUSD", SECRET, BTC_NOW, opener=opener)
+
+
+class TestKeyFile(unittest.TestCase):
+    def test_create_0600_and_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sub", "key.hex")
+            secret = O.load_or_create_key(path)
+            self.assertEqual(len(secret), 32)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertEqual(O.load_or_create_key(path), secret)
+
+    def test_world_readable_key_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "key.hex")
+            with open(path, "w") as fh:
+                fh.write((bytes(31) + b"\x03").hex())
+            os.chmod(path, 0o644)
+            with self.assertRaises(O.OracleError):
+                O.load_or_create_key(path)
+
+
+class TestPubkeyOnly(unittest.TestCase):
+    """--pubkey-only: the out-of-band pin value, from the key file."""
+
+    def test_pubkey_only_prints_key_file_pubkey(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "key.hex")
+            secret = O.load_or_create_key(path)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = O.main(["--pubkey-only", "--key", path])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(),
+                             O.bip340_pubkey(secret).hex())
+
+
+if __name__ == "__main__":
+    unittest.main()

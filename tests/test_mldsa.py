@@ -1,0 +1,134 @@
+"""WP4 slice 2b tests: ML-DSA-65 wiring (prototype/mldsa.py).
+
+The integration tests run the real Rust ``mirror-mldsa`` binary
+(build: ``cd prototype && cargo build --bin mirror-mldsa``) and are
+skipped when it is absent, so the Python suite still runs on a
+machine without cargo — but then no burn can be recorded there,
+which is the fail-closed point.
+"""
+
+import hashlib
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+import mldsa  # noqa: E402
+
+VAULT_ID = "ab" * 32
+RELEASE_SATS = 37_857  # demo US$ 10 mSPY release (37,895 locked)
+SEED = "42" * 32       # fixed public test seed, as in pqc.rs
+
+
+def _binary_or_none():
+    try:
+        return mldsa.find_binary()
+    except mldsa.MldsaError:
+        return None
+
+
+class TestBurnDigest(unittest.TestCase):
+    def test_matches_pqc_rs_encoding(self):
+        expected = hashlib.sha256(
+            b"SATOSHI-MIRROR/ML-DSA-65/BURN/v1"
+            + bytes.fromhex(VAULT_ID)
+            + RELEASE_SATS.to_bytes(8, "big")).digest()
+        self.assertEqual(mldsa.burn_digest(VAULT_ID, RELEASE_SATS),
+                         expected)
+
+    def test_bad_vault_id_refused(self):
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.burn_digest("ab" * 16, RELEASE_SATS)
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.burn_digest("zz" * 32, RELEASE_SATS)
+
+
+class TestMintDigest(unittest.TestCase):
+    # Demo terms: US$ 10 mSPY, 180% CR, BTC US$ 47,500, lock 37,895.
+    TERMS = ("mSPY", 1_000, 18_000, 4_750_000, 37_895, 1_766_000_000)
+
+    def test_matches_pqc_rs_encoding(self):
+        expected = hashlib.sha256(
+            b"SATOSHI-MIRROR/ML-DSA-65/MINT/v1"
+            + bytes.fromhex(VAULT_ID) + bytes([4]) + b"mSPY"
+            + (1_000).to_bytes(8, "big")
+            + (18_000).to_bytes(4, "big")
+            + (4_750_000).to_bytes(8, "big")
+            + (37_895).to_bytes(8, "big")
+            + (1_766_000_000).to_bytes(8, "big")).digest()
+        self.assertEqual(mldsa.mint_digest(VAULT_ID, *self.TERMS),
+                         expected)
+
+    def test_every_term_field_binds_and_bad_input_refused(self):
+        base = mldsa.mint_digest(VAULT_ID, *self.TERMS)
+        for i, bad in enumerate(
+                ("mAAPL", 1_001, 20_000, 4_750_001, 37_896, 1_766_000_001)):
+            terms = list(self.TERMS); terms[i] = bad
+            self.assertNotEqual(mldsa.mint_digest(VAULT_ID, *terms), base)
+        self.assertNotEqual(
+            mldsa.mint_digest("cd" * 32, *self.TERMS), base)
+        # A mint digest is never a burn digest for the same vault.
+        self.assertNotEqual(base, mldsa.burn_digest(VAULT_ID, 37_895))
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.mint_digest(VAULT_ID, "mSPY", -1, 18_000, 4_750_000,
+                              37_895, 1_766_000_000)
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.mint_digest(VAULT_ID, "", *self.TERMS[1:])
+
+
+class TestFailClosed(unittest.TestCase):
+    def test_missing_binary_refuses(self):
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.find_binary("/nonexistent/mirror-mldsa")
+
+    def test_wrong_sizes_refused_before_running(self):
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.verify("00" * 100, "00" * 3309, bytes(32))
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.verify("00" * 1952, "00" * 100, bytes(32))
+
+
+@unittest.skipUnless(_binary_or_none(), "mirror-mldsa binary not built")
+class TestRustBinaryIntegration(unittest.TestCase):
+    def test_sign_verify_round_trip_and_tamper_fails(self):
+        pubkey = mldsa.pubkey_from_seed(SEED)
+        self.assertEqual(len(bytes.fromhex(pubkey)), 1952)
+        digest = mldsa.burn_digest(VAULT_ID, RELEASE_SATS)
+        signature = mldsa.sign(SEED, digest)
+        self.assertEqual(len(bytes.fromhex(signature)), 3309)
+        self.assertTrue(mldsa.verify_burn(
+            pubkey, signature, VAULT_ID, RELEASE_SATS))
+        # One satoshi more, or another vault: a different authorisation.
+        self.assertFalse(mldsa.verify_burn(
+            pubkey, signature, VAULT_ID, RELEASE_SATS + 1))
+        self.assertFalse(mldsa.verify_burn(
+            pubkey, signature, "cd" * 32, RELEASE_SATS))
+        # Another key's signature does not verify under this pubkey.
+        other_sig = mldsa.sign("43" * 32, digest)
+        self.assertFalse(mldsa.verify(pubkey, other_sig, digest))
+
+    def test_mint_sign_verify_round_trip_and_tamper_fails(self):
+        pubkey = mldsa.pubkey_from_seed(SEED)
+        terms = TestMintDigest.TERMS
+        signature = mldsa.sign(SEED, mldsa.mint_digest(VAULT_ID, *terms))
+        self.assertTrue(mldsa.verify_mint(
+            pubkey, signature, VAULT_ID, *terms))
+        # One satoshi more of lock, or another asset: refused.
+        self.assertFalse(mldsa.verify_mint(
+            pubkey, signature, VAULT_ID, "mSPY", 1_000, 18_000,
+            4_750_000, 37_896, 1_766_000_000))
+        self.assertFalse(mldsa.verify_mint(
+            pubkey, signature, VAULT_ID, "mAAPL", *terms[1:]))
+        # The mint signature is not a burn authorisation.
+        self.assertFalse(mldsa.verify_burn(
+            pubkey, signature, VAULT_ID, RELEASE_SATS))
+
+    def test_garbage_signature_is_invalid_not_an_error(self):
+        pubkey = mldsa.pubkey_from_seed(SEED)
+        self.assertFalse(mldsa.verify(
+            pubkey, "ff" * 3309, mldsa.burn_digest(VAULT_ID, RELEASE_SATS)))
+
+
+if __name__ == "__main__":
+    unittest.main()

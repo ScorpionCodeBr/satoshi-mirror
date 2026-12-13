@@ -1,0 +1,116 @@
+"""WP7 runbook drift guard: prototype/RUNBOOK.md vs the real CLIs.
+
+A runbook that names a renamed command or a stale amount is worse
+than none -- the operator discovers it mid-acceptance-run. These
+tests pin every command the runbook tells the operator to run to
+a subcommand/mode that actually exists, and every reference amount
+to the ledger math that produces it.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+import ledger as L  # noqa: E402
+import mldsa  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+with open(os.path.join(ROOT, "prototype", "RUNBOOK.md")) as fh:
+    RUNBOOK = fh.read()
+with open(os.path.join(ROOT, "prototype", "ledger.py")) as fh:
+    LEDGER_SRC = fh.read()
+
+
+class TestRunbookCommandsExist(unittest.TestCase):
+    def test_every_ledger_command_named_exists(self):
+        real = set(re.findall(r'add_parser\("([a-z-]+)"\)', LEDGER_SRC))
+        named = set(re.findall(r"ledger\.py ([a-z][a-z-]+)", RUNBOOK))
+        self.assertTrue(named, "runbook names no ledger commands")
+        self.assertEqual(named - real, set())
+
+    def test_full_round_trip_sequence_is_documented(self):
+        for cmd in ("propose", "refund-record", "lock-broadcast",
+                    "lock-chain", "mint",
+                    "burn", "release-broadcast", "release-chain",
+                    "status"):
+            self.assertIn(f"ledger.py {cmd}", RUNBOOK)
+
+    def test_rust_binary_modes_named_exist(self):
+        for binary, modes in (
+                ("mirror-vault", ("pubkey", "address", "lock-sign", "mint-sign",
+                                  "burn-sign", "release-sign",
+                                  "refund-sign", "seizure-sign")),
+                ("mirror-mldsa", ("pubkey", "sign"))):
+            with open(os.path.join(
+                    ROOT, "prototype", "vault", "src", "bin",
+                    f"{binary}.rs")) as fh:
+                src = fh.read()
+            for mode in modes:
+                self.assertIn(f"{binary} {mode}", RUNBOOK)
+                self.assertIn(f'"{mode}"', src)
+
+    def test_oracle_and_demo_commands_documented(self):
+        self.assertIn("oracle_fetch.py mSPY", RUNBOOK)
+        self.assertIn("oracle_fetch.py BTCUSD", RUNBOOK)
+        self.assertIn("wp6_shock_demo.py", RUNBOOK)
+        self.assertIn("mldsa.py burn-digest", RUNBOOK)
+        self.assertIn("mldsa.py mint-digest", RUNBOOK)
+
+
+class TestRunbookAmounts(unittest.TestCase):
+    def test_reference_amounts_match_ledger_math(self):
+        locked = L.lock_sats(1000, L.CLASS_A_TARGET_CR_BPS, 4_750_000)
+        self.assertEqual(locked, 37_895)
+        self.assertIn("37,895", RUNBOOK)
+        released = L.release_sats(locked)
+        self.assertEqual(released, 37_857)
+        self.assertIn("37,857", RUNBOOK)
+        # P2WPKH user: 99 vB at 10 sat/vB; P2TR user: 111 vB.
+        self.assertIn(f"{released - 990:,}", RUNBOOK)
+        self.assertIn(f"{released - 1_110:,}", RUNBOOK)
+
+
+class TestMldsaDigestCli(unittest.TestCase):
+    """The operator surface the runbook needs for the ML-DSA half."""
+
+    def run_cli(self, args):
+        return subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "prototype", "mldsa.py")] + args,
+            capture_output=True, text=True, timeout=30)
+
+    def test_digest_matches_library(self):
+        vault_id = "ab" * 32
+        proc = self.run_cli(["burn-digest", vault_id, "37857"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(),
+                         mldsa.burn_digest(vault_id, 37_857).hex())
+
+    def test_mint_digest_matches_library(self):
+        vault_id = "ab" * 32
+        proc = self.run_cli(["mint-digest", vault_id, "mSPY", "1000",
+                             "18000", "4750000", "37895", "1766000000"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), mldsa.mint_digest(
+            vault_id, "mSPY", 1000, 18000, 4750000, 37895,
+            1766000000).hex())
+
+    def test_bad_input_refused(self):
+        for args in (["burn-digest", "xyz", "1"],
+                     ["burn-digest", "ab" * 32, "-1"],
+                     ["burn-digest", "ab" * 32],
+                     ["mint-digest", "ab" * 32, "mSPY", "1000"],
+                     ["mint-digest", "ab" * 32, "mSPY", "-1", "18000",
+                      "4750000", "37895", "1766000000"],
+                     ["sign", "ab" * 32, "1"]):
+            proc = self.run_cli(args)
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertEqual(proc.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

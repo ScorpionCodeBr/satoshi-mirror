@@ -1,0 +1,502 @@
+# Phase 1 operator runbook — WP5 acceptance run + WP6 demo
+
+Step-by-step for an operator who did not write the code
+(PHASE1_PLAN.md WP7). Signet only, test coins only, no real value,
+never mainnet. Every command below is checked against the real
+CLIs by `tests/test_runbook.py`, so this file cannot silently
+drift from the tools it describes.
+
+**Status: pre-acceptance.** The full sequence is built and tested
+offline; it has not yet run against Signet because the faucet
+coins have not arrived (WP1). The transaction-id table in section
+6 is filled in during the acceptance run, not before. That is now
+the only blocker: the lock transaction is built and signed by
+`mirror-vault lock-sign` (section 3, step 4), because the shared
+local node is unsynced and knows no UTXOs.
+
+## 1. Prerequisites
+
+- Python 3.12+, Rust/cargo (versions verified in PHASE1_PLAN.md
+  section 9), network access to the public Signet API and to the
+  Nasdaq historical-quote API (oracle closes).
+- Signet test coins: each US$ 10 demo mint locks 37,895 sats at
+  the reference BTC price of US$ 47,500 (the exact lock depends on
+  the BTC price passed to `propose`, section 3). Two mints plus
+  funding fees need roughly 80,000 sats in the funding wallet.
+- A fresh ledger file per acceptance run; never reuse state from a
+  rehearsal.
+
+Build and verify before touching Signet:
+
+```bash
+cd prototype && cargo build --bin mirror-vault --bin mirror-mldsa
+cd .. && python3 simulate.py
+python3 -m unittest discover -s tests   # all tests must pass
+```
+
+## 2. Keys (fresh per vault, outside the repo)
+
+A vault address is derived only from the user + HP public keys, so
+reusing a key pair reuses the vault address — and the design
+requires a fresh address per lock — and the ledger enforces it:
+`propose` refuses a vault address it already knows, so reusing
+a key pair fails loudly instead of linking two locks on chain.
+Generate a **new** user key,
+HP key, and ML-DSA-65 seed for mSPY and again for mAAPL. Secrets
+travel on stdin, never argv, and never enter the repo:
+
+```bash
+mkdir -p ~/.config/satoshi-mirror-run && chmod 700 ~/.config/satoshi-mirror-run
+openssl rand -hex 32 > ~/.config/satoshi-mirror-run/mspy-user.key
+openssl rand -hex 32 > ~/.config/satoshi-mirror-run/mspy-hp.key
+openssl rand -hex 32 > ~/.config/satoshi-mirror-run/mspy-mldsa.seed
+openssl rand -hex 32 > ~/.config/satoshi-mirror-run/funding.key
+chmod 600 ~/.config/satoshi-mirror-run/*
+```
+
+Derive the public values (each command prints one value per line):
+
+```bash
+# lines: compressed pubkey ($USER_PK, for propose), x-only
+# ($USER_XONLY, for mint/burn), Signet P2WPKH address ($USER_ADDR)
+prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/mspy-user.key
+# line 3 of the funding key is where faucet coins must land:
+prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/funding.key
+prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/mspy-hp.key
+# lines: aggregate, Taproot output key, Signet P2TR vault address, P2WSH address
+printf '%s\n%s\n' "$USER_PK" "$HP_PK" | prototype/target/debug/mirror-vault address
+# ML-DSA-65 verifying key (bound to the vault at propose, step 2;
+# mint/burn refuse any other key)
+prototype/target/debug/mirror-mldsa pubkey < ~/.config/satoshi-mirror-run/mspy-mldsa.seed \
+  > ~/.config/satoshi-mirror-run/mspy-mldsa.pub
+```
+
+Use the P2TR (`tb1p...`) address as the vault address. The P2WSH
+address is the WP2b research variant; choosing it as the default
+is an open decision, not an operator choice.
+
+## 3. One mint/burn round trip (run for mSPY, then mAAPL)
+
+Set `LEDGER=prototype/ledger-state.json` (the default) and keep
+every command's JSON output; it is the acceptance evidence.
+
+1. **Oracle attestation** (live official close, Nasdaq print
+   corroborated against Yahoo for the same session, spread in
+   `confidence_bps`; >1% disagreement emits nothing):
+
+   ```bash
+   python3 prototype/oracle_fetch.py mSPY > /tmp/mspy-attestation.json
+   ```
+
+   Pin the oracle key in the ledger **before** minting, reading
+   it from the oracle key file — never from the attestation
+   JSON, whose `oracle_pubkey` field is self-declared (any fresh
+   key can sign a fake price and pin itself):
+
+   ```bash
+   ORACLE_PK=$(python3 prototype/oracle_fetch.py --pubkey-only)
+   python3 prototype/ledger.py pin-oracle "$ORACLE_PK"
+   ```
+
+   `mint`/`liquidate` refuse outright with no pin recorded, and
+   refuse any supplied key that is not the pinned one; a
+   different key cannot be pinned over it (rotation is a new
+   ledger / Phase 2 threshold set, not a silent swap). A Friday
+   close stays mintable through
+   Monday (96h kind-aware freshness); older than that, re-fetch.
+   The collateral leg is fetched later, in step 6, because a
+   BTCUSD TWAP is only usable for minutes.
+
+2. **Propose** the US$ 10 demo mint. `btc_price_cents` is the BTC
+   price at proposal time — take it from a fresh
+   `oracle_fetch.py BTCUSD` run, not from memory (US$ 47,500 =
+   `4750000` in the reference figures); the printed
+   `required_lock_sats` is the amount to fund — 37,895 sats at
+   the reference price:
+
+   ```bash
+   python3 prototype/ledger.py propose mSPY 1000 4750000 "$USER_PK" "$HP_PK" \
+     ~/.config/satoshi-mirror-run/mspy-mldsa.pub
+   ```
+
+   The ML-DSA-65 verifying-key file is required here: its SHA-256
+   fingerprint is bound to the vault (`mldsa_pubkey_sha256`), and
+   `mint`/`burn` refuse any other key — a key supplied only with
+   the signature would pin itself, and the post-quantum half
+   would add nothing over the Schnorr half. Record `vault_id`,
+   `required_lock_sats`, `collateral_ratio_bps`
+   (18000), `btc_price_usd_cents_at_propose` and `created_at_unix`
+   from the output — the mint authorisation binds all of them.
+   The ledger derives the vault address from both keys itself
+   (BIP 327 MuSig2 + BIP 341 tweak) and binds it to the vault:
+   the printed `vault_address` must equal the `tb1p...` address
+   from `mirror-vault address` in section 2, and `lock-broadcast`
+   / `lock-chain` refuse any other address — a confirmed payment
+   to a different wallet is not this vault's 2-of-2 backing. The
+   printed `user_payout_addresses` must likewise contain
+   `$USER_ADDR`: the release destination is bound to the owner's
+   own P2WPKH/P2TR addresses at propose time, and
+   `release-broadcast` / `release-chain` refuse any other
+   destination before any network call.
+
+3. **Build and sign the lock transaction** from the faucet UTXO
+   sitting at the funding address. The shared node is unsynced
+   and knows no UTXOs, so name the UTXO explicitly — read its
+   txid/vout/value from the public Signet API
+   (`/signet/api/address/<funding-address>/utxo`). Output is raw
+   tx hex, txid, change, fee; at 10 sat/vB the signed shape is
+   153 vB (fee 1,530 sats), change returns to the funding
+   address, and dust change or an insufficient UTXO is refused
+   rather than silently donated to miners:
+
+   ```bash
+   prototype/target/debug/mirror-vault lock-sign \
+       "$UTXO_TXID" "$UTXO_VOUT" "$UTXO_SATS" "$VAULT_ADDR" \
+       "$REQUIRED_LOCK_SATS" 10 \
+     < ~/.config/satoshi-mirror-run/funding.key > lock-sign.out
+   head -1 lock-sign.out > lock-tx.hex
+   ```
+
+   Exactly one vault output of exactly `required_lock_sats`:
+   split locks are refused by design (the release spend is
+   1-input). Record `LOCK_TXID`/`LOCK_VOUT` from the output —
+   the txid is final before broadcast (it excludes the witness),
+   which is what makes the next step possible.
+
+3b. **Pre-sign the timelocked refund — before broadcasting the
+   lock** (research/sota-dlc.md R3). The vault is 2-of-2
+   key-path-only: without a refund, a silent oracle or a
+   stalled/refusing operator bricks the collateral forever.
+   Both parties sign a refund of the FULL lock (no redeem fee)
+   back to the user address, spendable only after
+   `REFUND_LOCKTIME_UNIX` (a Unix timestamp at least 6 hours
+   ahead; the CLI refuses nearer or past locktimes). If the
+   operator will not co-sign the refund, do not fund the vault.
+   Store `refund-tx.hex` with the user keys, outside the repo:
+
+   ```bash
+   REFUND_LOCKTIME_UNIX=$(( $(date +%s) + 7*86400 ))
+   cat ~/.config/satoshi-mirror-run/mspy-user.key ~/.config/satoshi-mirror-run/mspy-hp.key \
+     | prototype/target/debug/mirror-vault refund-sign \
+         "$LOCK_TXID" "$LOCK_VOUT" "$REQUIRED_LOCK_SATS" "$USER_ADDR" 10 \
+         "$REFUND_LOCKTIME_UNIX" > refund-sign.out
+   head -1 refund-sign.out > refund-tx.hex
+   python3 prototype/ledger.py refund-record "$VAULT_ID" \
+       "$LOCK_TXID" "$LOCK_VOUT" "$REQUIRED_LOCK_SATS" \
+       "$USER_ADDR" "$REFUND_LOCKTIME_UNIX" refund-tx.hex
+   ```
+
+   Recording is the gate, not paperwork: the ledger validates
+   the refund (full lock, bound payout address, signature over
+   the BIP 341 sighash, locktime at least 6 hours ahead) and
+   `lock-broadcast` / `lock-chain` refuse to fund a vault whose
+   lock UTXO no recorded refund spends — checked before the
+   broadcast POST, so the coins never move first. A second,
+   different refund is refused: both would remain valid spends
+   and the earlier locktime governs.
+
+   At 10 sat/vB to a P2WPKH user address the reference figures
+   are 36,905 paid / 990 fee (full 37,895 lock, no redeem fee).
+   The refund is broadcast by the user alone, only after the
+   locktime, and only if the cooperative release never happens;
+   it is never part of the happy path. If the operator stalls
+   before mint and the locktime matures, settle it through the
+   ledger so the vault closes as REFUNDED instead of staying
+   LOCKED forever (the recorded txid is the only spend either
+   command accepts; `--dry-run` validates and sends nothing,
+   and an immature locktime is refused before any network call):
+
+   ```bash
+   python3 prototype/ledger.py refund-broadcast "$VAULT_ID" "$USER_ADDR" refund-tx.hex --dry-run
+   python3 prototype/ledger.py refund-broadcast "$VAULT_ID" "$USER_ADDR" refund-tx.hex
+   # after at least 1 confirmation, with REFUND_TXID from the
+   # broadcast output (it is the recorded refund's txid):
+   python3 prototype/ledger.py refund-chain "$VAULT_ID" "$REFUND_TXID" "$USER_ADDR"
+   ```
+
+   Settlement is pre-mint only: `refund-broadcast` /
+   `refund-chain` refuse a MINTED or BURNED vault, because the
+   collateral leaving while the synthetic is outstanding is an
+   incident, not a clean close. Honest limit: the chain
+   cannot see the mint, so the locktime must sit after the
+   position is closed — Phase 1 has no expiry term yet, so pick
+   a locktime comfortably past the planned round trip and treat
+   a maturing refund on an open position as an incident, not an
+   exit.
+
+4. **Broadcast the lock** through the ledger so it is validated
+   locally first (dry-run sends and records nothing):
+
+   ```bash
+   python3 prototype/ledger.py lock-broadcast "$VAULT_ID" "$VAULT_ADDR" lock-tx.hex --dry-run
+   python3 prototype/ledger.py lock-broadcast "$VAULT_ID" "$VAULT_ADDR" lock-tx.hex
+   ```
+
+5. **Confirm the lock** after at least 1 confirmation. Evidence
+   includes a Merkle inclusion proof folded locally to the block
+   header and a raw-content binding (the raw transaction parsed
+   locally, txid recomputed, every consumed JSON field matched
+   against the bytes), so the public API cannot invent the lock
+   or its contents:
+
+   ```bash
+   python3 prototype/ledger.py lock-chain "$VAULT_ID" "$LOCK_TXID" "$VAULT_ADDR"
+   ```
+
+6. **Mint** — verified attestations (asset close + fresh BTCUSD
+   TWAP) plus both hybrid halves (PHASE1_PLAN.md WP2 step 4).
+   Fetch the collateral leg immediately before minting; it is a
+   5-minute TWAP and the ledger refuses it once it is more than
+   10 minutes old:
+
+   ```bash
+   python3 prototype/oracle_fetch.py BTCUSD > /tmp/btc-attestation.json
+   ```
+
+   The ledger re-prices the locked sats against that BTC price
+   and refuses the mint if the collateral ratio is below the
+   150% liquidation line — the lock was sized from the
+   operator-supplied propose price, so this is the check that
+   the vault is not born under-backed. A mint between 150% and
+   the 180% target proceeds (Phase 1 has no top-up) but is
+   flagged in `status` as `thin_mint_vaults`; record it in the
+   acceptance evidence. Schnorr half from the owner key:
+
+   ```bash
+   prototype/target/debug/mirror-vault mint-sign "$VAULT_ID" mSPY 1000 \
+       "$REQUIRED_LOCK_SATS" \
+     < ~/.config/satoshi-mirror-run/mspy-user.key
+   ```
+
+   ML-DSA-65 half: digest over every term field, then sign it:
+
+   ```bash
+   DIGEST=$(python3 prototype/mldsa.py mint-digest "$VAULT_ID" mSPY 1000 \
+       "$CR_BPS" "$BTC_PRICE_CENTS" "$REQUIRED_LOCK_SATS" "$CREATED_AT_UNIX")
+   printf '%s\n%s\n' "$(cat ~/.config/satoshi-mirror-run/mspy-mldsa.seed)" "$DIGEST" \
+     | prototype/target/debug/mirror-mldsa sign > /tmp/mspy-mldsa-mint-sig.hex
+   python3 prototype/ledger.py mint "$VAULT_ID" /tmp/mspy-attestation.json \
+     /tmp/btc-attestation.json "$ORACLE_PK" "$USER_XONLY" "$MINT_SCHNORR_SIG" \
+     /tmp/mspy-mldsa-mint-sig.hex ~/.config/satoshi-mirror-run/mspy-mldsa.pub
+   ```
+
+   A missing binary, wrong pinned key, non-owner signer, or bad
+   signature refuses the mint with state unchanged (fail-closed);
+   an attestation alone never mints. The mint also re-asks the
+   chain at issuance: it re-fetches the lock UTXO's spend status
+   and the lock tx's confirmation status and refuses -- including
+   when the API is unreachable -- unless the UTXO is still there,
+   still unspent, and still in the block `lock-chain` pinned
+   (step 5 proved the backing then, not now; a cooperative spend,
+   a matured refund, or a reorg since then means there is nothing
+   left to mint against). A lock booked through the plain offline
+   `lock` command cannot mint through the CLI at all.
+
+7. **Burn** — both hybrid halves. Schnorr half (prints signature
+   and `release_sats`, 37,857 at the reference figures):
+
+   ```bash
+   prototype/target/debug/mirror-vault burn-sign "$VAULT_ID" mSPY 1000 "$LOCKED_SATS" \
+     < ~/.config/satoshi-mirror-run/mspy-user.key
+   ```
+
+   ML-DSA-65 half: digest, then sign it with the seed (seed and
+   message hex on stdin, signature hex on stdout):
+
+   ```bash
+   DIGEST=$(python3 prototype/mldsa.py burn-digest "$VAULT_ID" "$RELEASE_SATS")
+   printf '%s\n%s\n' "$(cat ~/.config/satoshi-mirror-run/mspy-mldsa.seed)" "$DIGEST" \
+     | prototype/target/debug/mirror-mldsa sign > /tmp/mspy-mldsa-sig.hex
+   python3 prototype/ledger.py burn "$VAULT_ID" "$USER_XONLY" "$SCHNORR_SIG" \
+     /tmp/mspy-mldsa-sig.hex ~/.config/satoshi-mirror-run/mspy-mldsa.pub
+   ```
+
+   A missing binary, wrong pinned key, or bad signature refuses
+   the burn with state unchanged (fail-closed). The burn also
+   re-asks the chain, like the mint: it re-fetches the lock
+   UTXO's spend status and refuses -- including when the API is
+   unreachable -- unless the UTXO is still unspent in the block
+   `lock-chain` pinned. A lock spent since mint (matured
+   refund, cooperative spend, reorg) is an incident, not a
+   clean burn: burning would destroy the supply, charge the
+   redeem fee, and book a release that can never confirm.
+   Liquidation re-checks the same way before sizing the
+   insurance draw and haircut, so neither is computed against
+   collateral that has already left.
+
+8. **Sign and broadcast the release** to the user's Signet
+   address (mainnet addresses are refused). Both secret keys on
+   stdin; output is raw tx hex, txid, paid sats, on-chain fee.
+   At 10 sat/vB to a P2WPKH user address the reference figures
+   are 36,867 paid / 990 fee (99 vB); to a P2TR user address
+   36,747 / 1,110 (111 vB):
+
+   ```bash
+   cat ~/.config/satoshi-mirror-run/mspy-user.key ~/.config/satoshi-mirror-run/mspy-hp.key \
+     | prototype/target/debug/mirror-vault release-sign \
+         "$LOCK_TXID" "$LOCK_VOUT" "$LOCKED_SATS" "$USER_ADDR" 10
+   python3 prototype/ledger.py release-broadcast "$VAULT_ID" "$USER_ADDR" release-tx.hex --dry-run
+   python3 prototype/ledger.py release-broadcast "$VAULT_ID" "$USER_ADDR" release-tx.hex
+   ```
+
+9. **Confirm the release** and close the vault. The release must
+   spend the lock UTXO and decompose exactly (paid + capped fee
+   = nominal release); the ledger books what the user received:
+
+   ```bash
+   python3 prototype/ledger.py release-chain "$VAULT_ID" "$RELEASE_TXID" "$USER_ADDR"
+   python3 prototype/ledger.py status
+   ```
+
+Repeat sections 2–3 for mAAPL with fresh keys. Acceptance
+(PHASE1_PLAN.md WP5): both round trips complete, lock/release
+amounts match `simulate.py` within 1 satoshi at the proposal
+price, and every txid is recorded in section 6.
+
+## 4. WP6 shock demo (no Signet needed)
+
+```bash
+python3 prototype/wp6_shock_demo.py
+```
+
+US$ 10,000 mSPY at 200%, fund at its 5% target, BTC −50% +
+mSPY +10% → CR 90.91%, fund draw US$ 499.50, haircut US$ 500.42,
+vault DEFAULTED. Crafted attestations and test keys; nothing
+here touches a chain.
+
+## 5. Known limitations (Phase 1, stated plainly)
+
+- Single oracle signer (not the 7-of-11 FROST set); the equity
+  leg reads two vendor paths (Nasdaq + Yahoo) to the same
+  primary-exchange auction print, so the cross-check catches
+  a corrupted/stale vendor feed, not a corrupted auction --
+  section 2 independence of price formation is still open.
+  The BTCUSD
+  collateral leg reads two venues (Kraken + Coinbase), publishes
+  their spread, and emits nothing on >1% disagreement -- if
+  `oracle_fetch.py BTCUSD` refuses, the venues disagree or one
+  is stale; wait and retry, never hand-edit an attestation.
+  Mint and liquidate also refuse any attestation (either leg)
+  with unknown (0) or >100 bps published dispersion, so a
+  hand-crafted or stale single-source attestation cannot price
+  a mint or a seizure. They likewise refuse any attestation
+  whose (kind, source) is not the Phase 1 two-source path
+  (`official_close`/`nasdaq-yahoo`, `twap`/`kraken-coinbase`):
+  a single-vendor print claiming a tight spread, or an equity
+  TWAP no Phase 1 feed produces, is refused state-unchanged.
+  Acceptance is monotonic per asset: a print older than one
+  this ledger already accepted is refused as a replay (fetch
+  fresh legs for each vault; never reuse an earlier attestation
+  file after a newer one has minted or liquidated). The guard
+  is per-ledger -- it cannot see a newer print no transition
+  has presented yet.
+- Execution on the official close, not a TWAP (ORACLE_SPEC.md
+  section 4 compromise).
+- Manual liquidation; local JSON ledger instead of a rollup; the
+  ledger holds no BTC and is accounting only.
+- ML-DSA-65 verified off-chain: no L1 spend can check it until
+  Bitcoin adopts a post-quantum signature opcode. The Taproot
+  vault exposes its aggregate key at lock time (backing gap,
+  QUANTUM_WRAP_SPEC.md section 5.1); the P2WSH variant hides keys
+  until spend at +390 sats per demo release (149–150 vB vs
+  111 vB) and still exposes them in the mempool at spend time.
+- Proof-of-lock is txid + Merkle proof against an API-supplied
+  header, with the tx contents bound to the raw bytes; which
+  header is in the best chain, the confirmation status and the
+  tip are still API-trusted (no header-chain validation; the
+  local node is unsynced). Evidence booked without both proofs
+  (`--tx-json` fixtures) is flagged
+  `unproven_chain_evidence_vaults` in `status` and is not WP5
+  acceptance evidence.
+- The lock builder spends one named P2WPKH UTXO (no coin
+  selection); a funding balance split across UTXOs must first be
+  consolidated by the operator.
+- The pre-signed refund (step 3b) is recorded and gated by the
+  ledger: no recorded refund spending the lock UTXO, no
+  `lock-broadcast` / `lock-chain`, and mint refuses a refund
+  locktime less than 6 hours ahead at mint time (the recording
+  lead re-checked at issuance, so supply is never born against
+  collateral about to become spendable by the user alone). A matured refund on a pre-mint vault settles
+  through `refund-broadcast` + `refund-chain` (LOCKED ->
+  REFUNDED, full lock minus miner fee); on a minted vault both
+  commands refuse -- that case is an incident. Positions still
+  carry no expiry term, so a
+  refund locktime maturing while a position is open remains
+  possible by operator choice of locktime — `status` flags it
+  as `refund_matured_open_vaults`, and the mainnet locktime
+  policy stays an open question (research/sota-dlc.md R3/Q6).
+  Liquidation/default is likewise accounting only: it moves no
+  sats, so `status` flags the seized lock as
+  `liquidation_collateral_unsettled_vaults` until a disposition
+  is booked, and a refund maturing after liquidation is flagged
+  in `refund_matured_open_vaults` too -- otherwise the user
+  could recover the full lock on top of the written-off
+  synthetic. The disposition books through `seizure-chain
+  <vault_id> <txid>` once the lock UTXO is spent on chain:
+  outputs are recorded verbatim (where seized collateral must
+  go -- fund, user residual, keeper -- is not settled policy
+  yet), but a timelocked spend, an output back to the vault
+  address, an over-cap fee, or the recorded refund txid itself
+  are refused. The cooperative disposition itself is built with
+  `mirror-vault seizure-sign <lock_txid> <vout> <locked_sats>
+  <fee_rate> <residual_address> [<address>:<sats> ...]` (fixed
+  outputs exact, residual last, full lock minus only the miner
+  fee; paying the vault itself, dust outputs and mainnet
+  addresses refused) and sent with `ledger.py seizure-broadcast
+  <vault_id> <raw_tx_hex_file>` (`--dry-run` validates only;
+  every ledger refusal runs before the POST). Broadcast is not
+  settlement: `status` names it in
+  `seizure_broadcast_unconfirmed_vaults` and the collateral
+  stays unsettled until `seizure-chain` confirms the same txid.
+  Honest limit: signing needs BOTH party keys, so a liquidated
+  user who refuses to co-sign cannot be seized against this
+  way -- the non-cooperative path is the DLC CET/adaptor
+  machinery (research/sota-dlc.md), not built yet.
+- No audit, no real funds, no mainnet — Phase 1 keys must never
+  hold value.
+- The plain offline lock/release commands book caller-supplied
+  numbers with no chain check; they require an explicit
+  `--unverified-offline` acknowledgement and are recorded
+  UNVERIFIED. Before claiming WP5 evidence, `status` must show
+  empty `unverified_lock_vaults` and `unverified_release_vaults`
+  for the acceptance vaults, and empty `duplicate_lock_utxos` /
+  `duplicate_release_txids` (one lock UTXO backs one vault, one
+  release tx closes one vault; the ledger refuses to create
+  duplicates, so a non-empty list means a hand-edited state).
+  `reused_vault_addresses`, `single_secret_party_key_vaults`
+  (user/HP keys identical or negations of each other -- one
+  secret holding both 2-of-2 shares), `wrong_source_vaults`,
+  `replayed_attestation_vaults`, `no_refund_vaults`,
+  `refund_matured_open_vaults`,
+  `mint_lock_unspent_unchecked_vaults`,
+  `burn_lock_unspent_unchecked_vaults` and
+  `liquidation_lock_unspent_unchecked_vaults` must likewise be
+  empty: a chain-funded vault with no recorded refund, a
+  refund that has matured on an unreleased vault, or a mint,
+  burn or liquidation whose lock UTXO was never re-checked
+  unspent at that transition, is not WP5 evidence either.
+
+## 6. Acceptance evidence (fill in during WP5)
+
+| Asset | Vault address | Lock txid | Locked (expected/actual) | Release txid | Paid (expected/actual) |
+|---|---|---|---|---|---|
+| mSPY | TBD | TBD | TBD | TBD | TBD |
+| mAAPL | TBD | TBD | TBD | TBD | TBD |
+
+## 7. Phase 2 handover
+
+What the rollup decision replaces: `prototype/ledger.py` (the
+local ledger/CLI) and the single-signer half of
+`prototype/oracle_fetch.py`. What does not change: the vault
+crate (`prototype/vault/` — terms, MuSig2, Taproot, release,
+P2WSH, ML-DSA-65), the attestation format in
+`prototype/vault/src/oracle.rs` (a FROST signature verifies
+through the same code; only the pinned key changes), and
+`simulate.py` as the math reference. Open decisions that stay
+with the project owner, not the operator: rollup choice, perp leverage
+cap, launch asset order, pooled vs per-class insurance fund,
+qBTC emergency-pause trigger, listing-bond size, and the
+Taproot-vs-P2WSH default. Funding lesson: size any testnet mint
+to what its funding source can actually provide — the canonical
+US$ 10,000 mint (37,894,737 sats) is unfundable from a faucet,
+which is why this runbook mints US$ 10.

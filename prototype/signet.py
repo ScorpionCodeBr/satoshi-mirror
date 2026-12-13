@@ -1,0 +1,2124 @@
+#!/usr/bin/env python3
+"""Signet lock/release verification (PHASE1_PLAN.md WP4, slices 2a/2c).
+
+The shared Signet node cannot sync (VM egress blocks P2P port 38333),
+so Phase 1 checks the lock — and now the release — through the
+public mempool.space Signet API instead. This module is the
+verification half of those checks: it takes the API's transaction
+JSON plus the chain tip height and decides, with no trust in the
+caller's numbers, whether the lock/release really happened.
+
+What is verified, and why each check exists:
+
+- The transaction id matches the one the caller asked about (a
+  response for a different tx proves nothing about this vault).
+- The transaction is confirmed, and the confirmation count is
+  derived here as ``tip_height - block_height + 1`` — never taken
+  from the caller, who could overstate it. A block height above the
+  tip is refused: the two answers came from inconsistent views of
+  the chain (or a reorg is in flight), so neither is trusted.
+- Exactly one output pays the vault address. Two outputs to the same
+  address are refused, not summed: the release spend in
+  ``vault/src/release.rs`` is a 1-input transaction over a single
+  vault UTXO, so a lock split across two UTXOs would strand the
+  second one outside the release path. One vault, one UTXO.
+- That output's value is at least the required lock, and its script
+  type is one of the two vault shapes (``v1_p2tr`` Taproot, or
+  ``v0_p2wsh`` for the WP2b variant). An output to the right address
+  string with the wrong script type cannot be the vault.
+- The vault address is a Signet/testnet ``tb1...`` address. A
+  mainnet ``bc1...`` address here means someone is pointing the
+  prototype at real money; refuse loudly. Signet only, no real
+  value — that is a hard limit of the whole prototype.
+
+The release check (``verify_release_tx``) mirrors it, because until
+now the ledger recorded any 64-hex release txid on trust — a
+fabricated or unrelated txid closed the vault exactly like a real
+release. It requires the exact 1-in/1-out shape ``release.rs``
+builds: the single input spends this vault's lock UTXO (txid, vout
+index, prevout value and vault address all match the lock
+evidence), the single output pays the user's Signet address, and
+the amount decomposes exactly — paid + on-chain fee = the nominal
+release after the redeem fee, with the on-chain fee capped by the
+caller. A change output, a second input, an overpayment (which
+would hand the redeem fee back), or a fee above the cap (which
+would quietly short-change the user) are all refused. The evidence
+records the fee decomposition (redeem fee vs miner fee), so the
+ledger books what the user actually received, not the nominal
+release.
+
+Merkle proof-of-lock (WP4 slice 2f) narrows that trust: the
+fetched lock/release evidence must carry an Electrum-format
+inclusion proof that this module folds locally to the Merkle root
+of the 80-byte block header, with the header hash pinned to the
+hash the tx status reported and cross-checked against the
+height lookup — so the API cannot invent a confirmed transaction
+for a block it did not also fabricate a header for. Honest limit
+that remains: a public API is still trusted for which header is
+in the best chain (no header-chain validation, and Signet headers
+carry no meaningful proof-of-work to check). That is acceptable
+for Phase 1 (no real value, node unsynced) and unacceptable
+beyond it: the Phase 2 check must run against a self-hosted node
+or validate the header chain. The evidence record says
+``source: mempool.space-signet`` so nobody mistakes this for a
+trustless proof later.
+
+Raw-content binding (2026-12-13) closes the hole the Merkle proof
+left: the proof binds the txid, but every field the verifiers
+actually consume — input identity, output values, scripts,
+addresses, locktime, sequence — came from the API's JSON, so a
+lying API could take any confirmed txid, fabricate JSON saying
+it pays the vault the required lock, attach the genuine Merkle
+proof for that txid, and mint against backing that never
+existed (reproduced). The fetchers now also fetch the raw
+transaction (``/tx/:txid/hex``), parse it locally
+(``parse_raw_tx``), recompute its txid from the stripped
+serialization, and require every consumed JSON field to match
+the raw bytes (``verify_raw_tx_matches``) before any evidence is
+recorded; the evidence carries the raw sha256/size as
+``raw_tx``. What the raw spend still cannot prove is the
+prevout's value/address (not in the spending transaction) —
+those are compared against the lock evidence, which is itself
+raw-bound, and the input identity that spends that UTXO is in
+the raw bytes. Confirmation status, block height/hash and tip
+remain API assertions, narrowed by the Merkle proof as above.
+
+The network fetch is a thin stdlib-urllib wrapper with an injectable
+opener, so every verification rule above is tested offline against
+fixture JSON in the API's exact shape.
+
+Broadcast (WP4 slice 2d) is the mirror image: before anything is
+sent, the raw signed release transaction is parsed and checked
+locally — exact ``release.rs`` shape (version 2, locktime 0,
+sequence MAX, 1-in/1-out, empty scriptSig, one 64-byte witness
+item), input is this vault's lock UTXO, output script is exactly
+the user's Signet address (bech32/bech32m decoded and checksum-
+verified here, BIP 173/350), amount decomposes exactly under the
+fee cap, and the witness signature verifies against the vault's
+Taproot output key over the BIP 341 key-path sighash computed
+here. Only then is the hex POSTed, and only to a Signet API base —
+a mainnet base is refused before any network call. Broadcast does
+not close the vault: the ledger records it while staying BURNED,
+and ``release-chain`` still has to confirm it on chain. Scope:
+the Taproot key-path release; the WP2b P2WSH variant's 2-of-2
+witness is a different shape and is not broadcast by this code.
+
+Lock broadcast (WP4 slice 2e) is the funding-side mirror. Until
+now the operator broadcast the lock transaction from their wallet
+unchecked, and a wrong amount, a split lock, or a payment to the
+wrong address was only discovered by ``lock-chain`` after the
+coins were already sitting in a 2-of-2 vault UTXO the 1-input
+release cannot spend whole. ``validate_raw_lock_tx`` parses the
+signed funding transaction locally first: exactly one output pays
+the vault script (Taproot P2TR or the WP2b P2WSH shape — a
+P2WPKH-shaped "vault" address is refused), that output holds at
+least the required lock, every output is positive, no input is
+duplicated or coinbase-shaped, and every input carries a
+signature-shaped scriptSig or witness (an unsigned transaction is
+refused here, not by the network). Honest limit: the funding
+signatures themselves are NOT verified — the prevouts belong to
+the user's wallet and are unknown to this code, so the evidence
+records ``signatures_verified: False`` and the Signet node/API
+remains the validity check. The BIP 125 replace-by-fee signal is
+recorded (``rbf_signaling``) but not treated as protection:
+Bitcoin Core relays full-RBF replacements regardless of the
+signal since v28, so an unconfirmed lock is replaceable either
+way and the ledger only transitions on the confirmed txid that
+matches the recorded broadcast.
+
+Refund settlement (research/sota-dlc.md R3, third slice) closes
+the loop the recording gate opened: until now the pre-signed
+refund could be recorded and required before funding, but nothing
+could broadcast it at maturity or book its confirmation, so a
+vault whose operator stalled before mint stayed LOCKED in the
+ledger forever even after the user recovered the collateral on
+chain. ``broadcast_refund_tx`` refuses an immature locktime
+before any network call; ``verify_refund_tx`` /
+``fetch_refund_evidence`` require the exact recorded locktime
+and refund sequence on chain, so a cooperative release cannot
+be booked as a refund (or vice versa). The ledger settles only
+a pre-mint vault this way (LOCKED -> REFUNDED); a refund
+confirming against a minted position is an incident, not a
+clean close, and is refused there.
+
+Lock-unspent recheck at mint (``verify_lock_unspent`` /
+``fetch_lock_unspent_evidence``): ``lock-chain`` proves the lock
+UTXO existed when it was booked, not when supply is issued.
+Between booking and mint the UTXO can be spent cooperatively,
+refunded at maturity, or erased by a reorg, and minting against
+the stale booking would issue unbacked supply the ledger cannot
+detect. The mint path therefore re-fetches the output's spend
+status and the lock tx's confirmation status and refuses --
+fail-closed, including on API failure -- unless the UTXO is
+still there, still unspent, and still in the pinned block.
+"""
+
+import hashlib
+import json
+import urllib.request
+
+SIGNET_API_BASE = "https://mempool.space/signet/api"
+VAULT_SCRIPT_TYPES = ("v1_p2tr", "v0_p2wsh")
+#: Smallest locktime read as a Unix timestamp (BIP 65), mirrored
+#: from release.rs MIN_TIMESTAMP_LOCKTIME.
+MIN_TIMESTAMP_LOCKTIME = 500_000_000
+#: Refund input sequence: locktime enabled, no RBF signal.
+REFUND_SEQUENCE = 0xFFFFFFFE
+
+
+class SignetError(Exception):
+    """Any refused lock verification. Nothing is recorded."""
+
+
+def _is_txid(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value.lower()))
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _confirmed(tx, tip_height, min_confirmations, label):
+    """(block_height, confirmations) derived from the tip, or raise."""
+    txid = tx.get("txid")
+    if not _is_txid(txid):
+        raise SignetError("transaction payload has no valid txid")
+    status = tx.get("status") or {}
+    if not status.get("confirmed"):
+        raise SignetError(f"{label} tx {txid} is not confirmed yet")
+    block_height = status.get("block_height")
+    if not _is_int(block_height) or block_height < 0:
+        raise SignetError("confirmed tx has no valid block_height")
+    if not _is_int(tip_height) or tip_height < block_height:
+        raise SignetError(
+            f"tip height {tip_height!r} is below the {label}'s block "
+            f"{block_height}; inconsistent chain views, refusing")
+    confirmations = tip_height - block_height + 1
+    if confirmations < min_confirmations:
+        raise SignetError(
+            f"{label} has {confirmations} confirmation(s), "
+            f"needs {min_confirmations}")
+    return block_height, confirmations
+
+
+def verify_lock_tx(tx, tip_height, vault_address, required_sats,
+                   expected_txid=None, min_confirmations=1):
+    """Verify a mempool.space-shaped tx JSON as this vault's lock.
+
+    Returns the evidence dict the ledger records. Raises SignetError
+    on any mismatch; the caller records nothing in that case.
+    """
+    if not isinstance(vault_address, str) or not vault_address.startswith("tb1"):
+        raise SignetError(
+            f"vault address {vault_address!r} is not a Signet tb1 address; "
+            "this prototype never touches mainnet")
+    if required_sats <= 0:
+        raise SignetError("required lock must be positive")
+    if min_confirmations < 1:
+        raise SignetError("min_confirmations must be at least 1")
+    if not isinstance(tx, dict):
+        raise SignetError("transaction payload is not an object")
+    txid = tx.get("txid")
+    if not _is_txid(txid):
+        raise SignetError("transaction payload has no valid txid")
+    if expected_txid is not None and txid.lower() != expected_txid.lower():
+        raise SignetError(
+            f"API returned tx {txid}, not the requested {expected_txid}")
+
+    status = tx.get("status") or {}
+    block_height, confirmations = _confirmed(
+        tx, tip_height, min_confirmations, "lock")
+
+    vouts = tx.get("vout")
+    if not isinstance(vouts, list):
+        raise SignetError("transaction payload has no vout list")
+    paying = [(i, v) for i, v in enumerate(vouts)
+              if isinstance(v, dict)
+              and v.get("scriptpubkey_address") == vault_address]
+    if not paying:
+        raise SignetError(
+            f"lock tx {txid} pays nothing to vault address {vault_address}")
+    if len(paying) > 1:
+        raise SignetError(
+            f"lock tx {txid} pays the vault address in {len(paying)} "
+            "outputs; the release spend is 1-input, so the lock must "
+            "be a single UTXO — refusing to sum split outputs")
+    vout_index, vout = paying[0]
+    script_type = vout.get("scriptpubkey_type")
+    if script_type not in VAULT_SCRIPT_TYPES:
+        raise SignetError(
+            f"vault output script type {script_type!r} is not a vault "
+            f"shape {VAULT_SCRIPT_TYPES}")
+    value = vout.get("value")
+    if not isinstance(value, int) or value < required_sats:
+        raise SignetError(
+            f"vault output holds {value!r} sats, below the required "
+            f"{required_sats} sats")
+
+    return {
+        "txid": txid.lower(),
+        "vault_address": vault_address,
+        "vout_index": vout_index,
+        "locked_sats": value,
+        "script_type": script_type,
+        "block_height": block_height,
+        "block_hash": status.get("block_hash"),
+        "confirmations": confirmations,
+        "source": "mempool.space-signet",
+    }
+
+
+def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
+                      vault_address, locked_sats, user_address,
+                      expected_release_sats, max_onchain_fee_sats,
+                      expected_txid=None, min_confirmations=1):
+    """Verify a mempool.space-shaped tx JSON as this vault's release.
+
+    ``expected_release_sats`` is the nominal release after the
+    redeem fee (``ledger.release_sats(locked_sats)``); the user
+    receives that minus the on-chain fee, which the caller caps
+    with ``max_onchain_fee_sats`` (demo: 111 vB at 10 sat/vB =
+    1,110 sats). Returns the evidence dict the ledger records.
+    Raises SignetError on any mismatch; nothing is recorded then.
+    """
+    for label, address in (("vault", vault_address),
+                           ("user", user_address)):
+        if not isinstance(address, str) or not address.startswith("tb1"):
+            raise SignetError(
+                f"{label} address {address!r} is not a Signet tb1 "
+                "address; this prototype never touches mainnet")
+    if not _is_txid(lock_txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    if not _is_int(lock_vout_index) or lock_vout_index < 0:
+        raise SignetError("lock vout index must be a non-negative int")
+    if not _is_int(locked_sats) or locked_sats <= 0:
+        raise SignetError("locked amount must be positive")
+    if not _is_int(expected_release_sats) or not (
+            0 < expected_release_sats <= locked_sats):
+        raise SignetError(
+            "expected release must be positive and no more than the lock")
+    if not _is_int(max_onchain_fee_sats) or max_onchain_fee_sats < 0:
+        raise SignetError("max on-chain fee must not be negative")
+    if min_confirmations < 1:
+        raise SignetError("min_confirmations must be at least 1")
+    if not isinstance(tx, dict):
+        raise SignetError("transaction payload is not an object")
+    txid = tx.get("txid")
+    if not _is_txid(txid):
+        raise SignetError("transaction payload has no valid txid")
+    if expected_txid is not None and txid.lower() != expected_txid.lower():
+        raise SignetError(
+            f"API returned tx {txid}, not the requested {expected_txid}")
+    if txid.lower() == lock_txid.lower():
+        raise SignetError("release tx is the lock tx itself")
+
+    status = tx.get("status") or {}
+    block_height, confirmations = _confirmed(
+        tx, tip_height, min_confirmations, "release")
+
+    vins = tx.get("vin")
+    if not isinstance(vins, list) or len(vins) != 1:
+        raise SignetError(
+            "release must have exactly one input (the vault UTXO); "
+            f"got {len(vins) if isinstance(vins, list) else vins!r}")
+    vin = vins[0] if isinstance(vins[0], dict) else {}
+    if vin.get("is_coinbase"):
+        raise SignetError("release input is a coinbase, not the vault UTXO")
+    if not _is_txid(vin.get("txid")) or \
+            vin["txid"].lower() != lock_txid.lower() or \
+            vin.get("vout") != lock_vout_index:
+        raise SignetError(
+            f"release spends {vin.get('txid')!r}:{vin.get('vout')!r}, "
+            f"not this vault's lock UTXO {lock_txid}:{lock_vout_index}")
+    prevout = vin.get("prevout") or {}
+    if prevout.get("scriptpubkey_address") != vault_address:
+        raise SignetError(
+            "release prevout does not pay the vault address "
+            f"{vault_address}")
+    if prevout.get("value") != locked_sats:
+        raise SignetError(
+            f"release prevout holds {prevout.get('value')!r} sats, "
+            f"not the locked {locked_sats} sats")
+
+    vouts = tx.get("vout")
+    if not isinstance(vouts, list) or len(vouts) != 1:
+        raise SignetError(
+            "release must have exactly one output (no change output: "
+            "the redeem fee leaves as miner fee, release.rs shape); "
+            f"got {len(vouts) if isinstance(vouts, list) else vouts!r}")
+    vout = vouts[0] if isinstance(vouts[0], dict) else {}
+    if vout.get("scriptpubkey_address") != user_address:
+        raise SignetError(
+            f"release pays {vout.get('scriptpubkey_address')!r}, "
+            f"not the user address {user_address}")
+    paid = vout.get("value")
+    if not _is_int(paid) or paid <= 0:
+        raise SignetError(f"release output holds {paid!r} sats")
+    if paid > expected_release_sats:
+        raise SignetError(
+            f"release pays {paid} sats, above the nominal release "
+            f"{expected_release_sats} sats (redeem fee handed back?)")
+    onchain_fee = expected_release_sats - paid
+    if onchain_fee > max_onchain_fee_sats:
+        raise SignetError(
+            f"on-chain fee {onchain_fee} sats exceeds the cap "
+            f"{max_onchain_fee_sats} sats; the user would be "
+            "short-changed")
+
+    return {
+        "txid": txid.lower(),
+        "lock_txid": lock_txid.lower(),
+        "lock_vout_index": lock_vout_index,
+        "vault_address": vault_address,
+        "user_address": user_address,
+        "locked_sats": locked_sats,
+        "expected_release_sats": expected_release_sats,
+        "paid_sats": paid,
+        "redeem_fee_sats": locked_sats - expected_release_sats,
+        "onchain_fee_sats": onchain_fee,
+        # What miners actually collect: redeem fee + on-chain fee,
+        # because the 1-in/1-out shape has no change output.
+        "miner_fee_sats": locked_sats - paid,
+        "block_height": block_height,
+        "block_hash": status.get("block_hash"),
+        "confirmations": confirmations,
+        "source": "mempool.space-signet",
+    }
+
+
+def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
+                     vault_address, locked_sats, user_address,
+                     expected_locktime_unix, max_onchain_fee_sats,
+                     expected_txid=None, min_confirmations=1):
+    """Verify a mempool.space-shaped tx JSON as this vault's refund.
+
+    The chain-side mirror of ``validate_raw_refund_tx``: exact
+    1-in/1-out shape spending this vault's lock UTXO, paying the
+    user's Signet address the FULL lock minus at most the capped
+    on-chain fee (no redeem fee -- the refund is the unilateral
+    exit, not a cooperative close), carrying exactly the recorded
+    timestamp locktime and the refund sequence 0xFFFFFFFE. The
+    locktime/sequence pair is what distinguishes the pre-signed
+    refund from a cooperative release of the same UTXO; a spend
+    without them is not booked as a refund however plausible the
+    amounts look. Returns the evidence dict the ledger records.
+    """
+    for label, address in (("vault", vault_address),
+                           ("user", user_address)):
+        if not isinstance(address, str) or not address.startswith("tb1"):
+            raise SignetError(
+                f"{label} address {address!r} is not a Signet tb1 "
+                "address; this prototype never touches mainnet")
+    if not _is_txid(lock_txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    if not _is_int(lock_vout_index) or lock_vout_index < 0:
+        raise SignetError("lock vout index must be a non-negative int")
+    if not _is_int(locked_sats) or locked_sats <= 0:
+        raise SignetError("locked amount must be positive")
+    if not _is_int(expected_locktime_unix) or \
+            expected_locktime_unix < MIN_TIMESTAMP_LOCKTIME:
+        raise SignetError(
+            "refund locktime must be a Unix timestamp "
+            f"(>= {MIN_TIMESTAMP_LOCKTIME}), not "
+            f"{expected_locktime_unix!r}")
+    if not _is_int(max_onchain_fee_sats) or max_onchain_fee_sats < 0:
+        raise SignetError("max on-chain fee must not be negative")
+    if min_confirmations < 1:
+        raise SignetError("min_confirmations must be at least 1")
+    if not isinstance(tx, dict):
+        raise SignetError("transaction payload is not an object")
+    txid = tx.get("txid")
+    if not _is_txid(txid):
+        raise SignetError("transaction payload has no valid txid")
+    if expected_txid is not None and txid.lower() != expected_txid.lower():
+        raise SignetError(
+            f"API returned tx {txid}, not the requested {expected_txid}")
+    if txid.lower() == lock_txid.lower():
+        raise SignetError("refund tx is the lock tx itself")
+    if tx.get("locktime") != expected_locktime_unix:
+        raise SignetError(
+            f"refund locktime is {tx.get('locktime')!r}, not the "
+            f"recorded {expected_locktime_unix}; a spend without "
+            "the agreed timelock is not the pre-signed refund")
+
+    status = tx.get("status") or {}
+    block_height, confirmations = _confirmed(
+        tx, tip_height, min_confirmations, "refund")
+
+    vins = tx.get("vin")
+    if not isinstance(vins, list) or len(vins) != 1:
+        raise SignetError(
+            "refund must have exactly one input (the vault UTXO); "
+            f"got {len(vins) if isinstance(vins, list) else vins!r}")
+    vin = vins[0] if isinstance(vins[0], dict) else {}
+    if vin.get("is_coinbase"):
+        raise SignetError("refund input is a coinbase, not the vault UTXO")
+    if not _is_txid(vin.get("txid")) or \
+            vin["txid"].lower() != lock_txid.lower() or \
+            vin.get("vout") != lock_vout_index:
+        raise SignetError(
+            f"refund spends {vin.get('txid')!r}:{vin.get('vout')!r}, "
+            f"not this vault's lock UTXO {lock_txid}:{lock_vout_index}")
+    if vin.get("sequence") != REFUND_SEQUENCE:
+        raise SignetError(
+            f"refund sequence is {vin.get('sequence')!r}, not "
+            f"{REFUND_SEQUENCE:#010x} (locktime enabled, no RBF)")
+    prevout = vin.get("prevout") or {}
+    if prevout.get("scriptpubkey_address") != vault_address:
+        raise SignetError(
+            "refund prevout does not pay the vault address "
+            f"{vault_address}")
+    if prevout.get("value") != locked_sats:
+        raise SignetError(
+            f"refund prevout holds {prevout.get('value')!r} sats, "
+            f"not the locked {locked_sats} sats")
+
+    vouts = tx.get("vout")
+    if not isinstance(vouts, list) or len(vouts) != 1:
+        raise SignetError(
+            "refund must have exactly one output (no change output); "
+            f"got {len(vouts) if isinstance(vouts, list) else vouts!r}")
+    vout = vouts[0] if isinstance(vouts[0], dict) else {}
+    if vout.get("scriptpubkey_address") != user_address:
+        raise SignetError(
+            f"refund pays {vout.get('scriptpubkey_address')!r}, "
+            f"not the user address {user_address}")
+    paid = vout.get("value")
+    if not _is_int(paid) or paid <= 0:
+        raise SignetError(f"refund output holds {paid!r} sats")
+    if paid > locked_sats:
+        raise SignetError(
+            f"refund pays {paid} sats, above the full lock "
+            f"{locked_sats} sats")
+    onchain_fee = locked_sats - paid
+    if onchain_fee > max_onchain_fee_sats:
+        raise SignetError(
+            f"on-chain fee {onchain_fee} sats exceeds the cap "
+            f"{max_onchain_fee_sats} sats; the user would be "
+            "short-changed")
+
+    return {
+        "kind": "refund",
+        "locktime_unix": expected_locktime_unix,
+        "txid": txid.lower(),
+        "lock_txid": lock_txid.lower(),
+        "lock_vout_index": lock_vout_index,
+        "vault_address": vault_address,
+        "user_address": user_address,
+        "locked_sats": locked_sats,
+        "expected_release_sats": locked_sats,
+        "paid_sats": paid,
+        "redeem_fee_sats": 0,
+        "onchain_fee_sats": onchain_fee,
+        "miner_fee_sats": onchain_fee,
+        "block_height": block_height,
+        "block_hash": status.get("block_hash"),
+        "confirmations": confirmations,
+        "source": "mempool.space-signet",
+    }
+
+
+def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
+                      vault_address, locked_sats, max_onchain_fee_sats,
+                      expected_txid=None, min_confirmations=1):
+    """Verify a mempool.space-shaped tx JSON as a seized-collateral
+    disposition: the confirmed spend that moves a liquidated or
+    defaulted vault's lock UTXO out of the 2-of-2 vault.
+
+    Unlike release/refund there is no bound destination to check:
+    where seized collateral must go (insurance fund, residual to
+    the user, keeper bonus) is a policy this prototype has not
+    settled, so every output is recorded verbatim for audit and
+    the ledger books the disposition without judging it. What IS
+    enforced: exactly one input spending this vault's lock UTXO,
+    no output back to the vault address (that is not a
+    disposition, the sats would still sit in the vault), no
+    timelock (the pre-signed refund is the only timelocked spend
+    of this UTXO, and booking it as a seizure would launder the
+    double recovery the ledger flags), outputs + miner fee equal
+    the full lock, and the fee is capped so the collateral cannot
+    be quietly burned to miners. Returns the evidence dict the
+    ledger records; raises SignetError on any mismatch.
+    """
+    if not isinstance(vault_address, str) or \
+            not vault_address.startswith("tb1"):
+        raise SignetError(
+            f"vault address {vault_address!r} is not a Signet tb1 "
+            "address; this prototype never touches mainnet")
+    if not _is_txid(lock_txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    if not _is_int(lock_vout_index) or lock_vout_index < 0:
+        raise SignetError("lock vout index must be a non-negative int")
+    if not _is_int(locked_sats) or locked_sats <= 0:
+        raise SignetError("locked amount must be positive")
+    if not _is_int(max_onchain_fee_sats) or max_onchain_fee_sats < 0:
+        raise SignetError("max on-chain fee must not be negative")
+    if min_confirmations < 1:
+        raise SignetError("min_confirmations must be at least 1")
+    if not isinstance(tx, dict):
+        raise SignetError("transaction payload is not an object")
+    txid = tx.get("txid")
+    if not _is_txid(txid):
+        raise SignetError("transaction payload has no valid txid")
+    if expected_txid is not None and txid.lower() != expected_txid.lower():
+        raise SignetError(
+            f"API returned tx {txid}, not the requested {expected_txid}")
+    if txid.lower() == lock_txid.lower():
+        raise SignetError("seizure tx is the lock tx itself")
+    if tx.get("locktime") not in (0, None):
+        raise SignetError(
+            f"seizure locktime is {tx.get('locktime')!r}, not 0; "
+            "the only timelocked spend of this UTXO is the "
+            "pre-signed refund, which is never a seizure")
+
+    status = tx.get("status") or {}
+    block_height, confirmations = _confirmed(
+        tx, tip_height, min_confirmations, "seizure")
+
+    vins = tx.get("vin")
+    if not isinstance(vins, list) or len(vins) != 1:
+        raise SignetError(
+            "seizure must have exactly one input (the vault UTXO); "
+            f"got {len(vins) if isinstance(vins, list) else vins!r}")
+    vin = vins[0] if isinstance(vins[0], dict) else {}
+    if vin.get("is_coinbase"):
+        raise SignetError("seizure input is a coinbase, not the vault UTXO")
+    if not _is_txid(vin.get("txid")) or \
+            vin["txid"].lower() != lock_txid.lower() or \
+            vin.get("vout") != lock_vout_index:
+        raise SignetError(
+            f"seizure spends {vin.get('txid')!r}:{vin.get('vout')!r}, "
+            f"not this vault's lock UTXO {lock_txid}:{lock_vout_index}")
+    prevout = vin.get("prevout") or {}
+    if prevout.get("scriptpubkey_address") != vault_address:
+        raise SignetError(
+            "seizure prevout does not pay the vault address "
+            f"{vault_address}")
+    if prevout.get("value") != locked_sats:
+        raise SignetError(
+            f"seizure prevout holds {prevout.get('value')!r} sats, "
+            f"not the locked {locked_sats} sats")
+
+    vouts = tx.get("vout")
+    if not isinstance(vouts, list) or not vouts:
+        raise SignetError("seizure has no outputs; nothing was seized")
+    outputs = []
+    for vout in vouts:
+        vout = vout if isinstance(vout, dict) else {}
+        address = vout.get("scriptpubkey_address")
+        if not isinstance(address, str) or \
+                not address.startswith("tb1"):
+            raise SignetError(
+                f"seizure output address {address!r} is not a "
+                "Signet tb1 address; this prototype never touches "
+                "mainnet")
+        if address == vault_address:
+            raise SignetError(
+                "seizure pays the vault address itself; the sats "
+                "would still sit in the vault, so that is not a "
+                "disposition")
+        value = vout.get("value")
+        if not _is_int(value) or value <= 0:
+            raise SignetError(f"seizure output holds {value!r} sats")
+        outputs.append({"address": address, "sats": value})
+    seized = sum(o["sats"] for o in outputs)
+    if seized > locked_sats:
+        raise SignetError(
+            f"seizure outputs sum to {seized} sats, above the "
+            f"full lock {locked_sats} sats")
+    miner_fee = locked_sats - seized
+    if miner_fee > max_onchain_fee_sats:
+        raise SignetError(
+            f"on-chain fee {miner_fee} sats exceeds the cap "
+            f"{max_onchain_fee_sats} sats; seized collateral "
+            "must not be burned to miners")
+
+    return {
+        "kind": "seizure",
+        "txid": txid.lower(),
+        "lock_txid": lock_txid.lower(),
+        "lock_vout_index": lock_vout_index,
+        "vault_address": vault_address,
+        "locked_sats": locked_sats,
+        "outputs": outputs,
+        "seized_sats": seized,
+        "miner_fee_sats": miner_fee,
+        "onchain_fee_sats": miner_fee,
+        "block_height": block_height,
+        "block_hash": status.get("block_hash"),
+        "confirmations": confirmations,
+        "source": "mempool.space-signet",
+    }
+
+
+def _fetch(url, opener):
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "satoshi-mirror-prototype"})
+    with opener(request, timeout=20) as response:
+        return response.read()
+
+
+def _dsha256(data):
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+def verify_merkle_proof(txid, proof, block_header_hex,
+                        expected_block_hash=None,
+                        expected_block_height=None):
+    """Verify an Electrum-format Merkle inclusion proof locally.
+
+    ``proof`` is the Esplora ``/tx/:txid/merkle-proof`` payload
+    (``block_height``, ``merkle`` sibling hashes in display order,
+    ``pos``); ``block_header_hex`` is the 80-byte header from
+    ``/block/:hash/header``. The branch is folded with double
+    SHA-256 in internal byte order and must reproduce the Merkle
+    root committed in the header, and the header's own hash must
+    match ``expected_block_hash`` when given.
+
+    This is the proof-of-lock PHASE1_PLAN.md WP2 step 3 asks for:
+    the API can no longer invent a confirmed lock out of whole
+    cloth, because the txid must fold to the root of a header
+    whose hash the caller already pinned from the tx status.
+    Honest limit: it does not prove that header is in the best
+    chain — header-chain validation (or a self-hosted node) is
+    still Phase 2 work, and Signet headers carry no meaningful
+    proof-of-work to check here. A sibling equal to the running
+    hash is accepted: Bitcoin duplicates the last hash of an odd
+    level, so that shape is legitimate for the final transaction
+    (the CVE-2012-2459 ambiguity cannot fabricate inclusion of a
+    txid that is not in the tree).
+    """
+    if not _is_txid(txid):
+        raise SignetError("merkle proof txid must be 64 hex characters")
+    if not isinstance(proof, dict):
+        raise SignetError("merkle proof payload is not an object")
+    block_height = proof.get("block_height")
+    if not _is_int(block_height) or block_height < 0:
+        raise SignetError("merkle proof has no valid block_height")
+    if expected_block_height is not None and \
+            block_height != expected_block_height:
+        raise SignetError(
+            f"merkle proof is for block {block_height}, not the "
+            f"expected {expected_block_height}")
+    pos = proof.get("pos")
+    if not _is_int(pos) or pos < 0:
+        raise SignetError("merkle proof has no valid pos")
+    branch = proof.get("merkle")
+    if not isinstance(branch, list) or len(branch) > 32 or \
+            not all(_is_txid(h) for h in branch):
+        raise SignetError("merkle proof branch is malformed")
+    if pos >= (1 << len(branch)):
+        raise SignetError(
+            f"merkle proof pos {pos} cannot exist in a branch of "
+            f"{len(branch)} hash(es)")
+    if not isinstance(block_header_hex, str):
+        raise SignetError("block header is not hex text")
+    try:
+        header = bytes.fromhex(block_header_hex.strip())
+    except ValueError as exc:
+        raise SignetError(f"block header is not valid hex: {exc}") from exc
+    if len(header) != 80:
+        raise SignetError(
+            f"block header is {len(header)} bytes, not 80")
+    block_hash = _dsha256(header)[::-1].hex()
+    if expected_block_hash is not None:
+        if not _is_txid(expected_block_hash) or \
+                block_hash != expected_block_hash.lower():
+            raise SignetError(
+                f"block header hashes to {block_hash}, not the "
+                f"expected {expected_block_hash}")
+    current = bytes.fromhex(txid.lower())[::-1]
+    for level, sibling_hex in enumerate(branch):
+        sibling = bytes.fromhex(sibling_hex.lower())[::-1]
+        if (pos >> level) & 1:
+            current = _dsha256(sibling + current)
+        else:
+            current = _dsha256(current + sibling)
+    merkle_root = header[36:68]
+    if current != merkle_root:
+        raise SignetError(
+            f"merkle branch for tx {txid.lower()} folds to "
+            f"{current[::-1].hex()}, not the header root "
+            f"{merkle_root[::-1].hex()}; refusing")
+    return {
+        "txid": txid.lower(),
+        "block_height": block_height,
+        "block_hash": block_hash,
+        "merkle_root": merkle_root[::-1].hex(),
+        "pos": pos,
+        "branch_length": len(branch),
+        "proof_verified": True,
+    }
+
+
+def fetch_merkle_proof_evidence(txid, expected_block_hash=None,
+                                expected_block_height=None,
+                                opener=urllib.request.urlopen,
+                                api_base=SIGNET_API_BASE):
+    """Fetch proof + header from the Signet API and verify locally.
+
+    The block hash is resolved from the proof's height through
+    ``/block-height/:height`` and must agree with
+    ``expected_block_hash`` (the hash the tx status reported), so
+    the three answers — tx, proof, header — all name one block.
+    """
+    if not _is_txid(txid):
+        raise SignetError("merkle proof txid must be 64 hex characters")
+    _check_signet_api_base(api_base)
+    base = api_base.rstrip("/")
+    try:
+        proof = json.loads(
+            _fetch(f"{base}/tx/{txid.lower()}/merkle-proof", opener))
+        if not isinstance(proof, dict) or \
+                not _is_int(proof.get("block_height")):
+            raise SignetError("merkle proof payload is malformed")
+        block_hash = _fetch(
+            f"{base}/block-height/{proof['block_height']}",
+            opener).decode().strip().lower()
+        if not _is_txid(block_hash):
+            raise SignetError("block-height lookup returned no hash")
+        header_hex = _fetch(
+            f"{base}/block/{block_hash}/header", opener).decode()
+    except SignetError:
+        raise
+    except Exception as exc:  # network, HTTP, malformed JSON
+        raise SignetError(f"Signet API fetch failed: {exc}") from exc
+    if expected_block_hash is not None and \
+            block_hash != expected_block_hash.lower():
+        raise SignetError(
+            f"block at proof height hashes to {block_hash}, not "
+            f"the tx status hash {expected_block_hash}; "
+            "inconsistent chain views, refusing")
+    return verify_merkle_proof(
+        txid, proof, header_hex, expected_block_hash=block_hash,
+        expected_block_height=expected_block_height)
+
+
+def _attach_merkle_proof(evidence, opener, api_base):
+    """Bind fetched evidence to a locally verified Merkle proof."""
+    if not _is_txid(evidence.get("block_hash")):
+        raise SignetError(
+            "tx status carries no block hash to pin the merkle "
+            "proof to; refusing unverifiable confirmation")
+    evidence["merkle_proof"] = fetch_merkle_proof_evidence(
+        evidence["txid"],
+        expected_block_hash=evidence["block_hash"],
+        expected_block_height=evidence["block_height"],
+        opener=opener, api_base=api_base)
+    return evidence
+
+
+def _fetch_tx_tip_raw(txid, opener, api_base, require_raw_tx):
+    """(tx JSON, tip height, raw hex or None) from the Signet API.
+
+    The raw hex is fetched by default so the JSON contents can be
+    bound to the transaction bytes (``verify_raw_tx_matches``);
+    ``require_raw_tx=False`` is the old API-trusting behaviour and
+    exists only for offline fixtures.
+    """
+    _check_signet_api_base(api_base)
+    base = api_base.rstrip("/")
+    try:
+        tx = json.loads(_fetch(f"{base}/tx/{txid.lower()}", opener))
+        tip_height = int(_fetch(f"{base}/blocks/tip/height", opener))
+        raw_hex = (_fetch(f"{base}/tx/{txid.lower()}/hex", opener)
+                   .decode().strip() if require_raw_tx else None)
+    except SignetError:
+        raise
+    except Exception as exc:  # network, HTTP, malformed JSON
+        raise SignetError(f"Signet API fetch failed: {exc}") from exc
+    return tx, tip_height, raw_hex
+
+
+def _bind_fetched_tx(evidence, tx, raw_hex):
+    """Attach the raw-content binding to fetched evidence.
+
+    Runs before the Merkle proof is attached and before the
+    caller records anything: JSON contents that do not match the
+    raw transaction bytes refuse the whole fetch.
+    """
+    if raw_hex is not None:
+        evidence["raw_tx"] = verify_raw_tx_matches(tx, raw_hex)
+    return evidence
+
+
+def fetch_lock_evidence(txid, vault_address, required_sats,
+                        min_confirmations=1, opener=urllib.request.urlopen,
+                        api_base=SIGNET_API_BASE,
+                        require_merkle_proof=True,
+                        require_raw_tx=True):
+    """Fetch tx + tip from the public Signet API and verify the lock.
+
+    By default the confirmation must also carry a Merkle proof
+    verified locally against the block header (WP2 step 3
+    proof-of-lock) and the JSON contents must match the raw
+    transaction bytes; ``require_merkle_proof=False`` /
+    ``require_raw_tx=False`` are the old API-trusting behaviour
+    and exist only for offline fixtures.
+    """
+    if not _is_txid(txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    tx, tip_height, raw_hex = _fetch_tx_tip_raw(
+        txid, opener, api_base, require_raw_tx)
+    evidence = verify_lock_tx(tx, tip_height, vault_address,
+                              required_sats, expected_txid=txid,
+                              min_confirmations=min_confirmations)
+    _bind_fetched_tx(evidence, tx, raw_hex)
+    if require_merkle_proof:
+        _attach_merkle_proof(evidence, opener, api_base)
+    return evidence
+
+
+def fetch_release_evidence(txid, lock_txid, lock_vout_index,
+                           vault_address, locked_sats, user_address,
+                           expected_release_sats, max_onchain_fee_sats,
+                           min_confirmations=1,
+                           opener=urllib.request.urlopen,
+                           api_base=SIGNET_API_BASE,
+                           require_merkle_proof=True,
+                           require_raw_tx=True):
+    """Fetch tx + tip from the public Signet API and verify the release.
+
+    Same Merkle-proof and raw-content binding as the lock fetch,
+    by default.
+    """
+    if not _is_txid(txid):
+        raise SignetError("release txid must be 64 hex characters")
+    tx, tip_height, raw_hex = _fetch_tx_tip_raw(
+        txid, opener, api_base, require_raw_tx)
+    evidence = verify_release_tx(
+        tx, tip_height, lock_txid, lock_vout_index, vault_address,
+        locked_sats, user_address, expected_release_sats,
+        max_onchain_fee_sats, expected_txid=txid,
+        min_confirmations=min_confirmations)
+    _bind_fetched_tx(evidence, tx, raw_hex)
+    if require_merkle_proof:
+        _attach_merkle_proof(evidence, opener, api_base)
+    return evidence
+
+
+def fetch_refund_evidence(txid, lock_txid, lock_vout_index,
+                          vault_address, locked_sats, user_address,
+                          expected_locktime_unix, max_onchain_fee_sats,
+                          min_confirmations=1,
+                          opener=urllib.request.urlopen,
+                          api_base=SIGNET_API_BASE,
+                          require_merkle_proof=True,
+                          require_raw_tx=True):
+    """Fetch tx + tip from the public Signet API and verify the refund.
+
+    Same Merkle-proof and raw-content binding as the lock fetch,
+    by default.
+    """
+    if not _is_txid(txid):
+        raise SignetError("refund txid must be 64 hex characters")
+    tx, tip_height, raw_hex = _fetch_tx_tip_raw(
+        txid, opener, api_base, require_raw_tx)
+    evidence = verify_refund_tx(
+        tx, tip_height, lock_txid, lock_vout_index, vault_address,
+        locked_sats, user_address, expected_locktime_unix,
+        max_onchain_fee_sats, expected_txid=txid,
+        min_confirmations=min_confirmations)
+    _bind_fetched_tx(evidence, tx, raw_hex)
+    if require_merkle_proof:
+        _attach_merkle_proof(evidence, opener, api_base)
+    return evidence
+
+
+def fetch_seizure_evidence(txid, lock_txid, lock_vout_index,
+                           vault_address, locked_sats,
+                           max_onchain_fee_sats,
+                           min_confirmations=1,
+                           opener=urllib.request.urlopen,
+                           api_base=SIGNET_API_BASE,
+                           require_merkle_proof=True,
+                           require_raw_tx=True):
+    """Fetch tx + tip from the public Signet API and verify the
+    seized-collateral disposition. Same Merkle-proof and
+    raw-content binding as the lock fetch, by default."""
+    if not _is_txid(txid):
+        raise SignetError("seizure txid must be 64 hex characters")
+    tx, tip_height, raw_hex = _fetch_tx_tip_raw(
+        txid, opener, api_base, require_raw_tx)
+    evidence = verify_seizure_tx(
+        tx, tip_height, lock_txid, lock_vout_index, vault_address,
+        locked_sats, max_onchain_fee_sats, expected_txid=txid,
+        min_confirmations=min_confirmations)
+    _bind_fetched_tx(evidence, tx, raw_hex)
+    if require_merkle_proof:
+        _attach_merkle_proof(evidence, opener, api_base)
+    return evidence
+
+
+def verify_lock_unspent(outspend, tx_status, lock_txid, vout_index,
+                        expected_block_hash=None):
+    """Verify the lock UTXO still exists and is still unspent.
+
+    ``lock-chain`` proves the lock UTXO was confirmed at booking
+    time; it says nothing about mint time, which may be hours or
+    days later. Between the two, the UTXO can leave: a cooperative
+    spend (both keys), a matured refund, or a reorg that erases
+    the lock tx altogether. Minting then issues supply against
+    backing that is no longer there, and nothing in the ledger
+    would ever notice -- the release at burn time simply cannot
+    confirm. This is the mint-time recheck: the Esplora
+    ``/tx/:txid/outspend/:vout`` payload must say ``spent: false``
+    and the ``/tx/:txid/status`` payload must still say confirmed
+    (an outspend lookup for an output no known tx holds also reads
+    unspent, so the status leg is what catches a reorg-erased
+    lock), in the same block the lock evidence pinned when
+    ``expected_block_hash`` is given. A spent lock names its
+    spender in the refusal: that tx is the incident to investigate,
+    not a mint to retry.
+    """
+    if not _is_txid(lock_txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    if not _is_int(vout_index) or vout_index < 0:
+        raise SignetError("lock vout index is not a non-negative int")
+    if not isinstance(outspend, dict) or \
+            not isinstance(outspend.get("spent"), bool):
+        raise SignetError("outspend payload is malformed")
+    if outspend["spent"]:
+        spender = outspend.get("txid")
+        raise SignetError(
+            f"lock UTXO {lock_txid.lower()}:{vout_index} is "
+            f"already spent"
+            + (f" by tx {spender}" if _is_txid(spender) else "")
+            + "; the backing is gone -- refusing to mint against "
+            "it (investigate the spend; do not retry the mint)")
+    if not isinstance(tx_status, dict) or \
+            tx_status.get("confirmed") is not True:
+        raise SignetError(
+            f"lock tx {lock_txid.lower()} is no longer confirmed "
+            "(reorg or unknown tx); refusing to mint against a "
+            "lock the chain no longer shows")
+    block_height = tx_status.get("block_height")
+    block_hash = tx_status.get("block_hash")
+    if not _is_int(block_height) or block_height < 0 or \
+            not _is_txid(block_hash):
+        raise SignetError("lock tx status payload is malformed")
+    if expected_block_hash is not None and \
+            block_hash.lower() != expected_block_hash.lower():
+        raise SignetError(
+            f"lock tx now sits in block {block_hash}, not the "
+            f"block {expected_block_hash} the lock evidence "
+            "pinned; the chain view changed under this vault, "
+            "refusing to mint until a human re-checks it")
+    return {
+        "kind": "lock_unspent",
+        "txid": lock_txid.lower(),
+        "vout_index": vout_index,
+        "spent": False,
+        "confirmed": True,
+        "block_height": block_height,
+        "block_hash": block_hash.lower(),
+        "source": "mempool.space-signet",
+    }
+
+
+def fetch_lock_unspent_evidence(lock_txid, vout_index,
+                                expected_block_hash=None,
+                                opener=urllib.request.urlopen,
+                                api_base=SIGNET_API_BASE):
+    """Fetch outspend + status from the Signet API and verify.
+
+    Fail-closed: any fetch failure is a SignetError, so a mint
+    that cannot re-check its backing does not proceed on the
+    strength of the old lock-chain booking alone.
+    """
+    if not _is_txid(lock_txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    if not _is_int(vout_index) or vout_index < 0:
+        raise SignetError("lock vout index is not a non-negative int")
+    _check_signet_api_base(api_base)
+    base = api_base.rstrip("/")
+    try:
+        outspend = json.loads(_fetch(
+            f"{base}/tx/{lock_txid.lower()}/outspend/{vout_index}",
+            opener))
+        tx_status = json.loads(_fetch(
+            f"{base}/tx/{lock_txid.lower()}/status", opener))
+    except SignetError:
+        raise
+    except Exception as exc:  # network, HTTP, malformed JSON
+        raise SignetError(f"Signet API fetch failed: {exc}") from exc
+    return verify_lock_unspent(
+        outspend, tx_status, lock_txid, vout_index,
+        expected_block_hash=expected_block_hash)
+
+
+# ------------------------------------------------- raw release broadcast
+
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _bech32_polymod(values):
+    generators = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD,
+                  0x2A1462B3)
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ value
+        for i, gen in enumerate(generators):
+            if (top >> i) & 1:
+                chk ^= gen
+    return chk
+
+
+def decode_signet_address(address):
+    """(witness_version, program) for a tb1 address, checksum-checked.
+
+    BIP 173/350: version 0 must use bech32, version 1+ bech32m; the
+    wrong encoding is refused, not tolerated. Mainnet (bc1) and any
+    other hrp are refused — this prototype never touches real money.
+    """
+    if not isinstance(address, str) or address.lower() != address:
+        raise SignetError(f"address {address!r} is not lowercase bech32")
+    if not address.startswith("tb1"):
+        raise SignetError(
+            f"address {address!r} is not a Signet tb1 address; "
+            "this prototype never touches mainnet")
+    data_part = address[3:]
+    if len(data_part) < 6 or any(c not in _BECH32_CHARSET
+                                 for c in data_part):
+        raise SignetError(f"address {address!r} has invalid bech32 data")
+    values = [_BECH32_CHARSET.index(c) for c in data_part]
+    hrp_expand = [ord(c) >> 5 for c in "tb"] + [0] + \
+        [ord(c) & 31 for c in "tb"]
+    polymod = _bech32_polymod(hrp_expand + values)
+    version = values[0]
+    expected = 1 if version == 0 else 0x2BC830A3
+    if polymod != expected:
+        raise SignetError(
+            f"address {address!r} fails its bech32"
+            f"{'m' if version else ''} checksum")
+    # Convert the 5-bit groups (minus version and 6 checksum chars)
+    # to bytes, refusing non-zero padding (BIP 173).
+    acc = bits = 0
+    program = bytearray()
+    for value in values[1:-6]:
+        acc = (acc << 5) | value
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            program.append((acc >> bits) & 0xFF)
+    if bits >= 5 or ((acc << (8 - bits)) & 0xFF):
+        raise SignetError(f"address {address!r} has invalid padding")
+    if not 2 <= len(program) <= 40:
+        raise SignetError(
+            f"address {address!r} witness program is {len(program)} "
+            "bytes, outside 2..40")
+    if version == 0 and len(program) not in (20, 32):
+        raise SignetError("version-0 witness program must be 20 or 32 bytes")
+    if version == 1 and len(program) != 32:
+        raise SignetError("version-1 (Taproot) program must be 32 bytes")
+    if version > 16:
+        raise SignetError(f"witness version {version} is not defined")
+    return version, bytes(program)
+
+
+def script_pubkey_for_address(address):
+    version, program = decode_signet_address(address)
+    opcode = 0x00 if version == 0 else 0x50 + version
+    return bytes([opcode, len(program)]) + program
+
+
+def encode_signet_address(version, program):
+    """Inverse of decode_signet_address (BIP 173/350, tb hrp)."""
+    acc = bits = 0
+    data = [version]
+    for byte in program:
+        acc = (acc << 8) | byte
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            data.append((acc >> bits) & 31)
+    if bits:
+        data.append((acc << (5 - bits)) & 31)
+    hrp_expand = [ord(c) >> 5 for c in "tb"] + [0] + \
+        [ord(c) & 31 for c in "tb"]
+    const = 1 if version == 0 else 0x2BC830A3
+    polymod = _bech32_polymod(hrp_expand + data + [0] * 6) ^ const
+    checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
+    return "tb1" + "".join(_BECH32_CHARSET[d]
+                            for d in data + checksum)
+
+
+def address_for_script(script):
+    """Signet address for a SegWit v0/v1 scriptPubKey, else refuse.
+
+    Only the shapes this prototype pays (P2WPKH, P2WSH, P2TR) are
+    addressable here; a legacy or OP_RETURN output in a seizure
+    cannot be recorded verbatim as a Signet payment, so it is
+    refused rather than guessed at.
+    """
+    if len(script) < 4:
+        raise SignetError("output script is too short to be SegWit")
+    opcode, length = script[0], script[1]
+    program = script[2:]
+    if length != len(program):
+        raise SignetError("output script length does not match")
+    if opcode == 0x00 and length in (20, 32):
+        return encode_signet_address(0, program)
+    if opcode == 0x51 and length == 32:
+        return encode_signet_address(1, program)
+    raise SignetError(
+        f"output script {script.hex()} is not a P2WPKH/P2WSH/P2TR "
+        "Signet payment shape")
+
+
+class _Reader:
+    def __init__(self, raw):
+        self.raw = raw
+        self.pos = 0
+
+    def take(self, count, label):
+        if self.pos + count > len(self.raw):
+            raise SignetError(f"raw tx truncated reading {label}")
+        chunk = self.raw[self.pos:self.pos + count]
+        self.pos += count
+        return chunk
+
+    def u32(self, label):
+        return int.from_bytes(self.take(4, label), "little")
+
+    def u64(self, label):
+        return int.from_bytes(self.take(8, label), "little")
+
+    def varint(self, label):
+        first = self.take(1, label)[0]
+        if first < 0xFD:
+            return first
+        size = {0xFD: 2, 0xFE: 4, 0xFF: 8}[first]
+        value = int.from_bytes(self.take(size, label), "little")
+        floor = {2: 0xFD, 4: 0x10000, 8: 0x100000000}[size]
+        if value < floor:
+            raise SignetError(f"raw tx has non-canonical varint for {label}")
+        return value
+
+    def varbytes(self, label):
+        return self.take(self.varint(label), label)
+
+
+# ------------------------------------------------- raw-content binding
+#
+# The Merkle proof binds a txid to a block; it says nothing about
+# the JSON fields the verifiers consume. These two functions bind
+# those fields to the transaction bytes themselves: parse the raw
+# transaction, recompute the txid from the stripped serialization,
+# and require the API JSON to agree with the bytes on every field
+# a verifier reads (version, locktime, each input's identity and
+# sequence, each output's value, script, address and type).
+
+MAX_RAW_TX_BYTES = 1_000_000
+MAX_MONEY_SATS = 21_000_000 * 100_000_000
+
+
+def parse_raw_tx(raw_hex):
+    """Parse a raw transaction (legacy or SegWit) locally.
+
+    Returns version/locktime, inputs (txid, vout, sequence,
+    is_coinbase), outputs (value, scriptpubkey hex), the txid
+    recomputed from the stripped serialization, and size/sha256
+    of the full bytes. Witness contents are skipped, not judged:
+    inclusion + contents are what is being bound here, signature
+    validity is the chain's (and the broadcast validators').
+    """
+    if not isinstance(raw_hex, str):
+        raise SignetError("raw tx must be a hex string")
+    cleaned = raw_hex.strip().lower()
+    if not cleaned or len(cleaned) % 2 or any(
+            c not in "0123456789abcdef" for c in cleaned):
+        raise SignetError("raw tx is not valid hex")
+    raw = bytes.fromhex(cleaned)
+    if len(raw) > MAX_RAW_TX_BYTES:
+        raise SignetError(
+            f"raw tx is {len(raw)} bytes, over the "
+            f"{MAX_RAW_TX_BYTES}-byte cap for a Phase 1 lock/spend")
+    reader = _Reader(raw)
+    version = reader.u32("version")
+    if version >= 0x80000000:  # JSON reports the signed reading
+        version -= 0x100000000
+    segwit = raw[4:5] == b"\x00"
+    if segwit:
+        flag = reader.take(2, "segwit marker/flag")[1]
+        if flag != 1:
+            raise SignetError(f"unknown segwit flag {flag}")
+    vin_start = reader.pos
+    vin_count = reader.varint("input count")
+    if not 1 <= vin_count <= 100_000:
+        raise SignetError(f"raw tx has {vin_count} inputs")
+    vins = []
+    for _ in range(vin_count):
+        prev_txid = reader.take(32, "prev txid")[::-1].hex()
+        prev_vout = reader.u32("prev vout")
+        reader.varbytes("scriptSig")
+        sequence = reader.u32("sequence")
+        vins.append({
+            "txid": prev_txid, "vout": prev_vout,
+            "sequence": sequence,
+            "is_coinbase": prev_txid == "00" * 32
+            and prev_vout == 0xFFFFFFFF})
+    vout_count = reader.varint("output count")
+    if not 1 <= vout_count <= 100_000:
+        raise SignetError(f"raw tx has {vout_count} outputs")
+    vouts = []
+    for _ in range(vout_count):
+        value = reader.u64("output value")
+        if value > MAX_MONEY_SATS:
+            raise SignetError(
+                f"raw tx output holds {value} sats, over the "
+                "21M BTC money cap")
+        script = reader.varbytes("output script")
+        vouts.append({"value": value, "scriptpubkey": script.hex()})
+    vin_vout_end = reader.pos
+    if segwit:
+        for _ in range(vin_count):
+            for _ in range(reader.varint("witness item count")):
+                reader.varbytes("witness item")
+    locktime = reader.u32("locktime")
+    if reader.pos != len(raw):
+        raise SignetError("raw tx has trailing bytes after locktime")
+    stripped = raw[:4] + raw[vin_start:vin_vout_end] + raw[-4:]
+    return {
+        "txid": _dsha256(stripped)[::-1].hex(),
+        "version": version, "locktime": locktime,
+        "vin": vins, "vout": vouts,
+        "size_bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def _base58check_encode(payload):
+    alphabet = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+                "abcdefghijkmnopqrstuvwxyz")
+    checked = payload + _dsha256(payload)[:4]
+    number = int.from_bytes(checked, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = alphabet[remainder] + encoded
+    pad = len(checked) - len(checked.lstrip(b"\x00"))
+    return "1" * pad + encoded
+
+
+def _script_type_and_address(script):
+    """(mempool scriptpubkey_type, Signet address or None).
+
+    Derived from the script bytes alone, so an API claim about
+    either can be checked. Address is None where this module
+    cannot derive one (OP_RETURN, bare multisig, P2PK): a JSON
+    address claim for such a script is unverifiable here and
+    ``verify_raw_tx_matches`` refuses it rather than trusting it.
+    """
+    if script[:1] == b"\x6a":
+        return "op_return", None
+    if len(script) == 25 and script[:3] == b"\x76\xa9\x14" \
+            and script[23:] == b"\x88\xac":
+        # Signet/testnet P2PKH prefix 0x6f.
+        return "p2pkh", _base58check_encode(b"\x6f" + script[3:23])
+    if len(script) == 23 and script[:2] == b"\xa9\x14" \
+            and script[22:] == b"\x87":
+        # Signet/testnet P2SH prefix 0xc4.
+        return "p2sh", _base58check_encode(b"\xc4" + script[2:22])
+    if len(script) in (35, 67) and script[-1:] == b"\xac" \
+            and script[0] == len(script) - 2:
+        return "p2pk", None
+    if len(script) >= 1 and script[-1:] == b"\xae":
+        return "multisig", None
+    try:
+        address = address_for_script(script)
+    except SignetError:
+        return None, None
+    version, program = decode_signet_address(address)
+    script_type = {(0, 20): "v0_p2wpkh", (0, 32): "v0_p2wsh",
+                   (1, 32): "v1_p2tr"}.get((version, len(program)))
+    return script_type, address
+
+
+def verify_raw_tx_matches(tx, raw_hex):
+    """Require API tx JSON to match the raw transaction bytes.
+
+    Every field a ``verify_*_tx`` consumer reads must be present
+    in the JSON and equal to the parsed raw value; an omitted or
+    differing field refuses, because a field the API can omit or
+    invent is a field the ledger would be trusting. ``prevout``
+    is the one exception: it is not in the spending transaction,
+    so it stays an API assertion checked against the (raw-bound)
+    lock evidence by the spend verifiers. Returns the binding
+    record stored in evidence as ``raw_tx``.
+    """
+    if not isinstance(tx, dict) or not _is_txid(tx.get("txid")):
+        raise SignetError("transaction payload has no valid txid")
+    parsed = parse_raw_tx(raw_hex)
+    if parsed["txid"] != tx["txid"].lower():
+        raise SignetError(
+            f"raw tx hashes to {parsed['txid']}, not the JSON "
+            f"txid {tx['txid'].lower()}; the API served contents "
+            "for a different transaction, refusing")
+    for field in ("version", "locktime"):
+        if tx.get(field) != parsed[field]:
+            raise SignetError(
+                f"JSON {field} is {tx.get(field)!r}, raw tx says "
+                f"{parsed[field]}; refusing unbound contents")
+    vins = tx.get("vin")
+    if not isinstance(vins, list) or len(vins) != len(parsed["vin"]):
+        raise SignetError(
+            "JSON vin does not match the raw tx input count; "
+            "refusing unbound contents")
+    for index, (claimed, actual) in enumerate(zip(vins, parsed["vin"])):
+        claimed = claimed if isinstance(claimed, dict) else {}
+        for field in ("txid", "vout", "sequence"):
+            value = claimed.get(field)
+            if isinstance(value, str):
+                value = value.lower()
+            if value != actual[field]:
+                raise SignetError(
+                    f"JSON vin[{index}].{field} is "
+                    f"{claimed.get(field)!r}, raw tx says "
+                    f"{actual[field]!r}; refusing unbound contents")
+        if "is_coinbase" in claimed and \
+                claimed["is_coinbase"] is not actual["is_coinbase"]:
+            raise SignetError(
+                f"JSON vin[{index}].is_coinbase is "
+                f"{claimed['is_coinbase']!r}, raw tx says "
+                f"{actual['is_coinbase']}; refusing unbound contents")
+    vouts = tx.get("vout")
+    if not isinstance(vouts, list) or len(vouts) != len(parsed["vout"]):
+        raise SignetError(
+            "JSON vout does not match the raw tx output count; "
+            "refusing unbound contents")
+    for index, (claimed, actual) in enumerate(
+            zip(vouts, parsed["vout"])):
+        claimed = claimed if isinstance(claimed, dict) else {}
+        if claimed.get("value") != actual["value"]:
+            raise SignetError(
+                f"JSON vout[{index}].value is "
+                f"{claimed.get('value')!r}, raw tx says "
+                f"{actual['value']}; refusing unbound contents")
+        script_hex = claimed.get("scriptpubkey")
+        if not isinstance(script_hex, str) or \
+                script_hex.lower() != actual["scriptpubkey"]:
+            raise SignetError(
+                f"JSON vout[{index}].scriptpubkey does not match "
+                "the raw tx script; refusing unbound contents")
+        script_type, address = _script_type_and_address(
+            bytes.fromhex(actual["scriptpubkey"]))
+        claimed_address = claimed.get("scriptpubkey_address")
+        if address is not None and claimed_address != address:
+            raise SignetError(
+                f"JSON vout[{index}] address is "
+                f"{claimed_address!r}, raw script pays {address}; "
+                "refusing unbound contents")
+        if address is None and claimed_address is not None:
+            raise SignetError(
+                f"JSON vout[{index}] claims address "
+                f"{claimed_address!r} for a script whose address "
+                "cannot be derived here; refusing to trust it")
+        claimed_type = claimed.get("scriptpubkey_type")
+        if script_type is not None and claimed_type != script_type:
+            raise SignetError(
+                f"JSON vout[{index}] type is {claimed_type!r}, "
+                f"raw script is {script_type}; refusing unbound "
+                "contents")
+        if script_type is None and claimed_type not in (None, "unknown"):
+            raise SignetError(
+                f"JSON vout[{index}] claims type {claimed_type!r} "
+                "for a script of no derivable type; refusing to "
+                "trust it")
+    return {
+        "txid": parsed["txid"],
+        "size_bytes": parsed["size_bytes"],
+        "sha256": parsed["sha256"],
+        "contents_verified": True,
+    }
+
+
+def _tagged_hash(tag, msg):
+    tag_hash = hashlib.sha256(tag.encode()).digest()
+    return hashlib.sha256(tag_hash + tag_hash + msg).digest()
+
+
+def release_sighash(raw_stripped_parts, locked_sats, vault_script):
+    """BIP 341 key-path sighash (SIGHASH_DEFAULT) for input 0.
+
+    ``raw_stripped_parts`` is (version, prev_txid_le, prev_vout,
+    sequence, output_value, output_script, locktime) as parsed from
+    the raw transaction, so the sighash commits to exactly the bytes
+    that would be broadcast — not to a reconstruction of them.
+    """
+    (version, prev_txid_le, prev_vout, sequence,
+     output_value, output_script, locktime) = raw_stripped_parts
+    return vault_spend_sighash(
+        version, prev_txid_le, prev_vout, sequence,
+        [(output_value, output_script)], locktime, locked_sats,
+        vault_script)
+
+
+def vault_spend_sighash(version, prev_txid_le, prev_vout, sequence,
+                        outputs, locktime, locked_sats, vault_script):
+    """BIP 341 key-path sighash for a 1-input vault spend with any
+    output count (release/refund have one; a seizure has several).
+    ``outputs`` is [(value_sats, script_pubkey), ...] as parsed
+    from the raw transaction."""
+    sha = lambda b: hashlib.sha256(b).digest()  # noqa: E731
+    prevouts = prev_txid_le + prev_vout.to_bytes(4, "little")
+    amounts = locked_sats.to_bytes(8, "little")
+    scriptpubkeys = bytes([len(vault_script)]) + vault_script
+    sequences = sequence.to_bytes(4, "little")
+    outputs = b"".join(
+        value.to_bytes(8, "little") + bytes([len(script)]) + script
+        for value, script in outputs)
+    msg = (
+        b"\x00"                                  # epoch
+        b"\x00"                                  # hash_type DEFAULT
+        + version.to_bytes(4, "little")
+        + locktime.to_bytes(4, "little")
+        + sha(prevouts) + sha(amounts) + sha(scriptpubkeys)
+        + sha(sequences) + sha(outputs)
+        + b"\x00"                                # spend_type: key path
+        + (0).to_bytes(4, "little"))             # input_index
+    return _tagged_hash("TapSighash", msg)
+
+
+def _validate_raw_vault_spend(raw_hex, lock_txid, lock_vout_index,
+                              vault_address, locked_sats, user_address,
+                              expected_release_sats, max_onchain_fee_sats,
+                              schnorr_verifier=None, kind="release",
+                              expected_sequence=0xFFFFFFFF,
+                              expected_locktime=0):
+    """Parse + fully check a signed Taproot vault spend, offline.
+
+    ``kind`` is "release" (cooperative, locktime 0, sequence MAX,
+    nominal = lock minus redeem fee) or "refund" (timelocked,
+    sequence 0xFFFFFFFE, nominal = full lock).
+
+    Returns the broadcast evidence dict (``broadcast: False``).
+    Raises SignetError on any mismatch; nothing is sent then. When
+    ``schnorr_verifier(pubkey_xonly, sig, msg)`` is given, the
+    witness signature must verify against the vault address's
+    Taproot output key over the BIP 341 sighash — broadcast
+    requires it (fail-closed), a dry run should pass it too.
+    """
+    if not _is_txid(lock_txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    if not _is_int(lock_vout_index) or lock_vout_index < 0:
+        raise SignetError("lock vout index must be a non-negative int")
+    if not _is_int(locked_sats) or locked_sats <= 0:
+        raise SignetError("locked amount must be positive")
+    if not _is_int(expected_release_sats) or not (
+            0 < expected_release_sats <= locked_sats):
+        raise SignetError(
+            f"expected {kind} must be positive and no more than the lock")
+    if not _is_int(max_onchain_fee_sats) or max_onchain_fee_sats < 0:
+        raise SignetError("max on-chain fee must not be negative")
+    vault_version, vault_program = decode_signet_address(vault_address)
+    if vault_version != 1:
+        raise SignetError(
+            f"raw {kind} broadcast covers the Taproot (v1) vault only; "
+            "the WP2b P2WSH witness shape is not broadcast here")
+    user_script = script_pubkey_for_address(user_address)
+    if not isinstance(raw_hex, str):
+        raise SignetError("raw tx must be a hex string")
+    cleaned = raw_hex.strip().lower()
+    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
+                                for c in cleaned):
+        raise SignetError("raw tx is not valid hex")
+    raw = bytes.fromhex(cleaned)
+    if not 0 < len(raw) <= 10_000:
+        raise SignetError(f"raw tx is {len(raw)} bytes; a {kind} is ~162")
+
+    reader = _Reader(raw)
+    version = reader.u32("version")
+    if version != 2:
+        raise SignetError(f"{kind} version is {version}, release.rs builds 2")
+    if reader.take(2, "segwit marker/flag") != b"\x00\x01":
+        raise SignetError(f"{kind} is not a SegWit transaction")
+    vin_start = reader.pos
+    if reader.varint("input count") != 1:
+        raise SignetError(f"{kind} must have exactly one input (the vault UTXO)")
+    prev_txid_le = reader.take(32, "prev txid")
+    prev_vout = reader.u32("prev vout")
+    if prev_txid_le[::-1].hex() != lock_txid.lower() or \
+            prev_vout != lock_vout_index:
+        raise SignetError(
+            f"{kind} spends {prev_txid_le[::-1].hex()}:{prev_vout}, "
+            f"not this vault's lock UTXO {lock_txid}:{lock_vout_index}")
+    if reader.varbytes("scriptSig"):
+        raise SignetError(f"{kind} scriptSig must be empty (SegWit spend)")
+    sequence = reader.u32("sequence")
+    if sequence != expected_sequence:
+        raise SignetError(
+            f"{kind} sequence is {sequence:#010x}, not "
+            f"{expected_sequence:#010x}; release.rs builds "
+            + ("Sequence::MAX (no RBF replacement of a broadcast "
+               "release)" if kind == "release" else
+               "0xFFFFFFFE (locktime enabled, no RBF signal)"))
+    if reader.varint("output count") != 1:
+        raise SignetError(f"{kind} must have exactly one output (no change)")
+    paid = reader.u64("output value")
+    output_script = reader.varbytes("output script")
+    vin_vout_end = reader.pos
+    if output_script != user_script:
+        raise SignetError(
+            f"{kind} output script does not pay the user address "
+            f"{user_address}")
+    if paid <= 0 or paid > expected_release_sats:
+        raise SignetError(
+            f"{kind} pays {paid} sats, outside 1..{expected_release_sats} "
+            "(above the nominal amount pays out more than agreed)")
+    onchain_fee = expected_release_sats - paid
+    if onchain_fee > max_onchain_fee_sats:
+        raise SignetError(
+            f"on-chain fee {onchain_fee} sats exceeds the cap "
+            f"{max_onchain_fee_sats} sats; the user would be short-changed")
+    if reader.varint("witness item count") != 1:
+        raise SignetError(
+            "Taproot key-path witness must be exactly one signature item")
+    signature = reader.varbytes("witness signature")
+    if len(signature) != 64:
+        raise SignetError(
+            f"witness signature is {len(signature)} bytes, not a 64-byte "
+            "Schnorr signature (unsigned or wrong shape)")
+    locktime = reader.u32("locktime")
+    if locktime != expected_locktime:
+        raise SignetError(
+            f"{kind} locktime is {locktime}, not {expected_locktime}; "
+            + ("release.rs builds ZERO" if kind == "release" else
+               "the refund must carry exactly the agreed timelock"))
+    if reader.pos != len(raw):
+        raise SignetError("raw tx has trailing bytes after locktime")
+
+    stripped = (raw[:4] + raw[vin_start:vin_vout_end]
+                + raw[-4:])
+    txid = hashlib.sha256(hashlib.sha256(stripped).digest()) \
+        .digest()[::-1].hex()
+    weight = 3 * len(stripped) + len(raw)
+    vsize = (weight + 3) // 4
+
+    signature_verified = False
+    if schnorr_verifier is not None:
+        sighash = release_sighash(
+            (version, prev_txid_le, prev_vout, sequence, paid,
+             output_script, locktime),
+            locked_sats, script_pubkey_for_address(vault_address))
+        if not schnorr_verifier(vault_program, signature, sighash):
+            raise SignetError(
+                "witness signature does not verify against the vault "
+                "Taproot output key over the BIP 341 sighash; refusing "
+                "to broadcast an invalid spend")
+        signature_verified = True
+
+    return {
+        "kind": kind,
+        "locktime_unix": locktime,
+        "txid": txid,
+        "lock_txid": lock_txid.lower(),
+        "lock_vout_index": lock_vout_index,
+        "vault_address": vault_address,
+        "user_address": user_address,
+        "locked_sats": locked_sats,
+        "expected_release_sats": expected_release_sats,
+        "paid_sats": paid,
+        "redeem_fee_sats": locked_sats - expected_release_sats,
+        "onchain_fee_sats": onchain_fee,
+        "miner_fee_sats": locked_sats - paid,
+        "vsize": vsize,
+        "signature_verified": signature_verified,
+        "broadcast": False,
+        "source": "local-raw-tx-validation",
+    }
+
+
+def validate_raw_release_tx(raw_hex, lock_txid, lock_vout_index,
+                            vault_address, locked_sats, user_address,
+                            expected_release_sats, max_onchain_fee_sats,
+                            schnorr_verifier=None):
+    """Validate a cooperative release (locktime 0, sequence MAX)."""
+    return _validate_raw_vault_spend(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, user_address, expected_release_sats,
+        max_onchain_fee_sats, schnorr_verifier=schnorr_verifier,
+        kind="release")
+
+
+def validate_raw_refund_tx(raw_hex, lock_txid, lock_vout_index,
+                           vault_address, locked_sats, user_address,
+                           expected_locktime_unix, max_onchain_fee_sats,
+                           schnorr_verifier=None):
+    """Validate a pre-signed timelocked refund, offline (R3).
+
+    The refund returns the FULL lock to the user (no redeem fee)
+    minus at most ``max_onchain_fee_sats``, at exactly
+    ``expected_locktime_unix`` with sequence 0xFFFFFFFE. The
+    locktime must be timestamp-form; whether it is still in the
+    future is the caller's check — validating at signing time
+    wants a future locktime, validating before broadcast after
+    maturity wants a past one, so this function takes no clock.
+    """
+    if not _is_int(expected_locktime_unix) or \
+            expected_locktime_unix < MIN_TIMESTAMP_LOCKTIME:
+        raise SignetError(
+            "refund locktime must be a Unix timestamp "
+            f"(>= {MIN_TIMESTAMP_LOCKTIME}), not "
+            f"{expected_locktime_unix!r}; a height-form or zero "
+            "locktime would not timelock the refund")
+    return _validate_raw_vault_spend(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, user_address, locked_sats,
+        max_onchain_fee_sats, schnorr_verifier=schnorr_verifier,
+        kind="refund", expected_sequence=REFUND_SEQUENCE,
+        expected_locktime=expected_locktime_unix)
+
+
+def broadcast_release_tx(raw_hex, lock_txid, lock_vout_index,
+                         vault_address, locked_sats, user_address,
+                         expected_release_sats, max_onchain_fee_sats,
+                         schnorr_verifier=None,
+                         opener=urllib.request.urlopen,
+                         api_base=SIGNET_API_BASE):
+    """Validate, then POST the release hex to the Signet API.
+
+    Fail-closed: no signature verifier, no broadcast; a non-Signet
+    API base is refused before any network call. The API must echo
+    back exactly the locally computed txid — anything else is
+    reported as an unknown outcome (the tx may still have been
+    accepted; check the txid, do not blindly rebroadcast a
+    different transaction).
+    """
+    if schnorr_verifier is None:
+        raise SignetError(
+            "broadcast requires a Schnorr verifier; refusing to send "
+            "a release whose signature was not checked locally")
+    _check_signet_api_base(api_base)
+    evidence = validate_raw_release_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address, locked_sats,
+        user_address, expected_release_sats, max_onchain_fee_sats,
+        schnorr_verifier=schnorr_verifier)
+    return _post_broadcast(evidence, raw_hex, opener, api_base)
+
+
+def broadcast_refund_tx(raw_hex, lock_txid, lock_vout_index,
+                        vault_address, locked_sats, user_address,
+                        expected_locktime_unix, max_onchain_fee_sats,
+                        now_unix, schnorr_verifier=None,
+                        opener=urllib.request.urlopen,
+                        api_base=SIGNET_API_BASE):
+    """Validate, then POST the matured refund hex to the Signet API.
+
+    Fail-closed like the release broadcast (verifier required,
+    Signet base only, echoed txid must match), plus the maturity
+    gate: before the locktime the network would reject the refund
+    as non-final, so it is refused here instead of sent. Honest
+    limit: consensus compares the locktime against median-time-
+    past, not the wall clock, so a broadcast in the first minutes
+    after maturity can still be rejected by the API -- that
+    surfaces as the unknown-outcome error, and the same raw refund
+    can simply be re-sent later (it is the only refund spend).
+    """
+    if schnorr_verifier is None:
+        raise SignetError(
+            "broadcast requires a Schnorr verifier; refusing to send "
+            "a refund whose signature was not checked locally")
+    if not _is_int(now_unix):
+        raise SignetError("now_unix must be an int")
+    if _is_int(expected_locktime_unix) and \
+            now_unix < expected_locktime_unix:
+        raise SignetError(
+            f"refund locktime {expected_locktime_unix} has not "
+            f"matured at {now_unix}; the network would reject it "
+            "as non-final -- wait for maturity")
+    _check_signet_api_base(api_base)
+    evidence = validate_raw_refund_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, user_address, expected_locktime_unix,
+        max_onchain_fee_sats, schnorr_verifier=schnorr_verifier)
+    return _post_broadcast(evidence, raw_hex, opener, api_base)
+
+
+MAX_SEIZURE_OUTPUTS = 8
+# Default fee cap when the caller names none: the demo fee rate
+# (10 sat/vB) times the measured vsize. A flat 1,110-sat cap is
+# the 1-output shape; a multi-output seizure at the same rate
+# legitimately pays more, and capping it flat would refuse the
+# exact tx mirror-vault seizure-sign builds.
+DEFAULT_SEIZURE_FEE_RATE_SAT_VB = 10
+
+
+def validate_raw_seizure_tx(raw_hex, lock_txid, lock_vout_index,
+                            vault_address, locked_sats,
+                            max_onchain_fee_sats=None,
+                            schnorr_verifier=None):
+    """Parse + fully check a signed cooperative seizure, offline.
+
+    The shape ``mirror-vault seizure-sign`` builds: exactly one
+    input spending this vault's lock UTXO, 1..8 SegWit outputs
+    (recorded verbatim -- destination policy is unsettled, as in
+    ``verify_seizure_tx``), locktime 0 and sequence MAX (a
+    timelocked spend is the pre-signed refund, never a seizure),
+    no output back to the vault address, outputs + miner fee =
+    the full lock (no redeem fee), fee capped (default
+    10 sat/vB x measured vsize), and -- when a verifier is
+    given -- the witness signature verified over the BIP 341
+    sighash committing to every output. Returns broadcast
+    evidence (``broadcast: False``); raises SignetError on any
+    mismatch, and nothing is sent then.
+    """
+    if not _is_txid(lock_txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    if not _is_int(lock_vout_index) or lock_vout_index < 0:
+        raise SignetError("lock vout index must be a non-negative int")
+    if not _is_int(locked_sats) or locked_sats <= 0:
+        raise SignetError("locked amount must be positive")
+    if max_onchain_fee_sats is not None and (
+            not _is_int(max_onchain_fee_sats)
+            or max_onchain_fee_sats < 0):
+        raise SignetError("max on-chain fee must not be negative")
+    vault_version, vault_program = decode_signet_address(vault_address)
+    if vault_version != 1:
+        raise SignetError(
+            "raw seizure broadcast covers the Taproot (v1) vault "
+            "only; the WP2b P2WSH witness shape is not broadcast here")
+    vault_script = script_pubkey_for_address(vault_address)
+    if not isinstance(raw_hex, str):
+        raise SignetError("raw tx must be a hex string")
+    cleaned = raw_hex.strip().lower()
+    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
+                                for c in cleaned):
+        raise SignetError("raw tx is not valid hex")
+    raw = bytes.fromhex(cleaned)
+    if not 0 < len(raw) <= 10_000:
+        raise SignetError(f"raw tx is {len(raw)} bytes; a seizure is ~200")
+
+    reader = _Reader(raw)
+    version = reader.u32("version")
+    if version != 2:
+        raise SignetError(f"seizure version is {version}, release.rs builds 2")
+    if reader.take(2, "segwit marker/flag") != b"\x00\x01":
+        raise SignetError("seizure is not a SegWit transaction")
+    vin_start = reader.pos
+    if reader.varint("input count") != 1:
+        raise SignetError("seizure must have exactly one input (the vault UTXO)")
+    prev_txid_le = reader.take(32, "prev txid")
+    prev_vout = reader.u32("prev vout")
+    if prev_txid_le[::-1].hex() != lock_txid.lower() or \
+            prev_vout != lock_vout_index:
+        raise SignetError(
+            f"seizure spends {prev_txid_le[::-1].hex()}:{prev_vout}, "
+            f"not this vault's lock UTXO {lock_txid}:{lock_vout_index}")
+    if reader.varbytes("scriptSig"):
+        raise SignetError("seizure scriptSig must be empty (SegWit spend)")
+    sequence = reader.u32("sequence")
+    if sequence != 0xFFFFFFFF:
+        raise SignetError(
+            f"seizure sequence is {sequence:#010x}, not 0xffffffff; "
+            "a locktime-enabled sequence is the refund shape, and "
+            "RBF would let a broadcast seizure be replaced")
+    output_count = reader.varint("output count")
+    if not 1 <= output_count <= MAX_SEIZURE_OUTPUTS:
+        raise SignetError(
+            f"seizure has {output_count} outputs, outside "
+            f"1..{MAX_SEIZURE_OUTPUTS}")
+    outputs = []
+    for _ in range(output_count):
+        value = reader.u64("output value")
+        script = reader.varbytes("output script")
+        if value <= 0:
+            raise SignetError(f"seizure output holds {value} sats")
+        if script == vault_script:
+            raise SignetError(
+                "seizure pays the vault address itself; the sats "
+                "would still sit in the vault, so that is not a "
+                "disposition")
+        outputs.append((value, script,
+                        address_for_script(script)))
+    vin_vout_end = reader.pos
+    if reader.varint("witness item count") != 1:
+        raise SignetError(
+            "Taproot key-path witness must be exactly one signature item")
+    signature = reader.varbytes("witness signature")
+    if len(signature) != 64:
+        raise SignetError(
+            f"witness signature is {len(signature)} bytes, not a 64-byte "
+            "Schnorr signature (unsigned or wrong shape)")
+    locktime = reader.u32("locktime")
+    if locktime != 0:
+        raise SignetError(
+            f"seizure locktime is {locktime}, not 0; the only "
+            "timelocked spend of this UTXO is the pre-signed "
+            "refund, which is never a seizure")
+    if reader.pos != len(raw):
+        raise SignetError("raw tx has trailing bytes after locktime")
+
+    seized = sum(value for value, _script, _addr in outputs)
+    if seized > locked_sats:
+        raise SignetError(
+            f"seizure outputs sum to {seized} sats, above the "
+            f"full lock {locked_sats} sats")
+    miner_fee = locked_sats - seized
+    stripped = (raw[:4] + raw[vin_start:vin_vout_end] + raw[-4:])
+    txid = hashlib.sha256(hashlib.sha256(stripped).digest()) \
+        .digest()[::-1].hex()
+    weight = 3 * len(stripped) + len(raw)
+    vsize = (weight + 3) // 4
+    cap = max_onchain_fee_sats
+    if cap is None:
+        cap = DEFAULT_SEIZURE_FEE_RATE_SAT_VB * vsize
+    if miner_fee > cap:
+        raise SignetError(
+            f"on-chain fee {miner_fee} sats exceeds the cap "
+            f"{cap} sats; seized collateral must not be burned "
+            "to miners")
+
+    signature_verified = False
+    if schnorr_verifier is not None:
+        sighash = vault_spend_sighash(
+            version, prev_txid_le, prev_vout, sequence,
+            [(value, script) for value, script, _addr in outputs],
+            locktime, locked_sats, vault_script)
+        if not schnorr_verifier(vault_program, signature, sighash):
+            raise SignetError(
+                "witness signature does not verify against the vault "
+                "Taproot output key over the BIP 341 sighash; refusing "
+                "to broadcast an invalid spend")
+        signature_verified = True
+
+    return {
+        "kind": "seizure",
+        "txid": txid,
+        "lock_txid": lock_txid.lower(),
+        "lock_vout_index": lock_vout_index,
+        "vault_address": vault_address,
+        "locked_sats": locked_sats,
+        "outputs": [{"address": addr, "sats": value}
+                    for value, _script, addr in outputs],
+        "seized_sats": seized,
+        "miner_fee_sats": miner_fee,
+        "onchain_fee_sats": miner_fee,
+        "vsize": vsize,
+        "signature_verified": signature_verified,
+        "broadcast": False,
+        "source": "local-raw-tx-validation",
+    }
+
+
+def broadcast_seizure_tx(raw_hex, lock_txid, lock_vout_index,
+                         vault_address, locked_sats,
+                         max_onchain_fee_sats=None,
+                         schnorr_verifier=None,
+                         opener=urllib.request.urlopen,
+                         api_base=SIGNET_API_BASE):
+    """Validate, then POST the seizure hex to the Signet API.
+
+    Fail-closed like the release broadcast: no signature
+    verifier, no broadcast; a non-Signet API base is refused
+    before any network call; the API must echo exactly the
+    locally computed txid.
+    """
+    if schnorr_verifier is None:
+        raise SignetError(
+            "broadcast requires a Schnorr verifier; refusing to send "
+            "a seizure whose signature was not checked locally")
+    _check_signet_api_base(api_base)
+    evidence = validate_raw_seizure_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, max_onchain_fee_sats,
+        schnorr_verifier=schnorr_verifier)
+    return _post_broadcast(evidence, raw_hex, opener, api_base)
+
+
+def _check_signet_api_base(api_base):
+    if not isinstance(api_base, str) or \
+            not api_base.rstrip("/").endswith("/signet/api"):
+        raise SignetError(
+            f"API base {api_base!r} is not a Signet API base; this "
+            "prototype never broadcasts to mainnet")
+
+
+def _post_broadcast(evidence, raw_hex, opener, api_base):
+    """POST a locally validated tx; the API must echo its txid."""
+    request = urllib.request.Request(
+        f"{api_base.rstrip('/')}/tx",
+        data=raw_hex.strip().lower().encode(),
+        headers={"User-Agent": "satoshi-mirror-prototype",
+                 "Content-Type": "text/plain"},
+        method="POST")
+    try:
+        with opener(request, timeout=20) as response:
+            body = response.read().decode().strip()
+    except Exception as exc:  # network / HTTP rejection
+        raise SignetError(
+            f"Signet broadcast failed ({exc}); outcome unknown — "
+            f"check txid {evidence['txid']} before retrying") from exc
+    if body.lower() != evidence["txid"]:
+        raise SignetError(
+            f"Signet API answered {body!r}, not the computed txid "
+            f"{evidence['txid']}; outcome unknown — check that txid "
+            "before retrying")
+    evidence["broadcast"] = True
+    evidence["source"] = "mempool.space-signet"
+    return evidence
+
+
+# --------------------------------------------------- raw lock broadcast
+
+_MAX_MONEY_SATS = 21_000_000 * 100_000_000
+
+
+def validate_raw_lock_tx(raw_hex, vault_address, required_sats):
+    """Parse + check a signed funding (lock) tx, offline.
+
+    Returns the broadcast evidence dict (``broadcast: False``).
+    The funding shape is the user's wallet's choice — any input
+    count, change outputs allowed — so unlike the release this
+    pins only what the vault needs: exactly one output to the
+    vault script holding at least ``required_sats`` (a split lock
+    would strand the second UTXO outside the 1-input release),
+    positive outputs, no duplicated or coinbase-shaped inputs,
+    and a signature-shaped scriptSig/witness on every input.
+    Signatures are not verified (prevouts unknown here); see the
+    module docstring.
+    """
+    if not _is_int(required_sats) or required_sats <= 0:
+        raise SignetError("required lock must be positive")
+    vault_version, vault_program = decode_signet_address(vault_address)
+    if not (vault_version == 1
+            or (vault_version == 0 and len(vault_program) == 32)):
+        raise SignetError(
+            "vault address is not a vault shape (Taproot P2TR or "
+            "P2WSH); refusing to fund a non-vault output")
+    vault_script = script_pubkey_for_address(vault_address)
+    if not isinstance(raw_hex, str):
+        raise SignetError("raw tx must be a hex string")
+    cleaned = raw_hex.strip().lower()
+    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
+                                for c in cleaned):
+        raise SignetError("raw tx is not valid hex")
+    raw = bytes.fromhex(cleaned)
+    if not 0 < len(raw) <= 100_000:
+        raise SignetError(f"raw tx is {len(raw)} bytes; a lock is ~200")
+
+    reader = _Reader(raw)
+    version = reader.u32("version")
+    if version not in (1, 2, 3):
+        raise SignetError(f"lock version is {version}, expected 1-3")
+    segwit = raw[reader.pos:reader.pos + 2] == b"\x00\x01"
+    if segwit:
+        reader.take(2, "segwit marker/flag")
+    vin_start = reader.pos
+    input_count = reader.varint("input count")
+    if input_count < 1:
+        raise SignetError("lock must spend at least one input")
+    inputs = []
+    seen_prevouts = set()
+    rbf_signaling = False
+    for _ in range(input_count):
+        prev_txid_le = reader.take(32, "prev txid")
+        prev_vout = reader.u32("prev vout")
+        if prev_txid_le == b"\x00" * 32:
+            raise SignetError(
+                "lock input is coinbase-shaped; a funding tx spends "
+                "real wallet UTXOs")
+        if (prev_txid_le, prev_vout) in seen_prevouts:
+            raise SignetError(
+                "lock spends the same prevout twice; the tx is "
+                "invalid and would never confirm")
+        seen_prevouts.add((prev_txid_le, prev_vout))
+        script_sig = reader.varbytes("scriptSig")
+        sequence = reader.u32("sequence")
+        if sequence < 0xFFFFFFFE:   # BIP 125 explicit signal
+            rbf_signaling = True
+        inputs.append(script_sig)
+    output_count = reader.varint("output count")
+    if output_count < 1:
+        raise SignetError("lock must have at least one output")
+    outputs = []
+    for _ in range(output_count):
+        value = reader.u64("output value")
+        script = reader.varbytes("output script")
+        if not 0 < value <= _MAX_MONEY_SATS:
+            raise SignetError(
+                f"lock output value {value} sats is outside the "
+                "money range; refusing (zero-value/OP_RETURN "
+                "outputs have no place in a funding tx)")
+        if not script:
+            raise SignetError("lock output has an empty script")
+        outputs.append((value, script))
+    vin_vout_end = reader.pos
+    if segwit:
+        for index, script_sig in enumerate(inputs):
+            items = [reader.varbytes("witness item")
+                     for _ in range(reader.varint("witness item count"))]
+            if not script_sig and not any(items):
+                raise SignetError(
+                    f"lock input {index} has an empty witness and "
+                    "scriptSig; the tx is unsigned")
+    else:
+        for index, script_sig in enumerate(inputs):
+            if not script_sig:
+                raise SignetError(
+                    f"lock input {index} has an empty scriptSig; "
+                    "the tx is unsigned")
+    locktime = reader.u32("locktime")
+    if reader.pos != len(raw):
+        raise SignetError("raw tx has trailing bytes after locktime")
+
+    paying = [(i, value) for i, (value, script) in enumerate(outputs)
+              if script == vault_script]
+    if not paying:
+        raise SignetError(
+            f"lock tx pays nothing to vault address {vault_address}")
+    if len(paying) > 1:
+        raise SignetError(
+            f"lock tx pays the vault in {len(paying)} outputs; the "
+            "release spend is 1-input, so the lock must be a single "
+            "UTXO — refusing to broadcast a split lock")
+    vout_index, locked_sats = paying[0]
+    if locked_sats < required_sats:
+        raise SignetError(
+            f"lock pays the vault {locked_sats} sats, below the "
+            f"required {required_sats} sats")
+
+    stripped = raw[:4] + raw[vin_start:vin_vout_end] + raw[-4:] \
+        if segwit else raw
+    txid = hashlib.sha256(hashlib.sha256(stripped).digest()) \
+        .digest()[::-1].hex()
+    weight = 3 * len(stripped) + len(raw)
+    total_output = sum(value for value, _ in outputs)
+    return {
+        "txid": txid,
+        "vault_address": vault_address,
+        "vout_index": vout_index,
+        "locked_sats": locked_sats,
+        "required_sats": required_sats,
+        "input_count": input_count,
+        "output_count": output_count,
+        "total_output_sats": total_output,
+        "change_sats": total_output - locked_sats,
+        "vsize": (weight + 3) // 4,
+        "rbf_signaling": rbf_signaling,
+        "locktime": locktime,
+        "signatures_verified": False,
+        "broadcast": False,
+        "source": "local-raw-tx-validation",
+    }
+
+
+def broadcast_lock_tx(raw_hex, vault_address, required_sats,
+                      opener=urllib.request.urlopen,
+                      api_base=SIGNET_API_BASE):
+    """Validate, then POST the lock hex to the Signet API.
+
+    A non-Signet API base is refused before any network call, and
+    the API must echo exactly the locally computed txid — anything
+    else is an unknown outcome (check the txid; a replacement with
+    a different txid is a human decision, not a silent retry).
+    Broadcast is not settlement: the ledger records it while
+    staying PROPOSED, and ``lock-chain`` still has to confirm this
+    same txid before the vault is LOCKED.
+    """
+    _check_signet_api_base(api_base)
+    evidence = validate_raw_lock_tx(raw_hex, vault_address,
+                                    required_sats)
+    return _post_broadcast(evidence, raw_hex, opener, api_base)

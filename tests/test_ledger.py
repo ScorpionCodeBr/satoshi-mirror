@@ -1,0 +1,2523 @@
+"""WP4 slice 1 tests: prototype/ledger.py lifecycle + verification.
+
+The BIP 340 signer below exists only to build test fixtures (fixed
+test keys, no value); ledger.py itself is verify-only.
+"""
+
+import hashlib
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+import ledger as L  # noqa: E402
+
+NOW = 1_766_000_000
+BTC_CENTS = 4_750_000          # US$ 47,500 (simulate.py BTC_USD)
+SPY_CENTS = 72_436             # US$ 724.36, 8 Dec 2026 close
+TXID = "ab" * 32
+
+
+def _sign(secret_int, message, aux=b"\x00" * 32):
+    """BIP 340 signing, test fixtures only."""
+    d0 = secret_int
+    point = L._point_mul(L._G, d0)
+    d = d0 if point[1] % 2 == 0 else L._N - d0
+    pubkey = point[0].to_bytes(32, "big")
+    t = (d ^ int.from_bytes(
+        L._tagged_hash("BIP0340/aux", aux), "big")).to_bytes(32, "big")
+    rand = L._tagged_hash("BIP0340/nonce", t + pubkey + message)
+    k0 = int.from_bytes(rand, "big") % L._N
+    r_point = L._point_mul(L._G, k0)
+    k = k0 if r_point[1] % 2 == 0 else L._N - k0
+    r_bytes = r_point[0].to_bytes(32, "big")
+    e = int.from_bytes(L._tagged_hash(
+        "BIP0340/challenge", r_bytes + pubkey + message), "big") % L._N
+    sig = r_bytes + ((k + e * d) % L._N).to_bytes(32, "big")
+    return pubkey.hex(), sig.hex()
+
+
+def signed_attestation(asset, price_cents, secret=3, observed=NOW - 60,
+                       confidence_bps=10, kind=None, window_secs=None,
+                       source=None, expires=None):
+    # BTCUSD has no official close (24/7): default it to a 1-minute
+    # TWAP, equities to the official close. Default source is the
+    # Phase 1 two-source slug mint/liquidate require
+    # (ORACLE_SPEC.md section 2).
+    if kind is None:
+        kind = "twap" if asset == "BTCUSD" else "official_close"
+    if source is None:
+        source = ("kraken-coinbase" if asset == "BTCUSD"
+                  else "nasdaq-yahoo")
+    if window_secs is None:
+        window_secs = 60 if kind == "twap" else 0
+    att = {
+        "asset": asset, "price_usd_cents": price_cents,
+        "confidence_bps": confidence_bps, "kind": kind,
+        "window_secs": window_secs, "source": source,
+        "observed_at_unix": observed,
+        "expires_at_unix": (expires if expires is not None
+                            else observed + 86_400),
+    }
+    digest = hashlib.sha256(
+        L.attestation_canonical_json(att).encode()).digest()
+    pubkey, sig = _sign(secret, digest)
+    return {"attestation": att, "oracle_pubkey": pubkey, "signature": sig}
+
+
+ORACLE_PUBKEY = signed_attestation("mSPY", SPY_CENTS)["oracle_pubkey"]
+
+# Vault owner: secret 7 (test fixture only). Compressed form is what
+# propose records; BIP 340 burn signing uses the x-only form.
+_USER_POINT = L._point_mul(L._G, 7)
+USER_PUBKEY = (bytes([0x02 | (_USER_POINT[1] & 1)])
+               + _USER_POINT[0].to_bytes(32, "big")).hex()
+# Generator point, for the cross-language golden vault-id vector
+# (same key/nonce/terms as terms.rs::vault_terms_derive_lock_and_id).
+GENERATOR_PUBKEY = ("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28"
+                    "d959f2815b16f81798")
+GOLDEN_NONCE = "000102030405060708090a0b0c0d0e0f"
+
+
+def mint_auth(vault, secret=7, mldsa_ok=True):
+    """Hybrid mint authorisation kwargs (ML-DSA verifier injected;
+    the real Rust binary is exercised in tests/test_mldsa.py)."""
+    digest = hashlib.sha256(L.mint_message(vault)).digest()
+    user_pubkey, sig = _sign(secret, digest)
+    return {
+        "user_pubkey_hex": user_pubkey,
+        "schnorr_signature_hex": sig,
+        "mldsa_signature_hex":
+            (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(),
+        "mldsa_pubkey_hex": (b"\x02" * 1952).hex(),
+        "mldsa_verifier": lambda *a: mldsa_ok,
+        # Collateral leg at the propose price: CR exactly target.
+        "signed_btc_attestation":
+            signed_attestation("BTCUSD", BTC_CENTS),
+    }
+
+
+def minted_ledger(value_cents=1_000, cr_bps=L.CLASS_A_TARGET_CR_BPS):
+    led = L.Ledger()
+    vault = led.propose("mSPY", value_cents, BTC_CENTS, NOW, USER_PUBKEY,
+                cr_bps_target=cr_bps)
+    led.lock(vault["vault_id"], TXID, vault["required_lock_sats"], 1, NOW)
+    led.mint(vault["vault_id"], signed_attestation("mSPY", SPY_CENTS),
+             ORACLE_PUBKEY, NOW, **mint_auth(vault))
+    return led, vault
+
+
+# Bound MuSig2 vault + owner payout for the secret-1/secret-2 keys
+# (golden values pinned in TestVaultAddressBinding /
+# TestPayoutAddressBinding). Chain-path funding now also needs a
+# recorded pre-signed refund spending the lock UTXO.
+BOUND_VAULT_ADDR = "tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g"
+OWNER_PAYOUT = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+
+
+def refund_evidence(vault, lock_txid=TXID, vout=1, locked=None,
+                    locktime=NOW + 7 * 86_400, **overrides):
+    locked = vault["required_lock_sats"] if locked is None else locked
+    ev = {"kind": "refund", "locktime_unix": locktime,
+          "txid": "34" * 32, "lock_txid": lock_txid,
+          "lock_vout_index": vout,
+          "vault_address": vault.get("vault_address")
+          or BOUND_VAULT_ADDR,
+          "user_address": OWNER_PAYOUT, "locked_sats": locked,
+          "expected_release_sats": locked,
+          "paid_sats": locked - 990, "redeem_fee_sats": 0,
+          "onchain_fee_sats": 990, "miner_fee_sats": 990,
+          "signature_verified": True, "broadcast": False}
+    ev.update(overrides)
+    return ev
+
+
+def record_refund_for(led, vault, **kw):
+    return led.record_refund(vault["vault_id"],
+                             refund_evidence(vault, **kw), NOW)
+
+
+class TestBip340(unittest.TestCase):
+    def test_vector_0_verifies_and_tamper_fails(self):
+        pubkey = bytes.fromhex(
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")
+        sig = bytes.fromhex(
+            "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215"
+            "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0")
+        self.assertTrue(L.bip340_verify(pubkey, sig, bytes(32)))
+        self.assertFalse(L.bip340_verify(pubkey, sig, bytes(31) + b"\x01"))
+
+    def test_canonical_json_matches_rust_format(self):
+        att = signed_attestation("mSPY", SPY_CENTS)["attestation"]
+        self.assertEqual(
+            L.attestation_canonical_json(att),
+            '{"asset":"mSPY","confidence_bps":10,'
+            f'"expires_at_unix":{NOW - 60 + 86_400},'
+            '"kind":"official_close",'
+            f'"observed_at_unix":{NOW - 60},'
+            '"price_usd_cents":72436,'
+            '"schema":"satoshi-mirror/oracle-attestation/v1",'
+            '"source":"nasdaq-yahoo","window_secs":0}')
+
+
+class TestMath(unittest.TestCase):
+    def test_lock_matches_simulate_section_i(self):
+        self.assertEqual(L.lock_sats(1_000, 18_000, BTC_CENTS), 37_895)
+        self.assertEqual(L.lock_sats(1_000_000, 18_000, BTC_CENTS),
+                         37_894_737)
+        self.assertEqual(L.lock_sats(72_436, 18_000, BTC_CENTS), 2_744_943)
+        self.assertEqual(L.lock_sats(35_405, 18_000, BTC_CENTS), 1_341_663)
+
+    def test_release_matches_terms_rs(self):
+        self.assertEqual(L.release_sats(37_895), 37_857)
+        self.assertEqual(L.release_sats(37_894_737), 37_856_842)
+
+
+class TestLifecycle(unittest.TestCase):
+    def test_full_demo_cycle(self):
+        led, vault = minted_ledger()  # US$ 10 mSPY demo mint
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertEqual(vault["locked_sats"], 37_895)
+        status = led.status()
+        self.assertEqual(status["synthetic_supply_cents"], 999)  # -10bps
+        self.assertEqual(status["insurance_target_cents"], 50)
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(7, digest)
+        # ML-DSA-65 verifier injected here; the real Rust binary is
+        # exercised end to end in tests/test_mldsa.py.
+        led.burn(vault["vault_id"], user_pubkey, sig,
+                 (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                 mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                 mldsa_verifier=lambda *a: True)
+        self.assertTrue(vault["burn_authorisation"]["mldsa_verified"])
+        led.release(vault["vault_id"], "cd" * 32, NOW)
+        self.assertEqual(vault["state"], "RELEASED")
+        self.assertEqual(vault["released_sats"], 37_857)
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+
+    def test_burn_refused_without_verified_mldsa_half(self):
+        led, vault = minted_ledger()
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(7, digest)
+        mldsa_sig = (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex()
+        with self.assertRaises(L.LedgerError):  # no pinned pubkey
+            led.burn(vault["vault_id"], user_pubkey, sig, mldsa_sig, NOW)
+        with self.assertRaises(L.LedgerError):  # verifier says no
+            led.burn(vault["vault_id"], user_pubkey, sig, mldsa_sig, NOW,
+                     mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                     mldsa_verifier=lambda *a: False)
+        self.assertEqual(vault["state"], "MINTED")  # unchanged
+        self.assertEqual(led.status()["synthetic_supply_cents"], 999)
+
+    def test_mint_refused_without_verified_hybrid_authorisation(self):
+        # Regression: until 2026-12-11 mint checked neither half, so
+        # a fresh oracle attestation alone minted against anyone's
+        # locked vault (pqc.rs claimed otherwise).
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID, vault["required_lock_sats"],
+                 1, NOW)
+        att = signed_attestation("mSPY", SPY_CENTS)
+        with self.assertRaises(L.LedgerError):  # no authorisation
+            led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW,
+                     signed_btc_attestation=signed_attestation(
+                         "BTCUSD", BTC_CENTS))
+        with self.assertRaises(L.LedgerError):  # ML-DSA half fails
+            led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW,
+                     **mint_auth(vault, mldsa_ok=False))
+        auth = mint_auth(vault)
+        del auth["mldsa_pubkey_hex"]
+        with self.assertRaises(L.LedgerError):  # no pinned ML-DSA key
+            led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW, **auth)
+        with self.assertRaises(L.LedgerError):  # non-owner Schnorr
+            led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW,
+                     **mint_auth(vault, secret=9))
+        # A burn signature is not a mint authorisation.
+        auth = mint_auth(vault)
+        burn_digest = hashlib.sha256(L.burn_message(
+            dict(vault, locked_sats=vault["required_lock_sats"]))).digest()
+        _, auth["schnorr_signature_hex"] = _sign(7, burn_digest)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW, **auth)
+        self.assertEqual(vault["state"], "LOCKED")  # unchanged
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+        # Both halves verified: mints, and the record says so.
+        led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW,
+                 **mint_auth(vault))
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertTrue(vault["mint_authorisation"]["schnorr_verified"])
+        self.assertTrue(vault["mint_authorisation"]["mldsa_verified"])
+
+    def test_illegal_transitions_refused_and_state_unchanged(self):
+        led = L.Ledger()
+        vault = led.propose("mAAPL", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        with self.assertRaises(L.LedgerError):  # mint before lock
+            led.mint(vault["vault_id"],
+                     signed_attestation("mAAPL", 35_405),
+                     ORACLE_PUBKEY, NOW)
+        with self.assertRaises(L.LedgerError):  # unconfirmed lock
+            led.lock(vault["vault_id"], TXID,
+                     vault["required_lock_sats"], 0, NOW)
+        with self.assertRaises(L.LedgerError):  # under-locked
+            led.lock(vault["vault_id"], TXID,
+                     vault["required_lock_sats"] - 1, 1, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+        led.lock(vault["vault_id"], TXID, vault["required_lock_sats"], 1, NOW)
+        with self.assertRaises(L.LedgerError):  # double lock
+            led.lock(vault["vault_id"], TXID,
+                     vault["required_lock_sats"], 1, NOW)
+        with self.assertRaises(L.LedgerError):  # burn before mint
+            led.burn(vault["vault_id"], "00" * 32, "00" * 64,
+                     (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW)
+        self.assertEqual(vault["state"], "LOCKED")
+
+    def test_non_launch_asset_refused(self):
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().propose("mEWZ", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+
+
+class TestVaultId(unittest.TestCase):
+    """One id for Rust terms + ledger row (WP5 prerequisite)."""
+
+    def test_golden_vector_matches_terms_rs(self):
+        # Identical terms/key/nonce to the Rust golden test in
+        # terms.rs::vault_terms_derive_lock_and_id.
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        self.assertEqual(
+            vault["vault_id"],
+            "64e16ceac59e5875e4301afe90b3846f01747c62187636dfe7917bd7b8e16e1f")
+        self.assertEqual(vault["user_pubkey"], GENERATOR_PUBKEY)
+        self.assertEqual(vault["vault_nonce"], GOLDEN_NONCE)
+
+    def test_duplicate_id_refused_never_overwritten(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY,
+                            nonce_hex=GOLDEN_NONCE)
+        led.lock(vault["vault_id"], TXID, vault["required_lock_sats"],
+                 1, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY,
+                        nonce_hex=GOLDEN_NONCE)
+        # The live (LOCKED) record survived the duplicate proposal.
+        self.assertEqual(led._vault(vault["vault_id"])["state"], "LOCKED")
+        self.assertEqual(len(led.state["vaults"]), 1)
+
+    def test_same_terms_fresh_nonce_coexist_and_fields_bind(self):
+        led = L.Ledger()
+        a = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY,
+                        nonce_hex=GOLDEN_NONCE)
+        b = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY,
+                        nonce_hex="ff" * 16)
+        self.assertNotEqual(a["vault_id"], b["vault_id"])
+        # Collateral ratio / BTC price were omitted by the old Rust
+        # encoding; both must change the id now.
+        base = L.derive_vault_id(USER_PUBKEY, "mSPY", 1_000, 18_000,
+                                 BTC_CENTS, 37_895, NOW, GOLDEN_NONCE)
+        self.assertNotEqual(base, L.derive_vault_id(
+            USER_PUBKEY, "mSPY", 1_000, 20_000, BTC_CENTS,
+            L.lock_sats(1_000, 20_000, BTC_CENTS), NOW, GOLDEN_NONCE))
+        self.assertNotEqual(base, L.derive_vault_id(
+            USER_PUBKEY, "mSPY", 1_000, 18_000, 4_800_000,
+            L.lock_sats(1_000, 18_000, 4_800_000), NOW, GOLDEN_NONCE))
+
+    def test_bad_owner_key_or_nonce_refused(self):
+        led = L.Ledger()
+        for key, nonce in [("04" + "00" * 32, GOLDEN_NONCE),
+                           (USER_PUBKEY[2:], GOLDEN_NONCE),
+                           (USER_PUBKEY, "00"),
+                           ("zz" * 33, GOLDEN_NONCE)]:
+            with self.assertRaises(L.LedgerError):
+                led.propose("mSPY", 1_000, BTC_CENTS, NOW, key,
+                            nonce_hex=nonce)
+        self.assertEqual(led.state["vaults"], {})
+
+    def test_burn_by_non_owner_refused_even_with_valid_signature(self):
+        led, vault = minted_ledger()
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        stranger_pubkey, sig = _sign(9, digest)  # valid sig, wrong key
+        with self.assertRaises(L.LedgerError):
+            led.burn(vault["vault_id"], stranger_pubkey, sig,
+                     (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                     mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                     mldsa_verifier=lambda *a: True)
+        self.assertEqual(vault["state"], "MINTED")
+
+
+class TestAttestationGates(unittest.TestCase):
+    def _locked(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID, vault["required_lock_sats"], 1, NOW)
+        return led, vault
+
+    def test_wrong_signer_stale_and_tampered_refused(self):
+        led, vault = self._locked()
+        wrong = signed_attestation("mSPY", SPY_CENTS, secret=9)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], wrong, ORACLE_PUBKEY, NOW)
+        stale = signed_attestation(
+            "mSPY", SPY_CENTS, observed=NOW - 97 * 3_600,
+            expires=NOW + 3_600)  # unexpired, past the 96h close policy
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], stale, ORACLE_PUBKEY, NOW)
+        tampered = signed_attestation("mSPY", SPY_CENTS)
+        tampered["attestation"]["price_usd_cents"] += 1
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], tampered, ORACLE_PUBKEY, NOW)
+        wrong_asset = signed_attestation("mAAPL", 35_405)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], wrong_asset, ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "LOCKED")
+
+    def test_kind_aware_freshness_defaults(self):
+        # Policy numbers mirror oracle.rs::default_max_age_secs.
+        close = signed_attestation("mSPY", SPY_CENTS)["attestation"]
+        self.assertEqual(L.default_max_age_secs(close), 96 * 3_600)
+        twap60 = signed_attestation("BTCUSD", BTC_CENTS)["attestation"]
+        self.assertEqual(L.default_max_age_secs(twap60), 360)
+        twap300 = signed_attestation(
+            "mSPY", SPY_CENTS, kind="twap",
+            window_secs=300)["attestation"]
+        self.assertEqual(L.default_max_age_secs(twap300), 600)
+        # Weekend mint: a Friday close 65.5h old mints under the
+        # default policy (the flat 24h gate refused it).
+        led, vault = self._locked()
+        friday_close = signed_attestation(
+            "mSPY", SPY_CENTS, observed=NOW - int(65.5 * 3_600),
+            expires=NOW - int(65.5 * 3_600) + 96 * 3_600)
+        led.mint(vault["vault_id"], friday_close, ORACLE_PUBKEY, NOW,
+                 **mint_auth(vault))
+        self.assertEqual(vault["state"], "MINTED")
+        # A 1-minute TWAP 7 minutes old is stale, though a flat
+        # 24h gate would have accepted it.
+        old_twap = signed_attestation("BTCUSD", BTC_CENTS,
+                                      observed=NOW - 420)
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(old_twap, ORACLE_PUBKEY, NOW)
+        # An explicit tighter policy still overrides the default.
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(friday_close, ORACLE_PUBKEY, NOW,
+                                 max_age_secs=86_400)
+
+    def test_twap_window_is_capped_at_spec_maximum(self):
+        # ORACLE_SPEC.md section 3 defines 60s and 300s TWAPs only.
+        # The freshness budget is window + grace, so an uncapped
+        # window stretches it: a 30-day "TWAP" observed 29 days ago
+        # would verify as fresh. 300s is the boundary and verifies;
+        # 301s and the 30-day laundering case refuse, correctly
+        # signed though they are.
+        at_cap = signed_attestation("BTCUSD", BTC_CENTS, window_secs=300)
+        L.verify_attestation(at_cap, ORACLE_PUBKEY, NOW)
+        for window, observed in ((301, NOW - 60),
+                                 (30 * 86_400, NOW - 29 * 86_400)):
+            over = signed_attestation(
+                "BTCUSD", BTC_CENTS, window_secs=window,
+                observed=observed, expires=NOW + 86_400)
+            with self.assertRaises(L.LedgerError) as ctx:
+                L.verify_attestation(over, ORACLE_PUBKEY, NOW)
+            self.assertIn("exceeds", str(ctx.exception))
+
+    def test_max_age_cannot_widen_past_kind_aware_default(self):
+        # The kind-aware default is the widest freshness budget,
+        # not a suggestion (ORACLE_SPEC.md section 4). Until
+        # 2026-12-12 an explicit max_age_secs overrode it, and
+        # liquidate shares one budget across both legs -- so the
+        # equity leg's 96h verified a 3-day-old BTCUSD TWAP as
+        # fresh (a long signer-chosen expiry does not bound age),
+        # and a 365-day budget verified a month-old close.
+        old_twap = signed_attestation(
+            "BTCUSD", BTC_CENTS, window_secs=300,
+            observed=NOW - 3 * 86_400, expires=NOW + 86_400)
+        with self.assertRaises(L.LedgerError) as ctx:
+            L.verify_attestation(old_twap, ORACLE_PUBKEY, NOW,
+                                 max_age_secs=96 * 3_600)
+        self.assertIn("never widened", str(ctx.exception))
+        old_close = signed_attestation(
+            "mSPY", SPY_CENTS, observed=NOW - 30 * 86_400,
+            expires=NOW + 86_400)
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(old_close, ORACLE_PUBKEY, NOW,
+                                 max_age_secs=365 * 86_400)
+        # Non-integer / negative budgets refuse, not silently apply.
+        fresh = signed_attestation("BTCUSD", BTC_CENTS)
+        for bad in (-1, True, "600", 601):
+            with self.assertRaises(L.LedgerError):
+                L.verify_attestation(fresh, ORACLE_PUBKEY, NOW,
+                                     max_age_secs=bad)
+        # At the cap and tighter still verify / tighten.
+        L.verify_attestation(fresh, ORACLE_PUBKEY, NOW,
+                             max_age_secs=360)
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(fresh, ORACLE_PUBKEY, NOW,
+                                 max_age_secs=30)
+        # Liquidate end to end: the shared 96h budget no longer
+        # freshens the BTC leg, and the vault stays MINTED.
+        led, vault = self._locked()
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        crashed_btc = signed_attestation(
+            "BTCUSD", BTC_CENTS // 2, window_secs=300,
+            observed=NOW - 3 * 86_400, expires=NOW + 86_400)
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(vault["vault_id"], crashed_btc,
+                          signed_attestation("mSPY", SPY_CENTS),
+                          ORACLE_PUBKEY, NOW,
+                          max_age_secs=96 * 3_600)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertEqual(led.status()["stale_attestation_vaults"], [])
+        # Pre-guard / hand-edited state that did consume a stale
+        # print is flagged, aged at consumption time.
+        vault["mint_btc_attestation"] = dict(
+            vault["mint_btc_attestation"],
+            observed_at_unix=NOW - 3 * 86_400)
+        self.assertEqual(led.status()["stale_attestation_vaults"],
+                         [vault["vault_id"]])
+
+    def test_format_validation_matches_rust_signer(self):
+        # Payloads oracle.rs::Attestation::new cannot produce must
+        # not verify in Python either, even correctly signed.
+        bad = [
+            signed_attestation("BTCUSD", BTC_CENTS,
+                               kind="official_close", window_secs=0),
+            signed_attestation("mSPY", SPY_CENTS, kind="banana"),
+            signed_attestation("mSPY", SPY_CENTS, window_secs=60),
+            signed_attestation("mSPY", SPY_CENTS, kind="twap",
+                               window_secs=0),
+            signed_attestation("mSPY", SPY_CENTS,
+                               confidence_bps=10_001),
+            signed_attestation("mSPY", SPY_CENTS, source='a"b'),
+            signed_attestation("mSPY", SPY_CENTS, source="Finnhub"),
+            signed_attestation("mSPY", SPY_CENTS,
+                               expires=NOW - 60),  # expiry == observed
+        ]
+        for signed in bad:
+            with self.assertRaises(L.LedgerError, msg=str(signed)):
+                L.verify_attestation(signed, ORACLE_PUBKEY, NOW)
+
+    def test_unknown_dispersion_fails_capped_policy(self):
+        led, vault = self._locked()
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS,
+                                        confidence_bps=0),
+                     ORACLE_PUBKEY, NOW, max_confidence_bps=100)
+
+
+class TestMintCollateralCheck(unittest.TestCase):
+    """Mint re-prices collateral against a fresh BTCUSD leg.
+
+    Regression: until 2026-12-12 the lock was sized from the
+    operator-supplied propose-time BTC price and mint verified
+    only the asset leg, so proposing at 10x the real BTC price
+    minted US$ 10 of supply backed at an 18% collateral ratio.
+    """
+
+    def _locked(self, btc_price_cents=BTC_CENTS):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, btc_price_cents, NOW,
+                            USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        return led, vault
+
+    def test_inflated_propose_price_cannot_mint_underbacked(self):
+        led, vault = self._locked(btc_price_cents=BTC_CENTS * 10)
+        self.assertEqual(vault["required_lock_sats"], 3_789)
+        with self.assertRaises(L.LedgerError) as ctx:
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        # 3,789 sats at the real price = 180 cents against 1,000
+        # minted: 1,800 bps, far under the 15,000 bps line.
+        self.assertIn("1800 bps", str(ctx.exception))
+        self.assertEqual(vault["state"], "LOCKED")  # unchanged
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+
+    def test_btc_crash_between_propose_and_mint_refused(self):
+        led, vault = self._locked()
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS * 80 // 100)  # BTC -20%: CR 144%
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **auth)
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+
+    def test_thin_mint_above_line_mints_but_is_flagged(self):
+        # BTC -10% after propose: CR 162%, above the 150% line,
+        # below the 180% target. Phase 1 has no top-up/abort, so
+        # the mint proceeds and status() flags the thin buffer.
+        led, vault = self._locked()
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS * 90 // 100)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **auth)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertEqual(vault["mint_cr_bps"], 16_200)
+        self.assertEqual(vault["mint_collateral_cents"], 1_620)
+        self.assertEqual(led.status()["thin_mint_vaults"],
+                         [vault["vault_id"]])
+        # At-target mint is not thin.
+        led2, _ = minted_ledger()
+        self.assertEqual(led2.status()["thin_mint_vaults"], [])
+
+    def test_mint_at_or_below_inclusive_line_refused_exactly(self):
+        # The liquidation line is inclusive (WHITEPAPER.md
+        # sections 3.4/10.1; simulate.py "LIQ = at or below"):
+        # exactly 150% is liquidatable, so minting there is born
+        # liquidatable. Regression: the rounded-bps comparison
+        # allowed exactly 15,000 bps, and collateral of 1,499.6
+        # cents (rounds to 1,500 / 15,000 bps) minted from below
+        # the line. 40,000 sats at BTC US$ 37,500 is exactly
+        # 1,500 cents against the 1,000-cent demo mint.
+        for btc_cents in (3_750_000, 3_749_000):
+            led = L.Ledger()
+            vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                                USER_PUBKEY)
+            led.lock(vault["vault_id"], TXID, 40_000, 1, NOW)
+            self.assertEqual(
+                L.collateral_value_cents(40_000, btc_cents), 1_500)
+            auth = mint_auth(vault)
+            auth["signed_btc_attestation"] = signed_attestation(
+                "BTCUSD", btc_cents)
+            with self.assertRaises(L.LedgerError):
+                led.mint(vault["vault_id"],
+                         signed_attestation("mSPY", SPY_CENTS),
+                         ORACLE_PUBKEY, NOW, **auth)
+            self.assertEqual(vault["state"], "LOCKED")
+            self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+        # One satoshi over the exact line mints (thin, flagged),
+        # even though the rounded mint_cr_bps still reads 15,000:
+        # the exact comparison, not the rounded figure, gates.
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID, 40_001, 1, NOW)
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", 3_750_000)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **auth)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertEqual(vault["mint_cr_bps"], 15_000)
+        self.assertEqual(led.status()["thin_mint_vaults"],
+                         [vault["vault_id"]])
+
+    def test_propose_below_class_a_target_refused(self):
+        # The 180% Class A target is a floor: a 151% target
+        # would lock 31,789 sats for the demo mint instead of
+        # 37,895, a 1-point buffer over the liquidation line.
+        led = L.Ledger()
+        for cr in (15_000, 15_100, 17_999):
+            with self.assertRaises(L.LedgerError):
+                led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY, cr_bps_target=cr)
+        self.assertEqual(led.state["vaults"], {})  # unchanged
+        # At the target and above it (WP6 proposes 200%) is fine.
+        at = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY,
+                         cr_bps_target=L.CLASS_A_TARGET_CR_BPS)
+        self.assertEqual(at["required_lock_sats"], 37_895)
+        above = led.propose("mAAPL", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY, cr_bps_target=20_000)
+        self.assertGreater(above["required_lock_sats"], 37_895)
+        # A pre-guard/hand-edited vault that proposed low and
+        # minted above its own target is still thin against
+        # the Class A buffer.
+        led2, vault = minted_ledger()
+        vault["collateral_ratio_bps"] = 15_100
+        vault["mint_cr_bps"] = 16_000
+        self.assertEqual(led2.status()["thin_mint_vaults"],
+                         [vault["vault_id"]])
+
+    def test_missing_wrong_or_stale_btc_leg_refused(self):
+        led, vault = self._locked()
+        att = signed_attestation("mSPY", SPY_CENTS)
+        auth = mint_auth(vault)
+        del auth["signed_btc_attestation"]
+        with self.assertRaises(L.LedgerError):  # no BTC leg
+            led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW,
+                     **auth)
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "mAAPL", 35_405)  # equity leg in the BTC slot
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW,
+                     **auth)
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, observed=NOW - 420)  # stale TWAP
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], att, ORACLE_PUBKEY, NOW,
+                     **auth)
+        self.assertEqual(vault["state"], "LOCKED")  # unchanged
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+
+
+class TestFeeSplit(unittest.TestCase):
+    """WHITEPAPER.md fee table: 50% of mint/redeem fees to the
+    insurance fund. Before 2026-12-11 the ledger routed 0%."""
+
+    def test_split_fee_odd_cent_to_insurance(self):
+        self.assertEqual(L.split_fee(1_000), (500, 500))
+        self.assertEqual(L.split_fee(1), (1, 0))
+        self.assertEqual(L.split_fee(0), (0, 0))
+
+    def test_mint_fee_half_funds_insurance(self):
+        led, _ = minted_ledger(value_cents=1_000_000)
+        st = led.status()
+        self.assertEqual(st["fees_collected_cents"], 1_000)
+        self.assertEqual(st["insurance_fees_cents"], 500)
+        self.assertEqual(st["treasury_fees_cents"], 500)
+        self.assertEqual(st["insurance_fund_cents"], 500)
+        self.assertEqual(st["insurance_shortfall_cents"], 49_450)
+
+    def test_pre_split_state_file_backfills(self):
+        old = {"vaults": {}, "synthetic_supply_cents": 0,
+               "fees_collected_cents": 7, "insurance_fund_cents": 3,
+               "insurance_draws_cents": 0, "haircuts_cents": 0,
+               "seq": 0, "log": []}
+        st = L.Ledger(old).status()
+        self.assertEqual(st["insurance_fees_cents"], 0)
+        self.assertEqual(st["insurance_fund_cents"], 3)
+
+
+
+class TestDispersionCapEnforced(unittest.TestCase):
+    """Mint/liquidate enforce the 1% dispersion cap by default.
+
+    Regression: both producer legs publish measured dispersion and
+    emit nothing on >1% disagreement (ORACLE_SPEC.md sections 2/5),
+    but the consumer never checked it -- mint defaulted
+    max_confidence_bps to None, the CLI never passed one, and
+    liquidate accepted none, so a correctly signed attestation
+    with confidence_bps 5000 (or 0, unknown) minted and liquidated
+    like a tight one. Publishing dispersion the consumer ignores
+    is the unchecked-confidence failure mode.
+    """
+
+    def _locked(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        return led, vault
+
+    def test_mint_default_refuses_unknown_and_wide_asset_leg(self):
+        for conf in (0, 101, 5_000):
+            led, vault = self._locked()
+            with self.assertRaises(L.LedgerError, msg=f"conf={conf}"):
+                led.mint(vault["vault_id"],
+                         signed_attestation("mSPY", SPY_CENTS,
+                                            confidence_bps=conf),
+                         ORACLE_PUBKEY, NOW, **mint_auth(vault))
+            self.assertEqual(vault["state"], "LOCKED")
+            self.assertEqual(
+                led.status()["synthetic_supply_cents"], 0)
+
+    def test_mint_default_refuses_wide_btc_leg_boundary_mints(self):
+        led, vault = self._locked()
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, confidence_bps=101)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **auth)
+        self.assertEqual(vault["state"], "LOCKED")
+        # Exactly at the 1% cap on both legs mints.
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, confidence_bps=100)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS,
+                                    confidence_bps=100),
+                 ORACLE_PUBKEY, NOW, **auth)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertEqual(led.status()["wide_dispersion_vaults"], [])
+
+    def test_cap_may_tighten_never_widen(self):
+        led, vault = self._locked()
+        for bad_cap in (101, 10_000, 0, -1, "100"):
+            with self.assertRaises(L.LedgerError, msg=repr(bad_cap)):
+                led.mint(vault["vault_id"],
+                         signed_attestation("mSPY", SPY_CENTS),
+                         ORACLE_PUBKEY, NOW,
+                         max_confidence_bps=bad_cap,
+                         **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        # A tighter cap refuses a 10 bp print the default allows.
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, max_confidence_bps=5,
+                     **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+
+    def test_liquidate_refuses_unknown_and_wide_either_leg(self):
+        led, vault = minted_ledger(value_cents=1_000_000,
+                                   cr_bps=20_000)
+        good_btc = signed_attestation("BTCUSD", BTC_CENTS // 2)
+        good_asset = signed_attestation(
+            "mSPY", SPY_CENTS * 110 // 100)
+        for btc, asset in (
+                (signed_attestation("BTCUSD", BTC_CENTS // 2,
+                                    confidence_bps=0), good_asset),
+                (good_btc,
+                 signed_attestation("mSPY", SPY_CENTS * 110 // 100,
+                                    confidence_bps=5_000))):
+            with self.assertRaises(L.LedgerError):
+                led.liquidate(vault["vault_id"], btc, asset,
+                              ORACLE_PUBKEY, NOW)
+            self.assertEqual(vault["state"], "MINTED")
+        led.liquidate(vault["vault_id"], good_btc, good_asset,
+                      ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "DEFAULTED")
+        self.assertEqual(led.status()["wide_dispersion_vaults"], [])
+
+    def test_status_flags_legacy_wide_dispersion(self):
+        led, vault = minted_ledger()
+        self.assertEqual(led.status()["wide_dispersion_vaults"], [])
+        vault["mint_attestation"]["confidence_bps"] = 0
+        self.assertEqual(led.status()["wide_dispersion_vaults"],
+                         [vault["vault_id"]])
+
+
+class TestAttestationProvenance(unittest.TestCase):
+    """Mint/liquidate require the spec'd two-source provenance.
+
+    Regression: the consumer checked the source slug's shape
+    only, so a correctly signed single-vendor print ("nasdaq" /
+    "kraken") claiming confidence_bps=1, or an equity TWAP from
+    a hand-typed source (no such Phase 1 feed), minted and
+    liquidated like the ORACLE_SPEC.md section 2 two-source
+    print. The dispersion cap trusts the claimed spread; the
+    slug is the only provenance signal in the payload.
+    """
+
+    def _locked(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        return led, vault
+
+    def test_mint_refuses_single_vendor_and_equity_twap(self):
+        cases = (
+            # Single-vendor equity close, tight claimed spread.
+            (signed_attestation("mSPY", SPY_CENTS, source="nasdaq",
+                                confidence_bps=1),
+             signed_attestation("BTCUSD", BTC_CENTS)),
+            # Single-venue BTC leg.
+            (signed_attestation("mSPY", SPY_CENTS),
+             signed_attestation("BTCUSD", BTC_CENTS, source="kraken",
+                                confidence_bps=1)),
+            # Equity TWAP: no such Phase 1 feed exists.
+            (signed_attestation("mSPY", SPY_CENTS, kind="twap",
+                                window_secs=60,
+                                source="nasdaq-yahoo"),
+             signed_attestation("BTCUSD", BTC_CENTS)),
+        )
+        for equity, btc in cases:
+            led, vault = self._locked()
+            auth = mint_auth(vault)
+            auth["signed_btc_attestation"] = btc
+            with self.assertRaises(L.LedgerError):
+                led.mint(vault["vault_id"], equity,
+                         ORACLE_PUBKEY, NOW, **auth)
+            self.assertEqual(vault["state"], "LOCKED")
+            self.assertEqual(
+                led.status()["synthetic_supply_cents"], 0)
+
+    def test_liquidate_refuses_wrong_source_and_status_flags(self):
+        led, vault = minted_ledger(value_cents=1_000_000,
+                                   cr_bps=20_000)
+        self.assertEqual(led.status()["wrong_source_vaults"], [])
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(
+                vault["vault_id"],
+                signed_attestation("BTCUSD", BTC_CENTS // 2,
+                                   source="kraken"),
+                signed_attestation("mSPY", SPY_CENTS * 110 // 100),
+                ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "MINTED")
+        # Pre-guard / hand-edited record flags in status().
+        vault["mint_btc_attestation"]["source"] = "kraken"
+        self.assertEqual(led.status()["wrong_source_vaults"],
+                         [vault["vault_id"]])
+
+
+class TestAttestationReplay(unittest.TestCase):
+    """Freshness is a window, not an ordering.
+
+    Regression: an official close stays usable for 96h, so a
+    vault minted on the current close could be liquidated on an
+    older, higher close -- still fresh, correctly signed, and
+    never the current price (reproduced: debt doubled, healthy
+    180% vault DEFAULTED). The reverse selection (older low
+    close hiding debt) and an older BTCUSD print inside its
+    TWAP window are the same hole. Mint/liquidate now refuse
+    any print older than one this ledger already accepted for
+    that asset; equal timestamps stay legal.
+    """
+
+    def test_liquidate_refuses_replayed_older_prints(self):
+        led, vault = minted_ledger()
+        supply = led.status()["synthetic_supply_cents"]
+        # Older equity close at 2x the mint price: would
+        # liquidate a healthy vault if accepted.
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(
+                vault["vault_id"],
+                signed_attestation("BTCUSD", BTC_CENTS,
+                                   observed=NOW - 30),
+                signed_attestation("mSPY", SPY_CENTS * 2,
+                                   observed=NOW - 86_400,
+                                   expires=NOW + 86_400),
+                ORACLE_PUBKEY, NOW)
+        # Older BTCUSD print (still inside the TWAP freshness
+        # window) at half price: same selection on the other leg.
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(
+                vault["vault_id"],
+                signed_attestation("BTCUSD", BTC_CENTS // 2,
+                                   observed=NOW - 120),
+                signed_attestation("mSPY", SPY_CENTS),
+                ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertEqual(led.status()["synthetic_supply_cents"],
+                         supply)
+        self.assertEqual(
+            led.status()["replayed_attestation_vaults"], [])
+        self.assertEqual(
+            led.status()["latest_attestation_observed_at_unix"],
+            {"mSPY": NOW - 60, "BTCUSD": NOW - 60})
+        # The same-timestamp shock still liquidates: marking to
+        # the mint close is not a replay.
+        led.liquidate(
+            vault["vault_id"],
+            signed_attestation("BTCUSD", BTC_CENTS // 2),
+            signed_attestation("mSPY", SPY_CENTS * 110 // 100),
+            ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "DEFAULTED")
+        # Pre-guard / hand-edited record flags in status().
+        vault["liquidation"]["asset_attestation"][
+            "observed_at_unix"] = NOW - 86_400
+        self.assertEqual(
+            led.status()["replayed_attestation_vaults"],
+            [vault["vault_id"]])
+
+    def test_mint_refuses_print_older_than_accepted(self):
+        led, first = minted_ledger()
+        second = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                             USER_PUBKEY)
+        led.lock(second["vault_id"], "cd" * 32,
+                 second["required_lock_sats"], 1, NOW)
+        supply = led.status()["synthetic_supply_cents"]
+        with self.assertRaises(L.LedgerError):
+            led.mint(second["vault_id"],
+                     signed_attestation(
+                         "mSPY", SPY_CENTS,
+                         observed=NOW - 86_400,
+                         expires=NOW + 86_400),
+                     ORACLE_PUBKEY, NOW, **mint_auth(second))
+        self.assertEqual(second["state"], "LOCKED")
+        self.assertEqual(led.status()["synthetic_supply_cents"],
+                         supply)
+        # The current close mints the second vault fine.
+        led.mint(second["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(second))
+        self.assertEqual(second["state"], "MINTED")
+        self.assertEqual(
+            led.status()["replayed_attestation_vaults"], [])
+
+
+class TestLiquidation(unittest.TestCase):
+    """WP6 shock row: 200% position, BTC -50%, asset +10% -> 90.91%."""
+
+    def _shock(self, fund_cents):
+        led, vault = minted_ledger(value_cents=1_000_000, cr_bps=20_000)
+        led.fund_insurance(fund_cents, NOW)
+        btc = signed_attestation("BTCUSD", BTC_CENTS // 2)
+        asset = signed_attestation("mSPY", SPY_CENTS * 110 // 100)
+        return led, vault, btc, asset
+
+    def test_shock_gap_draw_and_default(self):
+        led, vault, btc, asset = self._shock(fund_cents=40_000)
+        led.liquidate(vault["vault_id"], btc, asset, ORACLE_PUBKEY, NOW)
+        liq = vault["liquidation"]
+        self.assertEqual(liq["cr_bps"], 9_091)          # 90.91%
+        # 72,436 * 1.1 floors to 79,679 cents, so debt is 1,099,992
+        self.assertEqual(liq["debt_cents"], 1_099_992)
+        self.assertEqual(liq["collateral_cents"], 1_000_000)
+        # 40,000 seeded + 500 mint-fee share (50% of the 1,000-cent
+        # mint fee, WHITEPAPER.md fee table)
+        self.assertEqual(liq["fund_draw_cents"], 40_500)
+        self.assertEqual(liq["haircut_cents"], 59_492)
+        self.assertEqual(vault["state"], "DEFAULTED")    # not settled
+        self.assertEqual(led.status()["insurance_fund_cents"], 0)
+
+    def test_fund_covering_gap_liquidates_without_haircut(self):
+        led, vault, btc, asset = self._shock(fund_cents=150_000)
+        led.liquidate(vault["vault_id"], btc, asset, ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "LIQUIDATED")
+        self.assertEqual(vault["liquidation"]["haircut_cents"], 0)
+        self.assertEqual(led.status()["insurance_fund_cents"], 50_508)
+
+    def test_liquidation_collateral_unsettled_flagged(self):
+        # Liquidation is accounting only: the lock UTXO does not
+        # move, so status must flag the collateral as unsettled
+        # rather than letting DEFAULTED read as recovered.
+        led, vault, btc, asset = self._shock(fund_cents=40_000)
+        self.assertEqual(
+            led.status()["liquidation_collateral_unsettled_vaults"], [])
+        led.liquidate(vault["vault_id"], btc, asset, ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["liquidation"]["collateral_sats_unsettled"],
+                         vault["locked_sats"])
+        self.assertEqual(
+            led.status()["liquidation_collateral_unsettled_vaults"],
+            [vault["vault_id"]])
+        # A booked disposition clears the flag.
+        vault["release_txid"] = "ab" * 32
+        self.assertEqual(
+            led.status()["liquidation_collateral_unsettled_vaults"], [])
+
+    def test_matured_refund_after_liquidation_flagged(self):
+        # The pre-signed refund matures regardless of ledger
+        # state: after liquidation it would return the full lock
+        # on top of the written-off synthetic (double recovery),
+        # so refund_matured_open_vaults must include LIQUIDATED /
+        # DEFAULTED, not only open positions.
+        led, vault, btc, asset = self._shock(fund_cents=150_000)
+        led.liquidate(vault["vault_id"], btc, asset, ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "LIQUIDATED")
+        vault["refund_evidence"] = {"locktime_unix": NOW - 1}
+        self.assertEqual(
+            led.status(now_unix=NOW)["refund_matured_open_vaults"],
+            [vault["vault_id"]])
+        # Without a clock it stays unknown, not "none matured".
+        self.assertEqual(
+            led.status()["refund_matured_open_vaults"], [])
+
+    def test_wp6_fund_at_target_covers_half_the_gap(self):
+        # WP6 acceptance row: fund exactly at the 5% target when the
+        # simultaneous shock hits. Supply is 999,000 (value minus
+        # mint fee), target 49,950; the mint-fee share contributes
+        # 500, the operator seeds the rest -- fees alone (0.05% of
+        # minted value per mint) need ~100x supply turnover to reach
+        # the target, so a young fund is seeded or it is not at
+        # target. Gap 99,992: draw 49,950, haircut 50,042 (5.01% of
+        # supply), matching simulate.py section (d): a fall to ~91%
+        # CR leaves a ~5% residual haircut after a 5% fund.
+        led, vault = minted_ledger(value_cents=1_000_000, cr_bps=20_000)
+        target = led.status()["insurance_target_cents"]
+        self.assertEqual(target, 49_950)
+        led.fund_insurance(target - led.status()["insurance_fund_cents"],
+                           NOW)
+        self.assertEqual(led.status()["insurance_shortfall_cents"], 0)
+        btc = signed_attestation("BTCUSD", BTC_CENTS // 2)
+        asset = signed_attestation("mSPY", SPY_CENTS * 110 // 100)
+        led.liquidate(vault["vault_id"], btc, asset, ORACLE_PUBKEY, NOW)
+        liq = vault["liquidation"]
+        self.assertEqual(liq["cr_bps"], 9_091)
+        self.assertEqual(liq["fund_draw_cents"], 49_950)
+        self.assertEqual(liq["haircut_cents"], 50_042)
+        self.assertEqual(vault["state"], "DEFAULTED")
+        st = led.status()
+        self.assertEqual(st["insurance_fund_cents"], 0)
+        self.assertEqual(st["insurance_draws_cents"], 49_950)
+        self.assertEqual(st["haircuts_cents"], 50_042)
+
+    def test_shock_cr_matches_simulate(self):
+        # simulate.py cr_after(2.00, -0.50, +0.10) = 0.909090...;
+        # the ledger's integer row must land on the same bps.
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+        import simulate
+        self.assertAlmostEqual(simulate.cr_after(2.00, -0.50, 0.10),
+                               0.9090909091, places=9)
+        led, vault, btc, asset = self._shock(fund_cents=1)  # fund size does not move CR
+        led.liquidate(vault["vault_id"], btc, asset, ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["liquidation"]["cr_bps"],
+                         round(simulate.cr_after(2.00, -0.50, 0.10)
+                               * 10_000))
+
+    def test_healthy_position_refuses_liquidation(self):
+        led, vault = minted_ledger()
+        btc = signed_attestation("BTCUSD", BTC_CENTS)
+        asset = signed_attestation("mSPY", SPY_CENTS)
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(vault["vault_id"], btc, asset, ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "MINTED")
+
+    def test_liquidation_at_inclusive_line_exactly(self):
+        # Exactly 150% liquidates (inclusive line, WHITEPAPER.md
+        # sections 3.4/10.1). Regression: the rounded-bps gate
+        # refused ratio >= 15,000, so the boundary position the
+        # whitepaper says is liquidated could never be. 40,000
+        # sats at BTC US$ 37,500 is exactly 1,500 cents against
+        # the flat 1,000-cent debt; no gap, no haircut.
+        def minted_with_lock(locked_sats):
+            led = L.Ledger()
+            vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                                USER_PUBKEY)
+            led.lock(vault["vault_id"], TXID, locked_sats, 1, NOW)
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+            return led, vault
+
+        led, vault = minted_with_lock(40_000)
+        led.liquidate(vault["vault_id"],
+                      signed_attestation("BTCUSD", 3_750_000),
+                      signed_attestation("mSPY", SPY_CENTS),
+                      ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "LIQUIDATED")
+        self.assertEqual(vault["liquidation"]["cr_bps"], 15_000)
+        self.assertEqual(vault["liquidation"]["fund_draw_cents"], 0)
+        self.assertEqual(vault["liquidation"]["haircut_cents"], 0)
+        # One satoshi over the exact line refuses, even though
+        # the rounded ratio still reads 15,000 bps.
+        led2, vault2 = minted_with_lock(40_001)
+        with self.assertRaises(L.LedgerError):
+            led2.liquidate(vault2["vault_id"],
+                           signed_attestation("BTCUSD", 3_750_000),
+                           signed_attestation("mSPY", SPY_CENTS),
+                           ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault2["state"], "MINTED")
+
+
+
+class TestUnverifiedProvenance(unittest.TestCase):
+    """Caller-supplied lock/release must never pass as chain-checked.
+
+    Regression: the plain CLI lock/release booked any 64-hex txid
+    with invented numbers, indistinguishable in status() from a
+    Signet-verified WP5 round trip.
+    """
+
+    def test_plain_lock_and_release_recorded_unverified(self):
+        led, vault = minted_ledger()
+        self.assertFalse(vault["lock_chain_verified"])
+        self.assertEqual(led.status()["unverified_lock_vaults"],
+                         [vault["vault_id"]])
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(7, digest)
+        led.burn(vault["vault_id"], user_pubkey, sig,
+                 (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                 mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                 mldsa_verifier=lambda *a: True)
+        led.release(vault["vault_id"], "cd" * 32, NOW)
+        self.assertFalse(vault["release_chain_verified"])
+        st = led.status()
+        self.assertEqual(st["unverified_release_vaults"],
+                         [vault["vault_id"]])
+        self.assertIn("UNVERIFIED", led.state["log"][-1]["detail"])
+
+    def test_legacy_records_without_flags(self):
+        # Pre-flag state files: recorded evidence counts as verified,
+        # a bare txid does not.
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        del vault["lock_chain_verified"], vault["release_chain_verified"]
+        vault["lock_txid"] = TXID
+        self.assertEqual(led.status()["unverified_lock_vaults"],
+                         [vault["vault_id"]])
+        vault["lock_evidence"] = {"txid": TXID}
+        self.assertEqual(led.status()["unverified_lock_vaults"], [])
+
+    def test_cli_plain_lock_release_need_acknowledgement(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.json")
+            base = ["--ledger", path, "--now", str(NOW)]
+            mldsa_pub = os.path.join(tmp, "mldsa.pub")
+            with open(mldsa_pub, "w") as fh:
+                fh.write((b"\x02" * 1952).hex() + "\n")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = L.main(base + ["propose", "mSPY", "1000",
+                                    str(BTC_CENTS), USER_PUBKEY,
+                                    GENERATOR_PUBKEY,  # HP key
+                                    mldsa_pub])
+            self.assertEqual(rc, 0)
+            vid = json.loads(out.getvalue())["vault_id"]
+            lock_args = base + ["lock", vid, TXID, "37895", "1"]
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = L.main(lock_args)
+            self.assertEqual(rc, 1)
+            self.assertIn("lock-chain", err.getvalue())
+            # Refusal left the saved state untouched.
+            self.assertEqual(
+                L.Ledger.load(path).state["vaults"][vid]["state"],
+                "PROPOSED")
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = L.main(lock_args + ["--unverified-offline"])
+            self.assertEqual(rc, 0)
+            led = L.Ledger.load(path)
+            self.assertEqual(led.status()["unverified_lock_vaults"],
+                             [vid])
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = L.main(base + ["release", vid, "cd" * 32])
+            self.assertEqual(rc, 1)
+            self.assertIn("release-chain", err.getvalue())
+
+
+
+class TestVaultAddressBinding(unittest.TestCase):
+    """The lock must pay the MuSig2 vault, not any tb1p address.
+
+    Golden values are the Rust `mirror-vault address` output for
+    the secret-1 (G) and secret-2 (2G) test keys, so the Python
+    derivation is pinned against the other implementation, not
+    against itself.
+    """
+
+    HP_PUBKEY = ("02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7"
+                 "abac09b95c709ee5")  # 2G
+    BOUND = "tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g"
+
+    def test_derivation_matches_rust_golden_and_is_order_free(self):
+        out = L.derive_vault_address(GENERATOR_PUBKEY, self.HP_PUBKEY)
+        self.assertEqual(
+            out["aggregate_pubkey"],
+            "3b46d262d2f610e9038b44beabdfe97ab5a0feb89870acc2264edfb7f63ec2ec")
+        self.assertEqual(
+            out["taproot_output_key"],
+            "abe9374e60e4518ffbc619b0dcbd8e56a58a253dcd2afed1f8deb094e0c682ec")
+        self.assertEqual(out["vault_address"], self.BOUND)
+        self.assertEqual(
+            L.derive_vault_address(self.HP_PUBKEY, GENERATOR_PUBKEY),
+            out)
+
+    def test_same_key_twice_and_non_point_refused(self):
+        with self.assertRaises(L.LedgerError):
+            L.derive_vault_address(GENERATOR_PUBKEY, GENERATOR_PUBKEY)
+        with self.assertRaises(L.LedgerError):
+            # x = 0 is not on secp256k1 (0 + 7 is a non-residue).
+            L.derive_vault_address(GENERATOR_PUBKEY, "02" + "00" * 32)
+
+    def test_negated_party_key_refused_and_flagged_in_status(self):
+        # -G differs from G only in the 02/03 prefix; whoever knows
+        # secret 1 knows its negation too, so the pair is one
+        # secret holding both shares, not a 2-of-2. Until
+        # 2026-12-12 this proposed and derived a normal address.
+        negated = "03" + GENERATOR_PUBKEY[2:]
+        with self.assertRaises(L.LedgerError):
+            L.derive_vault_address(GENERATOR_PUBKEY, negated)
+        led = L.Ledger()
+        with self.assertRaises(L.LedgerError):
+            led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                        GENERATOR_PUBKEY, hp_pubkey_hex=negated)
+        self.assertEqual(led.state["vaults"], {})
+        # Pre-guard / hand-edited state is flagged, never trusted.
+        vault = self._bound_vault(led)
+        self.assertEqual(
+            led.status()["single_secret_party_key_vaults"], [])
+        vault["hp_pubkey"] = negated
+        self.assertEqual(
+            led.status()["single_secret_party_key_vaults"],
+            [vault["vault_id"]])
+
+    def _bound_vault(self, led):
+        return led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                           GENERATOR_PUBKEY,
+                           hp_pubkey_hex=self.HP_PUBKEY)
+
+    def test_propose_binds_address_and_status_lists_unbound(self):
+        led = L.Ledger()
+        vault = self._bound_vault(led)
+        self.assertEqual(vault["vault_address"], self.BOUND)
+        self.assertEqual(vault["hp_pubkey"], self.HP_PUBKEY)
+        self.assertEqual(led.status()["unbound_vaults"], [])
+        legacy = led.propose("mAAPL", 1_000, BTC_CENTS, NOW,
+                             GENERATOR_PUBKEY)
+        self.assertIsNone(legacy["vault_address"])
+        self.assertEqual(led.status()["unbound_vaults"],
+                         [legacy["vault_id"]])
+
+    def test_reused_key_pair_refused_fresh_address_per_lock(self):
+        # The aggregate is a pure function of the two party keys,
+        # so proposing again with the same pair -- even for the
+        # other asset, even with the roles swapped -- would reuse
+        # the vault address. Fresh address per lock is a design
+        # rule; the ledger enforces it, not the operator's memory.
+        led = L.Ledger()
+        vault = self._bound_vault(led)
+        with self.assertRaises(L.LedgerError):
+            led.propose("mAAPL", 1_000, BTC_CENTS, NOW,
+                        GENERATOR_PUBKEY,
+                        hp_pubkey_hex=self.HP_PUBKEY)
+        with self.assertRaises(L.LedgerError):
+            led.propose("mAAPL", 1_000, BTC_CENTS, NOW,
+                        self.HP_PUBKEY,
+                        hp_pubkey_hex=GENERATOR_PUBKEY)
+        self.assertEqual(list(led.state["vaults"]),
+                         [vault["vault_id"]])
+        self.assertEqual(led.status()["reused_vault_addresses"], [])
+
+    def test_fresh_hp_key_gets_fresh_address_and_status_flags_reuse(self):
+        led = L.Ledger()
+        first = self._bound_vault(led)
+        point = L._point_mul(L._G, 3)
+        hp3 = (bytes([0x02 | (point[1] & 1)])
+               + point[0].to_bytes(32, "big")).hex()
+        second = led.propose("mAAPL", 1_000, BTC_CENTS, NOW,
+                             GENERATOR_PUBKEY, hp_pubkey_hex=hp3)
+        self.assertNotEqual(second["vault_address"],
+                            first["vault_address"])
+        self.assertEqual(led.status()["reused_vault_addresses"], [])
+        # A pre-guard / hand-edited record sharing the address is
+        # flagged, never silently trusted.
+        second["vault_address"] = first["vault_address"]
+        self.assertEqual(led.status()["reused_vault_addresses"],
+                         [self.BOUND])
+
+    def test_lock_to_other_address_refused_state_unchanged(self):
+        # A confirmed payment of the exact amount to a different
+        # tb1p address (e.g. the user's own single-sig wallet) is
+        # not 2-of-2 backing and must not lock the vault.
+        led = L.Ledger()
+        vault = self._bound_vault(led)
+        ev = {"txid": TXID, "locked_sats": vault["required_lock_sats"],
+              "confirmations": 3,
+              "vault_address": "tb1p" + "q" * 58, "vout_index": 1}
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(vault["vault_id"], ev, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+        ev["vault_address"] = self.BOUND
+        record_refund_for(led, vault)
+        out = led.lock_verified(vault["vault_id"], ev, NOW)
+        self.assertEqual(out["state"], "LOCKED")
+
+    def test_unbound_vault_refused_on_chain_paths(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY)
+        ev = {"txid": TXID, "locked_sats": vault["required_lock_sats"],
+              "confirmations": 3, "vault_address": self.BOUND,
+              "vout_index": 1, "required_sats":
+              vault["required_lock_sats"]}
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(vault["vault_id"], ev, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.record_lock_broadcast(vault["vault_id"], ev, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+
+
+class TestPayoutAddressBinding(unittest.TestCase):
+    """The release must pay the owner, not any tb1 address.
+
+    The burn authorisation binds the amount, not the destination,
+    so without this binding a release diverted to the HP's own
+    wallet would book as a successful round trip. Golden P2WPKH is
+    the BIP 173 / Rust `mirror-vault pubkey` output for secret 1.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BOUND_VAULT = TestVaultAddressBinding.BOUND
+    PAYOUTS = ["tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+               "tb1pmfr3p9j00pfxjh0zmgp99y8zftmd3s5pmedqhyptwy6lm87"
+               "hf5ssk79hv2"]
+    HP_WALLET = "tb1qfcd449mq4jzglm9ess9ykqjhua4f7npzrymrmd"
+
+    def test_derivation_golden_and_ripemd160_vectors(self):
+        self.assertEqual(
+            L.derive_user_payout_addresses(GENERATOR_PUBKEY),
+            self.PAYOUTS)
+        # Standard RIPEMD-160 vectors pin the pure-Python fallback
+        # used when OpenSSL has no legacy provider.
+        self.assertEqual(L._ripemd160_pure(b"").hex(),
+                         "9c1185a5c5e9fc54612808977ee8f548b2258d31")
+        self.assertEqual(L._ripemd160_pure(b"abc").hex(),
+                         "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc")
+        self.assertEqual(
+            L._ripemd160_pure(b"a" * 1_000_000).hex(),
+            "52783243c1697bdbe16d37f97f68f08325dc1528")
+        with self.assertRaises(L.LedgerError):
+            L.derive_user_payout_addresses("02" + "00" * 32)
+
+    def _burned_vault(self, led):
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        locked = vault["required_lock_sats"]
+        vault["state"] = "BURNED"  # mint/burn covered elsewhere
+        vault["locked_sats"] = locked
+        vault["lock_txid"] = TXID
+        vault["lock_evidence"] = {"vout_index": 1,
+                                  "vault_address": self.BOUND_VAULT}
+        return vault
+
+    def _release_evidence(self, vault, user_address):
+        locked = vault["locked_sats"]
+        nominal = L.release_sats(locked)
+        paid = nominal - 990  # 99 vB at 10 sat/vB, P2WPKH payout
+        return {"txid": "cd" * 32, "lock_txid": TXID,
+                "lock_vout_index": 1,
+                "vault_address": self.BOUND_VAULT,
+                "locked_sats": locked,
+                "expected_release_sats": nominal,
+                "paid_sats": paid, "onchain_fee_sats": 990,
+                "miner_fee_sats": locked - paid,
+                "redeem_fee_sats": locked - nominal,
+                "user_address": user_address, "confirmations": 2,
+                "signature_verified": True}
+
+    def test_propose_binds_payouts(self):
+        led = L.Ledger()
+        vault = self._burned_vault(led)
+        self.assertEqual(vault["user_payout_addresses"], self.PAYOUTS)
+
+    def test_diverted_release_refused_owner_p2tr_accepted(self):
+        led = L.Ledger()
+        vault = self._burned_vault(led)
+        for diverted in (self.HP_WALLET, self.BOUND_VAULT,
+                         "tb1q" + "q" * 38):
+            with self.assertRaises(L.LedgerError):
+                led.release_verified(
+                    vault["vault_id"],
+                    self._release_evidence(vault, diverted), NOW)
+            self.assertEqual(vault["state"], "BURNED")
+        out = led.release_verified(
+            vault["vault_id"],
+            self._release_evidence(vault, self.PAYOUTS[1]), NOW)
+        self.assertEqual(out["state"], "RELEASED")
+
+    def test_diverted_broadcast_refused_and_tamper_refused(self):
+        led = L.Ledger()
+        vault = self._burned_vault(led)
+        with self.assertRaises(L.LedgerError):
+            led.record_release_broadcast(
+                vault["vault_id"],
+                self._release_evidence(vault, self.HP_WALLET), NOW)
+        self.assertNotIn("release_broadcast", vault)
+        # A hand-edited stored list naming the HP wallet must not
+        # widen the bound set: derivation wins, mismatch refuses.
+        vault["user_payout_addresses"] = [self.HP_WALLET]
+        with self.assertRaises(L.LedgerError):
+            led.record_release_broadcast(
+                vault["vault_id"],
+                self._release_evidence(vault, self.HP_WALLET), NOW)
+        # Pre-binding record (no stored list): still derived from
+        # the recorded owner key, diversion still refused.
+        del vault["user_payout_addresses"]
+        with self.assertRaises(L.LedgerError):
+            led.record_release_broadcast(
+                vault["vault_id"],
+                self._release_evidence(vault, self.HP_WALLET), NOW)
+        out = led.record_release_broadcast(
+            vault["vault_id"],
+            self._release_evidence(vault, self.PAYOUTS[0]), NOW)
+        self.assertEqual(out["state"], "BURNED")
+
+
+class TestUtxoUniqueness(unittest.TestCase):
+    """One UTXO backs one vault; one release closes one vault.
+
+    Regression: the same confirmed lock output (right bound
+    address, right amount) could be booked against a second
+    vault with a fresh nonce and minted against twice -- supply
+    backed by sats counted twice.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BOUND = TestVaultAddressBinding.BOUND
+
+    def _bound(self, led, asset="mSPY"):
+        # Fresh HP key per vault: propose refuses a reused vault
+        # address, and these tests need several live vaults.
+        self._hp_secret = getattr(self, "_hp_secret", 1) + 1
+        point = L._point_mul(L._G, self._hp_secret)
+        hp = (bytes([0x02 | (point[1] & 1)])
+              + point[0].to_bytes(32, "big")).hex()
+        return led.propose(asset, 1_000, BTC_CENTS, NOW,
+                           GENERATOR_PUBKEY, hp_pubkey_hex=hp)
+
+    def _lock_ev(self, vault, txid=TXID, vout=1):
+        return {"txid": txid, "locked_sats": vault["required_lock_sats"],
+                "confirmations": 3,
+                "vault_address": vault["vault_address"],
+                "vout_index": vout,
+                "required_sats": vault["required_lock_sats"]}
+
+    def test_same_lock_utxo_refused_second_vault_other_vout_ok(self):
+        led = L.Ledger()
+        a, b, c = self._bound(led), self._bound(led), self._bound(led)
+        record_refund_for(led, a)
+        led.lock_verified(a["vault_id"], self._lock_ev(a), NOW)
+        record_refund_for(led, b)
+        with self.assertRaises(L.LedgerError):  # same UTXO again
+            led.lock_verified(b["vault_id"], self._lock_ev(b), NOW)
+        self.assertEqual(b["state"], "PROPOSED")  # unchanged
+        # The same tx funding a second vault through a different
+        # output is legitimate and stays legal (its refund must
+        # spend that output, so re-record against vout 2: the
+        # first refund record is dropped here only to model the
+        # operator signing the right one before funding).
+        del b["refund_evidence"]
+        record_refund_for(led, b, vout=2)
+        led.lock_verified(b["vault_id"], self._lock_ev(b, vout=2), NOW)
+        self.assertEqual(b["state"], "LOCKED")
+        # A broadcast reserves its UTXO before confirmation.
+        record_refund_for(led, c, lock_txid="ef" * 32)
+        led.record_lock_broadcast(
+            c["vault_id"], self._lock_ev(c, txid="ef" * 32), NOW)
+        d = self._bound(led)
+        record_refund_for(led, d, lock_txid="ef" * 32)
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(
+                d["vault_id"], self._lock_ev(d, txid="ef" * 32), NOW)
+        with self.assertRaises(L.LedgerError):
+            led.record_lock_broadcast(
+                d["vault_id"], self._lock_ev(d, txid="ef" * 32), NOW)
+        self.assertEqual(led.status()["duplicate_lock_utxos"], [])
+
+    def test_plain_lock_txid_cannot_back_or_release_another(self):
+        led = L.Ledger()
+        a = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        b = led.propose("mAAPL", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        led.lock(a["vault_id"], TXID, a["required_lock_sats"], 1, NOW)
+        # Plain lock names no vout: the whole tx is spoken for.
+        with self.assertRaises(L.LedgerError):
+            led.lock(b["vault_id"], TXID, b["required_lock_sats"], 1, NOW)
+        self.assertEqual(b["state"], "PROPOSED")
+        led.lock(b["vault_id"], "cd" * 32, b["required_lock_sats"], 1, NOW)
+        # Nor can a's lock tx be booked as b's release, or one
+        # release tx close both vaults.
+        for vault, asset in ((a, "mSPY"), (b, "mAAPL")):
+            led.mint(vault["vault_id"],
+                     signed_attestation(
+                         asset, SPY_CENTS if asset == "mSPY" else 35_405),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+            digest = hashlib.sha256(L.burn_message(vault)).digest()
+            pubkey, sig = _sign(7, digest)
+            led.burn(vault["vault_id"], pubkey, sig,
+                     (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                     mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                     mldsa_verifier=lambda *args: True)
+        with self.assertRaises(L.LedgerError):  # a's lock as release
+            led.release(b["vault_id"], TXID, NOW)
+        led.release(a["vault_id"], "12" * 32, NOW)
+        with self.assertRaises(L.LedgerError):  # same release twice
+            led.release(b["vault_id"], "12" * 32, NOW)
+        self.assertEqual(b["state"], "BURNED")  # unchanged
+        led.release(b["vault_id"], "34" * 32, NOW)
+        self.assertEqual(led.status()["duplicate_release_txids"], [])
+
+    def test_status_flags_pre_guard_duplicates(self):
+        # A hand-edited / pre-guard state file: status must say so
+        # instead of presenting double-counted backing as sound.
+        led = L.Ledger()
+        a, b = self._bound(led), self._bound(led)
+        record_refund_for(led, a)
+        led.lock_verified(a["vault_id"], self._lock_ev(a), NOW)
+        b["lock_txid"] = TXID
+        b["lock_evidence"] = self._lock_ev(b)
+        b["release_txid"] = "12" * 32
+        a["release_txid"] = "12" * 32
+        status = led.status()
+        self.assertEqual(status["duplicate_lock_utxos"], [f"{TXID}:1"])
+        self.assertEqual(status["duplicate_release_txids"], ["12" * 32])
+
+
+
+class TestRefundGate(unittest.TestCase):
+    """No recorded refund, no funding (research/sota-dlc.md R3).
+
+    Regression: the pre-signed refund existed but the ledger
+    neither recorded nor gated on it, so an operator could fund
+    the 2-of-2 vault without a unilateral exit and discover the
+    bricked collateral only when the operator stalled.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+
+    def _bound(self, led):
+        return led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                           GENERATOR_PUBKEY,
+                           hp_pubkey_hex=self.HP_PUBKEY)
+
+    def _lock_ev(self, vault, txid=TXID, vout=1):
+        return {"txid": txid, "locked_sats": vault["required_lock_sats"],
+                "confirmations": 3, "vault_address": BOUND_VAULT_ADDR,
+                "vout_index": vout,
+                "required_sats": vault["required_lock_sats"]}
+
+    def test_funding_without_refund_refused_both_paths(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        with self.assertRaises(L.LedgerError):
+            led.record_lock_broadcast(
+                vault["vault_id"], self._lock_ev(vault), NOW)
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(vault["vault_id"],
+                              self._lock_ev(vault), NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+        self.assertNotIn("lock_broadcast", vault)
+        # Record the refund spending exactly this UTXO: both
+        # paths open, in runbook order.
+        record_refund_for(led, vault)
+        led.record_lock_broadcast(vault["vault_id"],
+                                  self._lock_ev(vault), NOW)
+        out = led.lock_verified(vault["vault_id"],
+                                self._lock_ev(vault), NOW)
+        self.assertEqual(out["state"], "LOCKED")
+        self.assertEqual(led.status(now_unix=NOW)["no_refund_vaults"],
+                         [])
+
+    def test_refund_for_other_utxo_does_not_open_gate(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        record_refund_for(led, vault, vout=2)
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(vault["vault_id"],
+                              self._lock_ev(vault, vout=1), NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+
+    def test_record_refund_refusals_state_unchanged(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        bad = (
+            refund_evidence(vault, signature_verified=False),
+            refund_evidence(vault, kind="release"),
+            refund_evidence(vault, locktime=NOW + 3_600),
+            refund_evidence(vault, locktime=334_758),
+            refund_evidence(
+                vault,
+                user_address="tb1qfcd449mq4jzglm9ess9ykqjhua4f7npzrymrmd"),
+            refund_evidence(vault, redeem_fee_sats=38),
+            refund_evidence(vault, broadcast=True),
+        )
+        for ev in bad:
+            with self.assertRaises(L.LedgerError):
+                led.record_refund(vault["vault_id"], ev, NOW)
+            self.assertNotIn("refund_evidence", vault)
+        record_refund_for(led, vault)
+        # Same refund again: idempotent. A different one (later
+        # locktime) is refused: the earlier still spends.
+        record_refund_for(led, vault)
+        with self.assertRaises(L.LedgerError):
+            led.record_refund(
+                vault["vault_id"],
+                refund_evidence(vault, txid="56" * 32,
+                                locktime=NOW + 30 * 86_400), NOW)
+        self.assertEqual(vault["refund_evidence"]["txid"], "34" * 32)
+
+    def test_mint_refuses_matured_refund_and_status_flags(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        record_refund_for(led, vault)
+        led.lock_verified(vault["vault_id"], self._lock_ev(vault), NOW)
+        # Hand-edited/legacy: locktime already passed.
+        vault["refund_evidence"]["locktime_unix"] = NOW - 1
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        status = led.status(now_unix=NOW)
+        self.assertEqual(status["refund_matured_open_vaults"],
+                         [vault["vault_id"]])
+        self.assertEqual(status["no_refund_vaults"], [])
+
+    def test_mint_refuses_refund_inside_min_lead(self):
+        # Regression: the 6h lead was checked only when the
+        # refund was recorded, so a vault could mint a minute
+        # before the locktime and the supply was born against
+        # collateral the user could spend alone almost
+        # immediately. The lead must still hold at issuance.
+        led = L.Ledger()
+        vault = self._bound(led)
+        record_refund_for(led, vault)
+        led.lock_verified(vault["vault_id"], self._lock_ev(vault), NOW)
+        vault["refund_evidence"]["locktime_unix"] = (
+            NOW + L.REFUND_MIN_LEAD_SECS - 1)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault, secret=1))
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.state["synthetic_supply_cents"], 0)
+        # Exactly at the lead, mint proceeds (same boundary as
+        # record_refund).
+        vault["refund_evidence"]["locktime_unix"] = (
+            NOW + L.REFUND_MIN_LEAD_SECS)
+        out = led.mint(vault["vault_id"],
+                       signed_attestation("mSPY", SPY_CENTS),
+                       ORACLE_PUBKEY, NOW, **mint_auth(vault, secret=1))
+        self.assertEqual(out["state"], "MINTED")
+
+    def test_status_flags_chain_funded_without_refund(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        vault["lock_broadcast"] = self._lock_ev(vault)  # legacy
+        self.assertEqual(led.status(now_unix=NOW)["no_refund_vaults"],
+                         [vault["vault_id"]])
+
+
+class TestSeizureBooking(unittest.TestCase):
+    """Seized-collateral disposition booking (seizure-chain).
+
+    Liquidation is accounting only; until this path existed the
+    unsettled flag could never clear through the ledger, and the
+    matured-refund flag never stood down. Destination policy is
+    deliberately not judged -- outputs are recorded verbatim.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BOUND = TestVaultAddressBinding.BOUND
+    FUND = "tb1qfcd449mq4jzglm9ess9ykqjhua4f7npzrymrmd"
+
+    def _liquidated(self, led, state="LIQUIDATED"):
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        locked = vault["required_lock_sats"]
+        vault["state"] = state  # liquidation covered elsewhere
+        vault["locked_sats"] = locked
+        vault["lock_txid"] = TXID
+        vault["lock_evidence"] = {"vout_index": 1,
+                                  "vault_address": self.BOUND}
+        vault["liquidation"] = {"collateral_sats_unsettled": locked}
+        vault["refund_evidence"] = {"txid": "34" * 32,
+                                    "locktime_unix": NOW - 1}
+        return vault
+
+    def _evidence(self, vault, **overrides):
+        locked = vault["locked_sats"]
+        ev = {"kind": "seizure", "txid": "56" * 32,
+              "lock_txid": TXID, "lock_vout_index": 1,
+              "vault_address": self.BOUND, "locked_sats": locked,
+              "outputs": [{"address": self.FUND,
+                           "sats": locked - 5_990},
+                          {"address": OWNER_PAYOUT, "sats": 5_000}],
+              "seized_sats": locked - 990, "miner_fee_sats": 990,
+              "onchain_fee_sats": 990, "confirmations": 2}
+        ev.update(overrides)
+        return ev
+
+    def test_booking_clears_unsettled_and_matured_flags(self):
+        led = L.Ledger()
+        vault = self._liquidated(led)
+        status = led.status(now_unix=NOW)
+        self.assertEqual(
+            status["liquidation_collateral_unsettled_vaults"],
+            [vault["vault_id"]])
+        self.assertEqual(status["refund_matured_open_vaults"],
+                         [vault["vault_id"]])
+        out = led.seizure_verified(vault["vault_id"],
+                                   self._evidence(vault), NOW)
+        self.assertEqual(out["state"], "LIQUIDATED")  # distinction kept
+        self.assertEqual(out["seized_sats"],
+                         vault["locked_sats"] - 990)
+        self.assertEqual(
+            out["liquidation"]["collateral_sats_unsettled"], 0)
+        status = led.status(now_unix=NOW)
+        self.assertEqual(
+            status["liquidation_collateral_unsettled_vaults"], [])
+        # UTXO spent: the matured refund can no longer settle.
+        self.assertEqual(status["refund_matured_open_vaults"], [])
+        # Idempotent re-book; a different disposition is refused.
+        led.seizure_verified(vault["vault_id"],
+                             self._evidence(vault), NOW)
+        with self.assertRaises(L.LedgerError):
+            led.seizure_verified(
+                vault["vault_id"],
+                self._evidence(vault, txid="78" * 32), NOW)
+
+    def test_recorded_refund_never_books_as_seizure(self):
+        led = L.Ledger()
+        vault = self._liquidated(led, state="DEFAULTED")
+        with self.assertRaises(L.LedgerError):
+            led.seizure_verified(
+                vault["vault_id"],
+                self._evidence(vault, txid="34" * 32), NOW)
+        self.assertNotIn("seizure_txid", vault)
+
+    def _broadcast_evidence(self, vault, **overrides):
+        ev = self._evidence(vault)
+        ev.pop("confirmations")
+        ev.update({"signature_verified": True, "broadcast": True,
+                   "vsize": 130})
+        ev.update(overrides)
+        return ev
+
+    def test_broadcast_recorded_but_not_settled_until_chain(self):
+        led = L.Ledger()
+        vault = self._liquidated(led)
+        ev = self._broadcast_evidence(vault)
+        led.record_seizure_broadcast(vault["vault_id"], ev, NOW)
+        self.assertEqual(vault["state"], "LIQUIDATED")
+        self.assertNotIn("seizure_txid", vault)
+        status = led.status(now_unix=NOW)
+        # Broadcast is not settlement: still unsettled, refund
+        # flag still up, and the unconfirmed broadcast is named.
+        self.assertEqual(
+            status["liquidation_collateral_unsettled_vaults"],
+            [vault["vault_id"]])
+        self.assertEqual(status["refund_matured_open_vaults"],
+                         [vault["vault_id"]])
+        self.assertEqual(
+            status["seizure_broadcast_unconfirmed_vaults"],
+            [vault["vault_id"]])
+        led.record_seizure_broadcast(vault["vault_id"], ev, NOW)
+        with self.assertRaises(L.LedgerError):  # different spend
+            led.record_seizure_broadcast(
+                vault["vault_id"],
+                self._broadcast_evidence(vault, txid="78" * 32), NOW)
+        # Chain confirmation of a different txid is refused;
+        # the broadcast txid settles and clears every flag.
+        with self.assertRaises(L.LedgerError):
+            led.seizure_verified(
+                vault["vault_id"],
+                self._evidence(vault, txid="78" * 32), NOW)
+        led.seizure_verified(vault["vault_id"],
+                             self._evidence(vault), NOW)
+        status = led.status(now_unix=NOW)
+        self.assertEqual(
+            status["seizure_broadcast_unconfirmed_vaults"], [])
+        self.assertEqual(
+            status["liquidation_collateral_unsettled_vaults"], [])
+
+    def test_broadcast_refund_live_and_unsigned_refused(self):
+        led = L.Ledger()
+        vault = self._liquidated(led)
+        for bad in (
+                self._broadcast_evidence(vault, txid="34" * 32),
+                self._broadcast_evidence(
+                    vault, signature_verified=False),
+                self._broadcast_evidence(
+                    vault, outputs=[{"address": self.BOUND,
+                                     "sats": vault["locked_sats"]
+                                     - 990}])):
+            with self.assertRaises(L.LedgerError):
+                led.record_seizure_broadcast(
+                    vault["vault_id"], bad, NOW)
+            self.assertNotIn("seizure_broadcast", vault)
+        vault["state"] = "MINTED"
+        with self.assertRaises(L.LedgerError):
+            led.record_seizure_broadcast(
+                vault["vault_id"], self._broadcast_evidence(vault),
+                NOW)
+
+    def test_live_position_and_tampered_evidence_refused(self):
+        led = L.Ledger()
+        vault = self._liquidated(led, state="MINTED")
+        with self.assertRaises(L.LedgerError):
+            led.seizure_verified(vault["vault_id"],
+                                 self._evidence(vault), NOW)
+        vault["state"] = "DEFAULTED"
+        locked = vault["locked_sats"]
+        for bad in (
+                self._evidence(vault, seized_sats=locked),
+                self._evidence(vault, miner_fee_sats=0),
+                self._evidence(vault, confirmations=0),
+                self._evidence(vault, outputs=[
+                    {"address": self.BOUND,
+                     "sats": locked - 990}]),
+                self._evidence(vault, lock_txid="cd" * 32),
+                self._evidence(vault, kind="refund")):
+            with self.assertRaises(L.LedgerError):
+                led.seizure_verified(vault["vault_id"], bad, NOW)
+            self.assertNotIn("seizure_txid", vault)
+
+
+class TestOraclePinning(unittest.TestCase):
+    """The pinned oracle key lives in ledger state, not in the
+    attestation: a self-declared signer must not mint/liquidate."""
+
+    FAKE_SECRET = 12345
+
+    def _locked(self, led):
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        return vault
+
+    def test_fake_oracle_cannot_mint_once_pinned(self):
+        led = L.Ledger()
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        vault = self._locked(led)
+        fake = signed_attestation("mSPY", SPY_CENTS,
+                                  secret=self.FAKE_SECRET)
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, secret=self.FAKE_SECRET)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], fake, fake["oracle_pubkey"],
+                     NOW, **auth)
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+        # The real pinned oracle still mints, and is recorded.
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["mint_oracle_pubkey"], ORACLE_PUBKEY)
+        st = led.status()
+        self.assertEqual(st["pinned_oracle_pubkey"], ORACLE_PUBKEY)
+        self.assertEqual(st["oracle_unpinned_vaults"], [])
+        self.assertEqual(st["oracle_key_mismatch_vaults"], [])
+
+    def test_fake_oracle_cannot_liquidate_once_pinned(self):
+        led, vault = minted_ledger()
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        btc = signed_attestation("BTCUSD", BTC_CENTS // 2,
+                                 secret=self.FAKE_SECRET)
+        asset = signed_attestation("mSPY", SPY_CENTS * 110 // 100,
+                                   secret=self.FAKE_SECRET)
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(vault["vault_id"], btc, asset,
+                          btc["oracle_pubkey"], NOW)
+        self.assertEqual(vault["state"], "MINTED")
+
+    def test_pin_is_idempotent_and_rotation_refused(self):
+        led = L.Ledger()
+        self.assertFalse(led.pin_oracle(ORACLE_PUBKEY, NOW)
+                         ["already_pinned"])
+        self.assertTrue(led.pin_oracle(ORACLE_PUBKEY.upper(), NOW)
+                        ["already_pinned"])
+        fake = signed_attestation("mSPY", SPY_CENTS,
+                                  secret=self.FAKE_SECRET)
+        with self.assertRaises(L.LedgerError):
+            led.pin_oracle(fake["oracle_pubkey"], NOW)
+        self.assertEqual(led.state["pinned_oracle_pubkey"],
+                         ORACLE_PUBKEY)
+        for bad in ("zz" * 32, "ab" * 16, "00" * 32, ""):
+            with self.assertRaises(L.LedgerError):
+                L.Ledger().pin_oracle(bad, NOW)
+
+    def test_status_flags_unpinned_and_mismatched(self):
+        led, vault = minted_ledger()
+        st = led.status()
+        self.assertIsNone(st["pinned_oracle_pubkey"])
+        self.assertEqual(st["oracle_unpinned_vaults"],
+                         [vault["vault_id"]])
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        self.assertEqual(led.status()["oracle_unpinned_vaults"], [])
+        self.assertEqual(
+            led.status()["oracle_key_mismatch_vaults"], [])
+        # Hand-edited / pre-guard record: signer no longer matches.
+        vault["mint_oracle_pubkey"] = "ab" * 32
+        self.assertEqual(
+            led.status()["oracle_key_mismatch_vaults"],
+            [vault["vault_id"]])
+        del vault["mint_oracle_pubkey"]
+        self.assertEqual(
+            led.status()["oracle_key_mismatch_vaults"],
+            [vault["vault_id"]])
+
+    def test_cli_refuses_mint_and_liquidate_without_pin(self):
+        import json
+        import subprocess
+        import tempfile
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "ledger.json")
+            att = os.path.join(tmp, "att.json")
+            with open(att, "w") as fh:
+                json.dump(signed_attestation("mSPY", SPY_CENTS), fh)
+
+            def run(*args):
+                return subprocess.run(
+                    [sys.executable,
+                     os.path.join(root, "prototype", "ledger.py"),
+                     "--ledger", state, "--now", str(NOW)] + list(args),
+                    capture_output=True, text=True, timeout=30)
+
+            proc = run("liquidate", "ab" * 32, att, att, ORACLE_PUBKEY)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("no oracle key is pinned", proc.stderr)
+            proc = run("pin-oracle", ORACLE_PUBKEY)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            fake = signed_attestation("mSPY", SPY_CENTS,
+                                      secret=self.FAKE_SECRET)
+            proc = run("pin-oracle", fake["oracle_pubkey"])
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("already pinned", proc.stderr)
+            proc = run("status")
+            self.assertEqual(json.loads(proc.stdout)
+                             ["pinned_oracle_pubkey"], ORACLE_PUBKEY)
+
+
+class TestMldsaKeyBinding(unittest.TestCase):
+    """The ML-DSA-65 key is bound at propose, not supplied with the
+    signature: a fresh keypair must not pin itself (the symmetric
+    hole to the oracle pin)."""
+
+    BOUND_KEY = (b"\x02" * 1952).hex()   # mint_auth's key
+    FRESH_KEY = (b"\x03" * 1952).hex()
+
+    def _locked(self, led, bound=True):
+        vault = led.propose(
+            "mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY,
+            mldsa_pubkey_hex=self.BOUND_KEY if bound else None)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        return vault
+
+    def test_propose_records_fingerprint_and_refuses_bad_key(self):
+        led = L.Ledger()
+        vault = self._locked(led)
+        self.assertEqual(
+            vault["mldsa_pubkey_sha256"],
+            hashlib.sha256(b"\x02" * 1952).hexdigest())
+        for bad in ("zz" * 1952, (b"\x02" * 100).hex(), ""):
+            with self.assertRaises(L.LedgerError):
+                L.Ledger().propose("mSPY", 1_000, BTC_CENTS, NOW,
+                                   USER_PUBKEY,
+                                   mldsa_pubkey_hex=bad)
+
+    def test_fresh_mldsa_key_cannot_mint_or_burn(self):
+        led = L.Ledger()
+        vault = self._locked(led)
+        auth = mint_auth(vault)
+        auth["mldsa_pubkey_hex"] = self.FRESH_KEY
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **auth)
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(7, digest)
+        mldsa_sig = (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex()
+        with self.assertRaises(L.LedgerError):
+            led.burn(vault["vault_id"], user_pubkey, sig, mldsa_sig,
+                     NOW, mldsa_pubkey_hex=self.FRESH_KEY,
+                     mldsa_verifier=lambda *a: True)
+        self.assertEqual(vault["state"], "MINTED")
+        led.burn(vault["vault_id"], user_pubkey, sig, mldsa_sig, NOW,
+                 mldsa_pubkey_hex=self.BOUND_KEY,
+                 mldsa_verifier=lambda *a: True)
+        self.assertEqual(vault["state"], "BURNED")
+        st = led.status()
+        self.assertEqual(st["mldsa_unpinned_vaults"], [])
+        self.assertEqual(st["mldsa_key_mismatch_vaults"], [])
+
+    def test_require_pin_refuses_unpinned_vault(self):
+        led = L.Ledger()
+        vault = self._locked(led, bound=False)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, require_mldsa_pin=True,
+                     **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        # Library path without the requirement still mints, but
+        # status() flags it: never WP5 evidence.
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(led.status()["mldsa_unpinned_vaults"],
+                         [vault["vault_id"]])
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(7, digest)
+        with self.assertRaises(L.LedgerError):
+            led.burn(vault["vault_id"], user_pubkey, sig,
+                     (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(),
+                     NOW, mldsa_pubkey_hex=self.BOUND_KEY,
+                     mldsa_verifier=lambda *a: True,
+                     require_mldsa_pin=True)
+        self.assertEqual(vault["state"], "MINTED")
+
+    def test_status_flags_mismatched_authorisation(self):
+        led = L.Ledger()
+        vault = self._locked(led)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(led.status()["mldsa_key_mismatch_vaults"],
+                         [])
+        # Hand-edited / pre-guard record.
+        vault["mint_authorisation"]["mldsa_pubkey_sha256"] = "ab" * 32
+        self.assertEqual(led.status()["mldsa_key_mismatch_vaults"],
+                         [vault["vault_id"]])
+
+
+class TestMintLockUnspentRecheck(unittest.TestCase):
+    """Mint re-checks the backing still exists: lock-chain proved
+    the UTXO at booking time, not at issuance. A cooperative
+    spend, a matured refund, or a reorg between booking and mint
+    must not leave supply issued against backing that has left.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BLOCK = "00" * 32
+
+    def _chain_locked(self, led):
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        record_refund_for(led, vault)
+        led.lock_verified(vault["vault_id"], {
+            "txid": TXID, "locked_sats": vault["required_lock_sats"],
+            "confirmations": 3, "vault_address": BOUND_VAULT_ADDR,
+            "vout_index": 1, "block_hash": self.BLOCK,
+            "required_sats": vault["required_lock_sats"]}, NOW)
+        return vault
+
+    def _unspent_ev(self, **overrides):
+        ev = {"kind": "lock_unspent", "txid": TXID, "vout_index": 1,
+              "spent": False, "confirmed": True,
+              "block_height": 334_712, "block_hash": self.BLOCK,
+              "source": "mempool.space-signet"}
+        ev.update(overrides)
+        return ev
+
+    def _mint(self, led, vault, **kw):
+        return led.mint(vault["vault_id"],
+                        signed_attestation("mSPY", SPY_CENTS),
+                        ORACLE_PUBKEY, NOW,
+                        **mint_auth(vault, secret=1), **kw)
+
+    def test_require_refuses_missing_spent_and_mismatched(self):
+        led = L.Ledger()
+        vault = self._chain_locked(led)
+        bad = (
+            {},  # no evidence at all
+            {"lock_unspent_evidence":
+             self._unspent_ev(spent=True)},
+            {"lock_unspent_evidence":
+             self._unspent_ev(confirmed=False)},
+            {"lock_unspent_evidence":
+             self._unspent_ev(txid="cd" * 32)},
+            {"lock_unspent_evidence":
+             self._unspent_ev(vout_index=2)},
+            {"lock_unspent_evidence":
+             self._unspent_ev(block_hash="11" * 32)},
+        )
+        for kw in bad:
+            with self.assertRaises(L.LedgerError):
+                self._mint(led, vault, require_lock_unspent=True,
+                           **kw)
+            self.assertEqual(vault["state"], "LOCKED")
+            self.assertEqual(led.state["synthetic_supply_cents"], 0)
+        out = self._mint(
+            led, vault, require_lock_unspent=True,
+            lock_unspent_evidence=self._unspent_ev())
+        self.assertEqual(out["state"], "MINTED")
+        self.assertEqual(
+            vault["mint_lock_unspent_evidence"]["txid"], TXID)
+        self.assertEqual(
+            led.status()["mint_lock_unspent_unchecked_vaults"], [])
+
+    def test_require_refuses_unverified_lock(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        with self.assertRaises(L.LedgerError):
+            self._mint(led, vault, require_lock_unspent=True,
+                       lock_unspent_evidence=self._unspent_ev())
+        self.assertEqual(vault["state"], "LOCKED")
+
+    def test_library_mint_without_recheck_is_flagged(self):
+        led = L.Ledger()
+        vault = self._chain_locked(led)
+        self._mint(led, vault)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertEqual(
+            led.status()["mint_lock_unspent_unchecked_vaults"],
+            [vault["vault_id"]])
+
+    def test_cli_mint_refuses_unverified_lock_pre_network(self):
+        import json
+        import subprocess
+        import tempfile
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "ledger.json")
+
+            def run(*args):
+                return subprocess.run(
+                    [sys.executable,
+                     os.path.join(root, "prototype", "ledger.py"),
+                     "--ledger", state, "--now", str(NOW)]
+                    + list(args),
+                    capture_output=True, text=True, timeout=30)
+
+            mldsa_pub = os.path.join(tmp, "mldsa.pub")
+            with open(mldsa_pub, "w") as fh:
+                fh.write((b"\x02" * 1952).hex())
+            proc = run("pin-oracle", ORACLE_PUBKEY)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc = run("propose", "mSPY", "1000", str(BTC_CENTS),
+                       GENERATOR_PUBKEY, self.HP_PUBKEY, mldsa_pub)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            vault = json.loads(proc.stdout)
+            proc = run("lock", vault["vault_id"], TXID,
+                       str(vault["required_lock_sats"]), "1",
+                       "--unverified-offline")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Mint refuses before reading attestations/signatures
+            # or touching the network: no chain-checked lock.
+            proc = run("mint", vault["vault_id"], "nope.json",
+                       "nope.json", ORACLE_PUBKEY, "00" * 32,
+                       "00" * 64, "nope.hex", mldsa_pub)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("chain-checked lock evidence",
+                          proc.stderr)
+
+
+class TestExitLockUnspentRecheck(unittest.TestCase):
+    """Burn and liquidate re-check the backing too, not only mint.
+
+    Until 2026-12-12 both trusted the mint-time state: a lock
+    spent since mint (matured refund, cooperative spend, reorg)
+    still burned cleanly -- supply destroyed, redeem fee
+    charged, release impossible -- and still liquidated, with
+    the draw/haircut sized against phantom collateral. A spent
+    lock at either exit is an incident: refuse, state unchanged.
+    """
+
+    HP_PUBKEY = TestMintLockUnspentRecheck.HP_PUBKEY
+    BLOCK = TestMintLockUnspentRecheck.BLOCK
+    _chain_locked = TestMintLockUnspentRecheck._chain_locked
+    _unspent_ev = TestMintLockUnspentRecheck._unspent_ev
+    _mint = TestMintLockUnspentRecheck._mint
+
+    def _chain_minted(self, led):
+        vault = self._chain_locked(led)
+        self._mint(led, vault, require_lock_unspent=True,
+                   lock_unspent_evidence=self._unspent_ev())
+        return vault
+
+    def _burn(self, led, vault, **kw):
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(1, digest)
+        return led.burn(
+            vault["vault_id"], user_pubkey, sig,
+            (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+            mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+            mldsa_verifier=lambda *a: True, **kw)
+
+    def _liquidate(self, led, vault, **kw):
+        btc = signed_attestation("BTCUSD", BTC_CENTS // 2)
+        asset = signed_attestation("mSPY", SPY_CENTS * 110 // 100)
+        return led.liquidate(vault["vault_id"], btc, asset,
+                             ORACLE_PUBKEY, NOW, **kw)
+
+    def test_burn_require_refuses_missing_spent_and_mismatched(self):
+        led = L.Ledger()
+        vault = self._chain_minted(led)
+        supply = led.state["synthetic_supply_cents"]
+        bad = (
+            {},
+            {"lock_unspent_evidence":
+             self._unspent_ev(spent=True)},
+            {"lock_unspent_evidence":
+             self._unspent_ev(confirmed=False)},
+            {"lock_unspent_evidence":
+             self._unspent_ev(txid="cd" * 32)},
+            {"lock_unspent_evidence":
+             self._unspent_ev(block_hash="11" * 32)},
+        )
+        for kw in bad:
+            with self.assertRaises(L.LedgerError):
+                self._burn(led, vault, require_lock_unspent=True,
+                           **kw)
+            self.assertEqual(vault["state"], "MINTED")
+            self.assertEqual(led.state["synthetic_supply_cents"],
+                             supply)
+            self.assertNotIn("redeem_fee_cents", vault)
+        out = self._burn(
+            led, vault, require_lock_unspent=True,
+            lock_unspent_evidence=self._unspent_ev())
+        self.assertEqual(out["state"], "BURNED")
+        self.assertEqual(
+            vault["burn_lock_unspent_evidence"]["txid"], TXID)
+        self.assertEqual(
+            led.status()["burn_lock_unspent_unchecked_vaults"], [])
+
+    def test_liquidate_require_refuses_missing_and_spent(self):
+        led = L.Ledger()
+        vault = self._chain_minted(led)
+        led.fund_insurance(10_000, NOW)
+        supply = led.state["synthetic_supply_cents"]
+        fund = led.state["insurance_fund_cents"]
+        for kw in ({},
+                   {"lock_unspent_evidence":
+                    self._unspent_ev(spent=True)},
+                   {"lock_unspent_evidence":
+                    self._unspent_ev(vout_index=2)}):
+            with self.assertRaises(L.LedgerError):
+                self._liquidate(led, vault,
+                                require_lock_unspent=True, **kw)
+            self.assertEqual(vault["state"], "MINTED")
+            self.assertEqual(led.state["synthetic_supply_cents"],
+                             supply)
+            self.assertEqual(led.state["insurance_fund_cents"],
+                             fund)
+            self.assertNotIn("liquidation", vault)
+        out = self._liquidate(
+            led, vault, require_lock_unspent=True,
+            lock_unspent_evidence=self._unspent_ev())
+        self.assertIn(out["state"], ("LIQUIDATED", "DEFAULTED"))
+        self.assertEqual(
+            vault["liquidation"]["lock_unspent_evidence"]["txid"],
+            TXID)
+        self.assertEqual(
+            led.status()[
+                "liquidation_lock_unspent_unchecked_vaults"], [])
+
+    def test_library_exits_without_recheck_are_flagged(self):
+        led = L.Ledger()
+        vault = self._chain_minted(led)
+        self._burn(led, vault)
+        self.assertEqual(
+            led.status()["burn_lock_unspent_unchecked_vaults"],
+            [vault["vault_id"]])
+        led = L.Ledger()
+        vault = self._chain_minted(led)
+        self._liquidate(led, vault)
+        self.assertEqual(
+            led.status()[
+                "liquidation_lock_unspent_unchecked_vaults"],
+            [vault["vault_id"]])
+
+    def test_cli_burn_and_liquidate_refuse_unverified_pre_network(self):
+        import json
+        import subprocess
+        import tempfile
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "ledger.json")
+
+            def run(*args):
+                return subprocess.run(
+                    [sys.executable,
+                     os.path.join(root, "prototype", "ledger.py"),
+                     "--ledger", state, "--now", str(NOW)]
+                    + list(args),
+                    capture_output=True, text=True, timeout=30)
+
+            mldsa_pub = os.path.join(tmp, "mldsa.pub")
+            with open(mldsa_pub, "w") as fh:
+                fh.write((b"\x02" * 1952).hex())
+            self.assertEqual(
+                run("pin-oracle", ORACLE_PUBKEY).returncode, 0)
+            proc = run("propose", "mSPY", "1000", str(BTC_CENTS),
+                       GENERATOR_PUBKEY, self.HP_PUBKEY, mldsa_pub)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            vault = json.loads(proc.stdout)
+            proc = run("lock", vault["vault_id"], TXID,
+                       str(vault["required_lock_sats"]), "1",
+                       "--unverified-offline")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Both exits refuse before reading signatures /
+            # attestations or touching the network: no
+            # chain-checked lock to re-check against.
+            proc = run("burn", vault["vault_id"], "00" * 32,
+                       "00" * 64, "nope.hex", mldsa_pub)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("chain-checked lock evidence",
+                          proc.stderr)
+            proc = run("liquidate", vault["vault_id"], "nope.json",
+                       "nope.json", ORACLE_PUBKEY)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("chain-checked lock evidence",
+                          proc.stderr)
+
+
+
+class TestBroadcastRefusedBeforePost(unittest.TestCase):
+    """A broadcast the ledger would refuse to book must not POST.
+
+    Until 2026-12-12 lock/release-broadcast checked only the
+    bound address (and, for the lock, the recorded refund) before
+    sending: release-broadcast on a MINTED vault posted the
+    cooperative spend -- collateral returned while the synthetic
+    was outstanding -- and only the booking was refused; a
+    second, different signed release and a re-run lock-broadcast
+    on a LOCKED vault likewise posted first. The CLI now runs
+    the same _require_*_broadcastable checks record_* runs,
+    before the POST (the seizure pattern).
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BLOCK = TestMintLockUnspentRecheck.BLOCK
+
+    def _chain_locked(self, led):
+        return TestMintLockUnspentRecheck._chain_locked(self, led)
+
+    def _release_evidence(self, vault, txid="cd" * 32):
+        nominal = L.release_sats(vault["locked_sats"])
+        return {"kind": "release", "txid": txid, "lock_txid": TXID,
+                "lock_vout_index": 1,
+                "vault_address": vault["vault_address"],
+                "user_address": OWNER_PAYOUT,
+                "locked_sats": vault["locked_sats"],
+                "expected_release_sats": nominal,
+                "paid_sats": nominal - 990,
+                "onchain_fee_sats": 990,
+                "miner_fee_sats": vault["locked_sats"] - nominal + 990,
+                "redeem_fee_sats": vault["locked_sats"] - nominal,
+                "signature_verified": True, "broadcast": False}
+
+    def _run_cli(self, led, args, validate_name, evidence,
+                 broadcast_name):
+        """Run one broadcast CLI command with the network faked;
+        returns (rc, post_count)."""
+        import contextlib
+        import io
+        import tempfile
+        posts = []
+        orig_validate = getattr(L._signet, validate_name)
+        orig_broadcast = getattr(L._signet, broadcast_name)
+        setattr(L._signet, validate_name,
+                lambda *a, **k: dict(evidence))
+
+        def fake_broadcast(*a, **k):
+            posts.append(True)
+            return dict(evidence, broadcast=True)
+        setattr(L._signet, broadcast_name, fake_broadcast)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "ledger.json")
+                led.save(path)
+                raw = os.path.join(tmp, "tx.hex")
+                with open(raw, "w") as fh:
+                    fh.write("00")
+                argv = (["--ledger", path, "--now", str(NOW)]
+                        + [raw if a == "RAW" else a for a in args])
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = L.main(argv)
+                reloaded = L.Ledger.load(path)
+            return rc, len(posts), reloaded
+        finally:
+            setattr(L._signet, validate_name, orig_validate)
+            setattr(L._signet, broadcast_name, orig_broadcast)
+
+    def test_release_broadcast_on_minted_vault_never_posts(self):
+        led = L.Ledger()
+        vault = self._chain_locked(led)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault, secret=1))
+        args = ["release-broadcast", vault["vault_id"],
+                OWNER_PAYOUT, "RAW"]
+        rc, posts, _ = self._run_cli(
+            led, args, "validate_raw_release_tx",
+            self._release_evidence(vault), "broadcast_release_tx")
+        self.assertEqual(rc, 1)
+        self.assertEqual(posts, 0)
+        # After the burn the same command posts exactly once and
+        # the broadcast is recorded.
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(1, digest)
+        led.burn(vault["vault_id"], user_pubkey, sig,
+                 (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                 mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                 mldsa_verifier=lambda *a: True)
+        rc, posts, reloaded = self._run_cli(
+            led, args, "validate_raw_release_tx",
+            self._release_evidence(vault), "broadcast_release_tx")
+        self.assertEqual(rc, 0)
+        self.assertEqual(posts, 1)
+        booked = reloaded.state["vaults"][vault["vault_id"]]
+        self.assertEqual(booked["release_broadcast"]["txid"],
+                         "cd" * 32)
+        # A second, different signed release is refused pre-POST.
+        rc, posts, _ = self._run_cli(
+            reloaded, args, "validate_raw_release_tx",
+            self._release_evidence(vault, txid="ef" * 32),
+            "broadcast_release_tx")
+        self.assertEqual(rc, 1)
+        self.assertEqual(posts, 0)
+
+    def test_lock_broadcast_rerun_on_locked_vault_never_posts(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        record_refund_for(led, vault)
+        evidence = {"txid": TXID, "vout_index": 1,
+                    "vault_address": vault["vault_address"],
+                    "locked_sats": vault["required_lock_sats"],
+                    "required_sats": vault["required_lock_sats"],
+                    "rbf_signaling": False, "broadcast": False}
+        args = ["lock-broadcast", vault["vault_id"],
+                vault["vault_address"], "RAW"]
+        rc, posts, reloaded = self._run_cli(
+            led, args, "validate_raw_lock_tx", evidence,
+            "broadcast_lock_tx")
+        self.assertEqual(rc, 0)
+        self.assertEqual(posts, 1)
+        # Confirm the lock, then re-run lock-broadcast: the
+        # second funding tx must be refused before the POST, not
+        # sent and then refused at booking.
+        led2 = reloaded
+        vault2 = led2.state["vaults"][vault["vault_id"]]
+        led2.lock_verified(vault["vault_id"], {
+            "txid": TXID, "locked_sats": vault["required_lock_sats"],
+            "confirmations": 1,
+            "vault_address": vault["vault_address"],
+            "vout_index": 1, "block_hash": "00" * 32,
+            "required_sats": vault["required_lock_sats"]}, NOW)
+        self.assertEqual(vault2["state"], "LOCKED")
+        rc, posts, _ = self._run_cli(
+            led2, args, "validate_raw_lock_tx", evidence,
+            "broadcast_lock_tx")
+        self.assertEqual(rc, 1)
+        self.assertEqual(posts, 0)
+
+
+class TestLedgerFileLock(unittest.TestCase):
+    """Concurrent CLI commands must not erase each other's writes.
+
+    Every command is load -> dispatch -> save and dispatch can sit
+    on a network fetch; without the lock the second save wins with
+    stale state (reproduced: funded 500 cents, stale save, 0).
+    """
+
+    def test_second_command_refused_while_lock_held(self):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.json")
+            with L._ledger_file_lock(path):
+                with self.assertRaises(L.LedgerError):
+                    with L._ledger_file_lock(path, blocking=False):
+                        pass
+            # Released: sequential CLI commands run and persist.
+            base = ["--ledger", path, "--now", str(NOW)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(L.main(base + ["fund", "500"]), 0)
+                self.assertEqual(L.main(base + ["status"]), 0)
+            self.assertEqual(
+                L.Ledger.load(path).state["insurance_fund_cents"], 500)
+
+    def test_save_leaves_no_tmp_and_round_trips(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.json")
+            led = L.Ledger()
+            led.fund_insurance(500, NOW)
+            led.save(path)
+            self.assertEqual(sorted(os.listdir(tmp)), ["ledger.json"])
+            self.assertEqual(
+                L.Ledger.load(path).state["insurance_fund_cents"], 500)
+
+
+if __name__ == "__main__":
+    unittest.main()

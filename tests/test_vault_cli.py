@@ -1,0 +1,361 @@
+"""Operator CLI tests: prototype/vault/src/bin/mirror-vault.rs.
+
+The binary is the missing WP5 operator surface (derive the vault
+address, sign the burn, sign the release). Integration tests run
+the real Rust binary (build: ``cd prototype && cargo build --bin
+mirror-vault``) and are skipped when it is absent, same pattern
+as test_mldsa.py. Fixed secret exponents 1 and 2 are public
+testnet-only vectors, never used with real value.
+"""
+
+import hashlib
+import os
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+import ledger  # noqa: E402
+import signet  # noqa: E402
+
+SK1 = "%064x" % 1
+SK2 = "%064x" % 2
+PK1 = ("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b"
+       "16f81798")
+PK2 = ("02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b"
+       "95c709ee5")
+VAULT_P2TR = "tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g"
+USER_ADDRESS = "tb1q34z3l6739aqqfeuqvcfhtha7hp7zw35pn7g4cj"  # mirror-user
+FUNDING_ADDRESS = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"  # SK1 P2WPKH
+UTXO_TXID = "22" * 32
+MAINNET_ADDRESS = ("bc1p2wsldez5mud2yam29q22wgfh9439spgduvct83k3pm50fc"
+                   "xa5dps59h4z5")  # BIP 341 wallet test vector
+LOCK_TXID = "11" * 32
+LOCKED_SATS = 37_895   # demo US$ 10 mint at Class A 180%
+RELEASE_SATS = 37_857  # lock minus the 10 bps redeem fee
+
+
+def _binary_or_none():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for profile in ("release", "debug"):
+        path = os.path.join(here, "..", "prototype", "target",
+                            profile, "mirror-vault")
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+@unittest.skipUnless(_binary_or_none(), "mirror-vault binary not built")
+class TestMirrorVaultCli(unittest.TestCase):
+    def run_cli(self, args, stdin):
+        return subprocess.run([_binary_or_none()] + args, input=stdin,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_pubkey_of_generator(self):
+        proc = self.run_cli(["pubkey"], SK1 + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        compressed, xonly, funding = proc.stdout.split()
+        self.assertEqual(compressed, PK1)
+        self.assertEqual(xonly, PK1[2:])
+        # BIP 173 example key, Signet hrp: faucet coins land here.
+        self.assertEqual(funding,
+                         "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+
+    def test_address_is_order_independent_and_signet(self):
+        outs = []
+        for stdin in (f"{PK1}\n{PK2}\n", f"{PK2}\n{PK1}\n"):
+            proc = self.run_cli(["address"], stdin)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            outs.append(proc.stdout.split())
+        self.assertEqual(outs[0], outs[1])
+        aggregate, output_key, p2tr, p2wsh = outs[0]
+        self.assertEqual(len(bytes.fromhex(aggregate)), 32)
+        self.assertNotEqual(aggregate, output_key)
+        self.assertEqual(p2tr, VAULT_P2TR)
+        self.assertTrue(p2wsh.startswith("tb1q"), p2wsh)
+        self.assertEqual(len(p2wsh), 62)
+
+    def test_address_refuses_identical_keys(self):
+        proc = self.run_cli(["address"], f"{PK1}\n{PK1}\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("distinct keys", proc.stderr)
+
+    def test_address_refuses_negated_key(self):
+        # -G: same x-coordinate as PK1, 03 prefix. One secret holds
+        # both shares; until 2026-12-12 this derived a vault (and
+        # P2WSH) address exactly like a real 2-of-2.
+        proc = self.run_cli(["address"], f"{PK1}\n03{PK1[2:]}\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("distinct keys", proc.stderr)
+
+    def test_burn_sign_verifies_under_ledger_rules(self):
+        vault_id = "ab" * 32
+        proc = self.run_cli(
+            ["burn-sign", vault_id, "mSPY", "1000", str(LOCKED_SATS)],
+            SK1 + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        signature, release = proc.stdout.split()
+        self.assertEqual(int(release), RELEASE_SATS)
+        message = (f"satoshi-mirror/burn/v1|{vault_id}|mSPY|1000|"
+                   f"{RELEASE_SATS}").encode()
+        self.assertTrue(ledger.bip340_verify(
+            bytes.fromhex(PK1[2:]), bytes.fromhex(signature),
+            hashlib.sha256(message).digest()))
+        # One cent more is a different authorisation.
+        other = message.replace(b"|1000|", b"|1001|")
+        self.assertFalse(ledger.bip340_verify(
+            bytes.fromhex(PK1[2:]), bytes.fromhex(signature),
+            hashlib.sha256(other).digest()))
+
+    def test_mint_sign_verifies_under_ledger_rules(self):
+        vault_id = "ab" * 32
+        proc = self.run_cli(
+            ["mint-sign", vault_id, "mSPY", "1000", str(LOCKED_SATS)],
+            SK1 + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (signature,) = proc.stdout.split()
+        vault = {"vault_id": vault_id, "asset": "mSPY",
+                 "minted_value_usd_cents": 1000,
+                 "required_lock_sats": LOCKED_SATS,
+                 "locked_sats": LOCKED_SATS}
+        self.assertTrue(ledger.bip340_verify(
+            bytes.fromhex(PK1[2:]), bytes.fromhex(signature),
+            hashlib.sha256(ledger.mint_message(vault)).digest()))
+        # Not a burn authorisation, and one satoshi is another mint.
+        self.assertFalse(ledger.bip340_verify(
+            bytes.fromhex(PK1[2:]), bytes.fromhex(signature),
+            hashlib.sha256(ledger.burn_message(vault)).digest()))
+        vault["required_lock_sats"] += 1
+        self.assertFalse(ledger.bip340_verify(
+            bytes.fromhex(PK1[2:]), bytes.fromhex(signature),
+            hashlib.sha256(ledger.mint_message(vault)).digest()))
+
+    def test_release_sign_passes_ledger_broadcast_validation(self):
+        # Keys in reverse order on purpose: the CLI sorts (BIP 327).
+        proc = self.run_cli(
+            ["release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+             USER_ADDRESS, "10"],
+            f"{SK2}\n{SK1}\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw_hex, txid, paid, fee = proc.stdout.split()
+        # P2WPKH user address: signed spend is 99 vB, fee 990 sats
+        # at 10 sat/vB (the 111 vB / 1,110 figure is a P2TR user).
+        self.assertEqual(int(paid), RELEASE_SATS - 990)
+        self.assertEqual(int(fee), 990)
+        evidence = signet.validate_raw_release_tx(
+            raw_hex, LOCK_TXID, 0, VAULT_P2TR, LOCKED_SATS,
+            USER_ADDRESS, RELEASE_SATS, 1_110,
+            schnorr_verifier=ledger.bip340_verify)
+        self.assertEqual(evidence["txid"], txid)
+        self.assertTrue(evidence["signature_verified"])
+
+    def test_refund_sign_passes_ledger_refund_validation(self):
+        import time
+        locktime = int(time.time()) + 7 * 86_400
+        proc = self.run_cli(
+            ["refund-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+             USER_ADDRESS, "10", str(locktime)],
+            f"{SK2}\n{SK1}\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw_hex, txid, paid, fee, echoed = proc.stdout.split()
+        # Full lock back (no redeem fee), 99 vB P2WPKH shape.
+        self.assertEqual(int(paid), LOCKED_SATS - 990)
+        self.assertEqual(int(fee), 990)
+        self.assertEqual(int(echoed), locktime)
+        evidence = signet.validate_raw_refund_tx(
+            raw_hex, LOCK_TXID, 0, VAULT_P2TR, LOCKED_SATS,
+            USER_ADDRESS, locktime, 1_110,
+            schnorr_verifier=ledger.bip340_verify)
+        self.assertEqual(evidence["txid"], txid)
+        self.assertTrue(evidence["signature_verified"])
+        # The same raw tx is not a cooperative release.
+        with self.assertRaises(signet.SignetError):
+            signet.validate_raw_release_tx(
+                raw_hex, LOCK_TXID, 0, VAULT_P2TR, LOCKED_SATS,
+                USER_ADDRESS, RELEASE_SATS, 1_110,
+                schnorr_verifier=ledger.bip340_verify)
+
+    def test_seizure_sign_passes_ledger_seizure_validation(self):
+        # Fixed output to the HP address, residual to the user:
+        # two P2WPKH outputs = 130 vB, fee 1,300 at 10 sat/vB.
+        proc = self.run_cli(
+            ["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS), "10",
+             USER_ADDRESS, f"{FUNDING_ADDRESS}:5000"],
+            f"{SK2}\n{SK1}\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw_hex, txid, seized, fee, residual = proc.stdout.split()
+        self.assertEqual(int(fee), 1_300)
+        self.assertEqual(int(seized), LOCKED_SATS - 1_300)
+        self.assertEqual(int(residual), LOCKED_SATS - 5_000 - 1_300)
+        evidence = signet.validate_raw_seizure_tx(
+            raw_hex, LOCK_TXID, 0, VAULT_P2TR, LOCKED_SATS,
+            schnorr_verifier=ledger.bip340_verify)
+        self.assertEqual(evidence["txid"], txid)
+        self.assertTrue(evidence["signature_verified"])
+        self.assertEqual(evidence["outputs"], [
+            {"address": FUNDING_ADDRESS, "sats": 5_000},
+            {"address": USER_ADDRESS,
+             "sats": LOCKED_SATS - 6_300}])
+        # Paying the vault itself, a mainnet residual, and a
+        # dust fixed output are all refused before signing.
+        for args in (
+                ["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+                 "10", VAULT_P2TR],
+                ["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+                 "10", MAINNET_ADDRESS],
+                ["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+                 "10", USER_ADDRESS, f"{FUNDING_ADDRESS}:100"]):
+            proc = self.run_cli(args, f"{SK1}\n{SK2}\n")
+            self.assertNotEqual(proc.returncode, 0, args)
+
+    def test_refund_record_cli_gates_funding(self):
+        # End to end operator order: lock-sign (txid known
+        # pre-broadcast) -> refund-sign over that UTXO ->
+        # refund-record -> only then may the lock broadcast.
+        # Before the refund is recorded, lock-broadcast is
+        # refused locally, before any network call. The refund
+        # pays the owner's own P2WPKH (FUNDING_ADDRESS is SK1's),
+        # the bound payout the ledger checks.
+        import json
+        import tempfile
+        import time
+        now = int(time.time())
+        locktime = now + 7 * 86_400
+        proc = self.run_cli(
+            ["lock-sign", UTXO_TXID, "1", "102000", VAULT_P2TR,
+             str(LOCKED_SATS), "10"], SK1 + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lock_hex, lock_txid = proc.stdout.split()[:2]
+        lock_ev = signet.validate_raw_lock_tx(
+            lock_hex, VAULT_P2TR, LOCKED_SATS)
+        self.assertEqual(lock_ev["txid"], lock_txid)
+        proc = self.run_cli(
+            ["refund-sign", lock_txid, str(lock_ev["vout_index"]),
+             str(LOCKED_SATS), FUNDING_ADDRESS, "10", str(locktime)],
+            f"{SK2}\n{SK1}\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        refund_hex = proc.stdout.split()[0]
+        ledger_py = os.path.join(os.path.dirname(__file__), "..",
+                                 "prototype", "ledger.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "ledger.json")
+            files = {}
+            for name, content in (("lock-tx.hex", lock_hex),
+                                  ("refund-tx.hex", refund_hex),
+                                  ("mldsa.pub",
+                                   (b"\x02" * 1952).hex())):
+                files[name] = os.path.join(tmp, name)
+                with open(files[name], "w") as fh:
+                    fh.write(content + "\n")
+
+            def run_ledger(args):
+                return subprocess.run(
+                    [sys.executable, ledger_py, "--ledger", state,
+                     "--now", str(now)] + args,
+                    capture_output=True, text=True, timeout=30)
+
+            proc = run_ledger(["propose", "mSPY", "1000", "4750000",
+                               PK1, PK2, files["mldsa.pub"]])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            vault_id = json.loads(proc.stdout)["vault_id"]
+            # No refund recorded: broadcast refused pre-network.
+            proc = run_ledger(["lock-broadcast", vault_id, VAULT_P2TR,
+                               files["lock-tx.hex"]])
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn("refund", proc.stderr)
+            proc = run_ledger(
+                ["refund-record", vault_id, lock_txid,
+                 str(lock_ev["vout_index"]), str(LOCKED_SATS),
+                 FUNDING_ADDRESS, str(locktime),
+                 files["refund-tx.hex"]])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            recorded = json.loads(proc.stdout)["refund_evidence"]
+            self.assertEqual(recorded["lock_txid"], lock_txid)
+            self.assertEqual(recorded["locktime_unix"], locktime)
+            self.assertTrue(recorded["signature_verified"])
+            proc = run_ledger(["status"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["no_refund_vaults"],
+                             [])
+
+    def test_refund_sign_refuses_near_or_past_locktime(self):
+        import time
+        for locktime in (int(time.time()) + 3600, 1_700_000_000):
+            proc = self.run_cli(
+                ["refund-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+                 USER_ADDRESS, "10", str(locktime)],
+                f"{SK1}\n{SK2}\n")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("cooperative release", proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+    def test_release_sign_refuses_mainnet_address(self):
+        proc = self.run_cli(
+            ["release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+             MAINNET_ADDRESS, "10"],
+            f"{SK1}\n{SK2}\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a Signet address", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+    def test_lock_sign_passes_ledger_broadcast_validation(self):
+        # One Babylon-sized faucet UTXO funds the demo lock.
+        proc = self.run_cli(
+            ["lock-sign", UTXO_TXID, "1", "102000", VAULT_P2TR,
+             str(LOCKED_SATS), "10"], SK1 + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw_hex, txid, change, fee = proc.stdout.split()
+        # 153 vB signed shape at 10 sat/vB; change returns to the
+        # funding address, nothing silently donated to miners.
+        self.assertEqual((int(change), int(fee)), (62_575, 1_530))
+        self.assertEqual(int(change) + LOCKED_SATS + int(fee), 102_000)
+        evidence = signet.validate_raw_lock_tx(
+            raw_hex, VAULT_P2TR, LOCKED_SATS)
+        self.assertEqual(evidence["txid"], txid)
+        self.assertEqual(evidence["vout_index"], 0)
+        self.assertEqual(evidence["change_sats"], 62_575)
+        self.assertFalse(evidence["rbf_signaling"])
+
+    def test_lock_sign_fee_scales_with_rate(self):
+        proc = self.run_cli(
+            ["lock-sign", UTXO_TXID, "0", "102000", VAULT_P2TR,
+             str(LOCKED_SATS), "1"], SK1 + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        _, _, change, fee = proc.stdout.split()
+        self.assertEqual((int(change), int(fee)), (63_952, 153))
+
+    def test_lock_sign_refuses_insufficient_utxo(self):
+        proc = self.run_cli(
+            ["lock-sign", UTXO_TXID, "0", str(LOCKED_SATS), VAULT_P2TR,
+             str(LOCKED_SATS), "10"], SK1 + "\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot fund", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+    def test_lock_sign_refuses_dust_change(self):
+        # Exactly lock + fee + 100 sats of change: dust, refused
+        # rather than donated to miners without telling anyone.
+        proc = self.run_cli(
+            ["lock-sign", UTXO_TXID, "0", str(LOCKED_SATS + 1_530 + 100),
+             VAULT_P2TR, str(LOCKED_SATS), "10"], SK1 + "\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("dust", proc.stderr)
+
+    def test_lock_sign_refuses_mainnet_vault(self):
+        proc = self.run_cli(
+            ["lock-sign", UTXO_TXID, "0", "102000", MAINNET_ADDRESS,
+             str(LOCKED_SATS), "10"], SK1 + "\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a Signet address", proc.stderr)
+
+    def test_lock_sign_refuses_lock_to_self(self):
+        proc = self.run_cli(
+            ["lock-sign", UTXO_TXID, "0", "102000", FUNDING_ADDRESS,
+             str(LOCKED_SATS), "10"], SK1 + "\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("lock to self", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

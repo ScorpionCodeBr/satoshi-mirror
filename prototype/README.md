@@ -12,19 +12,36 @@ reproduce it within 1 satoshi.
 |---|---|
 | `Cargo.toml` | Workspace (resolver 2) |
 | `vault/` | `mirror-vault` crate: terms + MuSig2 funding |
-| `vault/src/terms.rs` | `VaultTerms` — integer-satoshi mint math (WP2 step 1) |
+| `vault/src/terms.rs` | `VaultTerms` — integer-satoshi mint math (WP2 step 1) + canonical `derive_vault_id` (domain-separated, every term + owner key + 16-byte nonce bound; byte-identical to `ledger.py`, golden-vector pinned in both languages) |
 | `vault/src/musig.rs` | MuSig2 key aggregation for the Taproot 2-of-2 key (WP2 step 2, first slice) |
 | `vault/src/taproot.rs` | BIP 341 output-key tweak + bech32m P2TR funding address (WP2 step 2, second slice) |
+| `vault/src/release.rs` | Taproot key-path release spend: build the release transaction, BIP 341 sighash, two-party MuSig2 signing under the tweaked aggregate, witness attach (WP2 step 3); plus the timelocked refund builder (research/sota-dlc.md R3): full lock back, no redeem fee, timestamp locktime + sequence 0xFFFFFFFE, pre-signed before the lock broadcasts so a stalled operator cannot brick the 2-of-2 vault |
+| `vault/src/p2wsh.rs` | P2WSH 2-of-2 ECDSA multisig vault variant (WP2b): witness script, bech32 funding address, BIP 143 sighash (computed two ways), ECDSA signing/verification, release spend (WP2b) |
+| `vault/src/oracle.rs` | Single-oracle price attestation (WP3, first slice): canonical JSON payload, BIP 340 Schnorr over its SHA-256, freshness + dispersion gates, 1% corroboration check; threshold-ready for the Phase 2 FROST set |
+| `vault/src/pqc.rs` | ML-DSA-65 hybrid mint/burn authorisation (WP2 step 4): keypair from a 32-byte seed, canonical mint/burn authorisation messages bound to the vault terms, sign/verify, pinned against a Wycheproof test vector |
 | `vault/src/lib.rs` | Crate root |
+| `ledger.py` | Phase 1 CLI + local ledger (WP4): lifecycle state machine PROPOSED -> LOCKED -> MINTED -> BURNED -> RELEASED (+ LIQUIDATED / DEFAULTED), pure-Python BIP 340 verification of oracle attestations before mint/liquidate, insurance-fund draw/haircut accounting, `lock-chain` chain-checked lock and `release-chain` chain-checked release via `signet.py`. Accounting only — never holds BTC; `release-broadcast` sends the pre-signed Signet release after local validation (see `signet.py`); mint and burn both require both hybrid halves verified (Schnorr in Python, ML-DSA-65 via `mldsa.py` -> Rust `mirror-mldsa` binary, fail-closed; the mint half was wired 2026-12-11 — before that an attestation alone minted) and the Schnorr signer must be the owner recorded at `propose`; duplicate vault ids are refused, never overwritten; a vault address already known to the ledger is refused at `propose` (fresh address per lock, enforced not just documented); funding is gated on a recorded pre-signed timelocked refund (`refund-record` before `lock-broadcast`/`lock-chain`, checked pre-POST; mint refuses a refund locktime less than 6h ahead at issuance) |
+| `oracle_fetch.py` | Live official-close fetch + signing (WP3, second slice): Nasdaq historical-quote API corroborated against Yahoo Finance's unadjusted close for the identical session (Nasdaq print attested as-is, spread published as `confidence_bps`, nothing emitted on >1% disagreement or a missing session; Finnhub needs a key; Stooq is bot-walled/timing out), 16:00 ET observed-at (never fetch time), pure-Python BIP 340 signing pinned against test vector 0, verified through the ledger before emitting; oracle test key outside the repo, mode 0600. `oracle_fetch.py BTCUSD` emits the collateral leg: signed 5-minute TWAP from completed 1-minute candles of two public spot venues (Kraken VWAP + Coinbase closes, same window; mean attested, spread published as `confidence_bps`, nothing emitted on >1% disagreement), required by `ledger.py mint` to re-price the locked sats (refused at or below the inclusive 150% liquidation line, exact comparison) |
+| `signet.py` | Signet lock/release verification + lock/release broadcast (WP4, slices 2a/2c/2d/2e/2f): checks both txs through the public mempool.space Signet API while the shared node is unsynced — confirmations derived from the tip, exactly one vault UTXO (split locks refused, not summed), value + script type (`v1_p2tr`/`v0_p2wsh`) checked; the release must spend that UTXO 1-in/1-out, pay the user, and decompose exactly (paid + capped on-chain fee = nominal release, redeem/miner fee split recorded), mainnet addresses refused; broadcast validates the raw signed Taproot release locally first; `validate_raw_refund_tx` applies the same offline checks to the pre-signed refund (full lock, exact agreed locktime, sequence 0xFFFFFFFE) (shape, lock UTXO, user script, fee decomposition, BIP 341 sighash signature check) and POSTs only to a Signet API base. Fetched evidence must also carry a Merkle inclusion proof folded locally to the block header root (proof-of-lock, slice 2f) and a raw-content binding: the raw transaction is fetched, parsed locally, its txid recomputed, and every JSON field the verifiers consume must match the bytes -- the Merkle proof alone binds only the txid, so fabricated JSON under a genuine confirmed txid could otherwise book as a lock that never paid the vault; which header is in the best chain, confirmation status and tip remain API-trusted and the evidence records its source |
+| `vault/src/bin/mirror-vault.rs` | Operator CLI (WP4/WP5): `pubkey` (compressed + x-only + Signet P2WPKH funding address) / `address` (aggregate + Taproot output key + Signet P2TR/P2WSH vault addresses) / `lock-sign` (1-input P2WPKH funding tx to the vault, BIP 143, change to the funding address, dust/insufficient UTXO refused) / `mint-sign` + `burn-sign` (Schnorr halves over the ledger's canonical mint/burn messages) / `release-sign` (two-party MuSig2 release tx, self-verified) / `refund-sign` (timelocked refund of the full lock, locktime at least 6h ahead, self-verified). Secrets on stdin only, fresh /dev/urandom nonce seeds per invocation, mainnet user address refused; never broadcasts — the ledger's `lock-broadcast` / `release-broadcast` re-validate before sending |
+| `RUNBOOK.md` | WP7 operator runbook: prerequisites, fresh keys per vault, the full mSPY/mAAPL mint/burn sequence with expected amounts, WP6 demo, known limitations, Phase 2 handover; pre-acceptance (txid table TBD until faucet coins arrive), every command drift-checked by `tests/test_runbook.py` |
+| `wp6_shock_demo.py` | WP6 simultaneous-shock demo: US$ 10,000 mSPY at 200%, fund at the 5% target, BTC −50% + mSPY +10% → CR 90.91%, fund draw + recorded haircut, DEFAULTED; prints ledger status before/after (test keys, crafted attestations, no Signet) |
 
-Not built yet (next slices): the lock transaction, the ML-DSA-65
-hybrid authorisation half, the single-oracle attestation service
-(WP3), and the Python CLI + local ledger (WP4).
+WP3 is complete (live Nasdaq closes fetched, signed, and verified
+11 Dec 2026: 10 Dec mSPY US$ 703.50, mAAPL US$ 341.43). Lock broadcast is built (WP4 slice 2e, `lock-broadcast [--dry-run]` — local funding-tx validation, Signet API only, ledger stays PROPOSED until `lock-chain` confirms the same txid). Release
+broadcast is built (WP4 slice 2d, `release-broadcast [--dry-run]`
+— local raw-tx validation incl. BIP 341 signature check, Signet
+API only, ledger stays BURNED until `release-chain` confirms the
+same txid; ML-DSA-65 verification wiring is built,
+WP4 slice 2b — `mldsa.py` + `vault/src/bin/mirror-mldsa.rs`; the
+lock-confirmation check via the public Signet API
+is built, `signet.py`, verified against the live tip 334,714 and a
+real P2TR output in that block on 11 Dec 2026). Broadcast of the lock/release transactions is still gated on faucet coins (see below).
 
 ## Run
 
 ```bash
-cargo test            # 15 tests, all passing
+cargo test            # 59 tests, all passing
 cargo clippy --all-targets
 cargo fmt --check
 ```
@@ -74,6 +91,132 @@ cd .. && python3 simulate.py && python3 -m unittest discover -s tests
   with each other and with the BIP 341 vector. `funding_address`
   returns a bech32m P2TR address — `tb1p…` on Signet (62 chars),
   same witness program on every network, only the hrp changes.
+- **Release spend: the MuSig2 context is Taproot-tweaked, not the raw aggregate.**
+  `release::tweaked_key_agg_ctx` applies the TapTweak as an x-only tweak
+  (`KeyAggContext::with_tweak(tweak, true)`), so the signing context's
+  aggregate *is* the Taproot output key — the tests pin it equal to
+  `taproot::taproot_output_key` — and the crate adjusts each signer's
+  secret share for the tweak internally. The resulting Schnorr signature
+  verifies against the output key and fails against the untweaked
+  aggregate, so the tweak binds the spend to the vault output.
+- **The release fee is measured on the signed shape.** A 1-in/1-out
+  P2TR key-path spend is 111 vB (94 vB unsigned — the witness is
+  attached after signing), so the demo release at 10 sat/vB pays
+  1,110 sats on top of the 10 bps redeem fee: 37,895 locked →
+  37,857 after the redeem fee → **36,747 to the user**. The
+  canonical US$ 10,000 release is 37,856,842 − 1,110 = **37,855,732 sats**.
+  The fee is computed from the real vsize with a 64-byte placeholder
+  witness; a fee that would consume the release is rejected.
+- **The sighash binds the release.** `release::release_sighash` is the
+  BIP 341 key-spend sighash over the vault prevout and the release
+  outputs; the tests pin that changing the output by 1 satoshi changes
+  the sighash and invalidates the signature.
+- **P2WSH variant (WP2b): SegWit v0 has no Schnorr.** `OP_CHECKSIG`
+  in a P2WSH witness script verifies ECDSA only — a 64-byte MuSig2
+  Schnorr signature would fail consensus, because BIP 340 Schnorr is
+  valid only in Taproot (v1) contexts. So the P2WSH vault is a plain
+  2-of-2 ECDSA multisig, `OP_2 <pk1> <pk2> OP_2 OP_CHECKMULTISIG`
+  (71-byte witness script, keys BIP 67 sorted), not a MuSig2 vault.
+  The lock math is identical — the same 37,895 sats for the US$ 10
+  demo mint — and the address hides both keys: the scriptPubKey is
+  `OP_0 ‖ sha256(script)` and the tests pin that neither key appears
+  in it, while the Taproot scriptPubKey embeds its output key
+  directly. The BIP 143 sighash is computed two ways (the `bitcoin`
+  crate and a manual implementation) and the tests require them to
+  agree. Measured cost of the switch, at 10 sat/vB:
+
+  | | Taproot vault | P2WSH vault | Difference |
+  |---|---|---|---|
+  | Signed release size | 111 vB | 149–150 vB | +38–39 vB |
+  | On-chain fee | 1,110 sats | 1,500 sats | +390 sats |
+  | Demo release to user | 36,747 sats | 36,357 sats | −390 sats |
+  | Canonical release to user | 37,855,732 sats | 37,855,342 sats | −390 sats |
+
+  The fee is measured at the 72-byte DER ceiling (real low-S
+  signatures are 70–72 bytes), so the charged fee never
+  underestimates the real one; the signed spend is 149–150 vB. The
+  witness is `[dummy, sig1, sig2, script]` — the dummy is the empty
+  item `OP_CHECKMULTISIG` pops by mistake. The remaining hole is
+  stated plainly: at spend time the keys appear in the mempool, so
+  hiding buys time, not immunity — the delay-plus-clawback path
+  (`research/sota-quantum-custody.md` R2) is the answer to that race,
+  not this variant. The P2WSH variant is built and verified offline;
+  its on-Signet funding/release is gated on the same faucet coins as
+  the Taproot vault, and making it the default vault is the project owner's
+  decision (R1 in the same memo), not taken here.
+- **ML-DSA-65 hybrid authorisation (WP2 step 4): the RustCrypto
+  `ml-dsa` 0.1.3 crate is the implementation, pinned against an
+  independent standard vector set.** The crate was already declared
+  as a dependency (which is why earlier runs reported an
+  unused-dependency warning) and is now used: `PqcKeypair` wraps
+  `SigningKey<MlDsa65>`, built from a 32-byte seed by FIPS 204
+  Algorithm 6 keygen — the seed is the whole portable secret, so the
+  CLI stores 32 bytes and rebuilds the keypair from them. Keygen and
+  deterministic signing reproduce the Wycheproof vector exactly
+  (`mldsa_65_sign_seed_test.json`, group 0, tcId 1, fetched
+  2026-12-11: seed `2a`×32 → public key `f5408337…` → signature
+  `69da5aec…` over `"Hello world"`, empty context). FIPS 204 sizes
+  are pinned in tests: public key 1,952 bytes, signature 3,309
+  bytes. The signed message is the SHA-256 digest of a canonical
+  encoding of the vault terms (domain separator + vault id + asset
+  length + asset + minted value + collateral ratio + BTC price +
+  lock + created time), so one signature binds every term field —
+  the tests pin that changing any single field (asset, value, ratio,
+  price, timestamp) invalidates the signature, and that a mint
+  signature is not a burn authorisation. The burn message binds the
+  vault id and the release amount; it deliberately does not bind the
+  release destination, which is bound by the Schnorr signature over
+  the BIP 341 sighash of the release transaction (`release.rs`).
+  Signing is deterministic (empty context), so the same key and
+  message always give the same signature — reproducible and
+  auditable. Invalid encodings are rejected at decode (all-0xFF
+  fails on out-of-range coefficients, all-zero on a malformed hint).
+  Two honest limits, stated in the module docs: the `signature`
+  traits come through `ml_dsa::signature` (the `signature` crate is
+  not a direct dependency), and the ML-DSA-65 half is generated and
+  verified off-chain in Phase 1 — no L1 spend can verify it until
+  Bitcoin adopts a post-quantum signature opcode; the rollup
+  verifies it in Phase 2. The demo mint authorises end to end:
+  US$ 10 mSPY, 37,895 sats locked, 37,857 released, mint and burn
+  signatures both verify.
+
+- **Oracle attestation (WP3, first slice): the format is
+  threshold-ready, and the oracle does not decide liquidations.**
+  `oracle.rs` signs a canonical JSON payload (keys sorted, no
+  whitespace, integer USD cents, schema string inside the payload
+  as domain separator) with a plain BIP 340 Schnorr signature over
+  its SHA-256. A Phase 2 FROST threshold signature is
+  indistinguishable from a single signer's BIP 340 signature, so
+  the verifier does not change when the 7-of-11 set replaces the
+  single signer — only the pinned public key does
+  (`research/sota-oracles.md` section 1.1). Two corrections from
+  that memo are in the format now, not later: bounded staleness
+  (R3 — `observed_at`/`expires_at` in the payload, signer and
+  verifier both reject stale/expired/future-dated prices; max age
+  is kind-aware since 2026-12-11, `default_max_age_secs` in both
+  `oracle.rs` and `ledger.py`: official close 96h so a Friday
+  close survives the weekend, TWAP window + 300s grace, and
+  BTCUSD official-close refused — the 24/7 collateral leg must be
+  a live TWAP) and published dispersion
+  (R4 — `confidence_bps`, where 0 means unknown for a single
+  source and fails any verifier policy that sets a dispersion
+  cap). The kind of price (official close vs TWAP, with its
+  window) is inside the signed payload, per ORACLE_SPEC.md
+  section 4. One premise of PHASE1_PLAN.md WP3 was questioned and
+  corrected: the service does **not** refuse prices that would
+  liquidate a position — that would give the price source a veto
+  over truthful prices in a crash; liquidation is the ledger's
+  decision on a verified attestation. Verification is pinned
+  against the independent BIP 340 test vector 0, not only against
+  signatures this module produced. Library finding: `secp256k1`
+  0.31 without its `rand` feature has no `sign_schnorr` — signing
+  is `sign_schnorr_with_aux_rand` over a byte slice, so the caller
+  owns the BIP 340 aux randomness, as with the MuSig2 nonce seeds
+  in `release.rs`. The live fetch of SPY/AAPL closes (WP3 second
+  slice, `oracle_fetch.py`) is built and emitted its first live
+  attestations on 11 Dec 2026 (10 Dec closes: mSPY US$ 703.50,
+  mAAPL US$ 341.43); the Rust tests attest the 8 Dec 2026 SPY
+  close (US$ 724.36) from ASSET_REGISTRY.md.
 
 ## Signet wallets (WP1)
 
@@ -86,7 +229,7 @@ SFD's so each project's test coins stay accounted separately:
 | `mirror-hp` | `tb1qfcd449mq4jzglm9ess9ykqjhua4f7npzrymrmd` | 0 (unfunded) |
 
 Faucet status (2026-12-10): signetfaucet.com's Turnstile captcha
-still blocks the form, and Álesson was already asked for the coins
+still blocks the form, and the project owner was already asked for the coins
 by the BTCDOWN loop — no new ask sent. The US$ 10 demo mints need
 37,895 sats each (4 requests at the 10,000-sat maximum rate, or 1
 Babylon Discord request of 102,000 sats).

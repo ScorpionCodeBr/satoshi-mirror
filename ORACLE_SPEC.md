@@ -27,9 +27,37 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
 - **A source more than 1% from the median is discarded** for that
   round. If fewer than 2 sources remain, the round is skipped and the
   last good TWAP is used, with the circuit breaker (§5) watching.
+- **US equities (Phase 1: mSPY, mAAPL):** the Nasdaq official
+  close corroborated against Yahoo Finance's unadjusted close
+  for the identical session (implemented 12 Dec 2026; live
+  agreement to the cent on the 11 Dec closes). The Nasdaq
+  print is attested as-is -- an official close has one
+  definition, and a vendor mean would be a price neither
+  published -- with the spread in `confidence_bps`; >1%
+  disagreement or a missing session skips the round. Honest
+  limit: both vendors report the same primary-exchange
+  auction / consolidated tape, so this is independence of
+  vendor path, not yet of price formation; the listing
+  diversity review must still find a genuinely independent
+  second source before Phase 2.
+  The consumer enforces this provenance too (implemented
+  12 Dec 2026): mint and liquidation refuse any attestation
+  whose (kind, source) is not exactly the Phase 1 two-source
+  path above (`official_close`/`nasdaq-yahoo` for equities,
+  `twap`/`kraken-coinbase` for BTC/USD), so a single-vendor
+  print claiming a tight `confidence_bps`, or an equity TWAP
+  no Phase 1 feed produces, cannot price supply or a seizure.
+  A compromised signer can still lie in the slug; the check
+  makes the provenance claim explicit, recorded, and auditable
+  (`status` flags pre-guard records as `wrong_source_vaults`).
 - **BTC/USD** (the collateral leg of every price): median of Binance,
   Coinbase, Kraken, Bitstamp spot. Strongest diversity requirement —
-  a corrupted BTC/USD feed corrupts every asset at once.
+  a corrupted BTC/USD feed corrupts every asset at once. Phase 1
+  implements two of the four venues (Kraken VWAP TWAP + Coinbase
+  close TWAP over the same window, mean attested, spread published
+  as `confidence_bps`); with two sources there is no median to
+  discard an outlier against, so disagreement over 1% skips the
+  round entirely rather than attesting either venue.
 
 ## 3. TWAPs
 
@@ -55,6 +83,45 @@ Rule (borrowed from Satoshi Forex DEX): **the fix fixes the amount
 owed; a live quote moves the money.** A settlement written against a
 fix is unambiguous; execution between fixes uses the live TWAP.
 
+Freshness is kind-aware (implemented in the Phase 1 prototype,
+2026-12-11; a flat max age cannot serve both kinds): a TWAP
+attestation is usable for its window plus 5 minutes of delivery
+grace (1-minute TWAP: 6 minutes from window end), while an
+official close is usable for 96 hours — a Friday close is ~65.5h
+old at Monday's open and 96h old at Tuesday's close after a Monday
+holiday, and the signer's expiry is the same 96h so policy and
+expiry agree. A holiday stretch longer than 96h fails both:
+minting waits for a live quote. BTC/USD has no official close
+(24/7 market), so the collateral leg is TWAP-only and an
+official-close BTC/USD attestation is refused outright. The TWAP
+window itself is capped at the §3 maximum, 300 seconds, in both
+the signer and the verifier (2026-12-12): because the usable age
+is window plus grace, an uncapped window would stretch the
+freshness budget with it — a 30-day "TWAP" would make a month-old
+average usable for a month. The kind-aware budget is also the
+widest a caller may ask for (2026-12-12): an explicit max-age
+policy may tighten it, never widen it, in both the Python ledger
+and the Rust signer/verifier — before that, a caller passing the
+equity leg's 96h budget verified a days-old BTC TWAP as fresh,
+because a long signer-chosen expiry does not bound age.
+Acceptance is also monotonic per asset (implemented 2026-12-12):
+freshness is a window, not an ordering, so mint and liquidation
+refuse any print older than one the ledger already accepted for
+that asset. Without this, a vault minted on the current close
+could be liquidated on an older, higher close still inside its
+96h window (or shielded by an older, lower one) -- a favourable
+signed print selected from the past. Equal timestamps stay legal
+(one close can mint several vaults; a liquidation may mark to
+the mint close), and `status` flags pre-guard records as
+`replayed_attestation_vaults`. The guard is per-ledger: it cannot
+know about a newer print no transition has presented yet, which
+is why the Phase 2 format needs a round/sequence identifier the
+consumer can compare against the published round, not only
+against its own history. Phase 1
+compromise, stated plainly: with no TWAP feed yet, the close is
+also the execution price; Phase 2 execution uses the TWAP above
+and the fix returns to settlement only.
+
 ## 5. Circuit breaker
 
 Minting and trading for an asset halt automatically if any of these
@@ -65,6 +132,15 @@ holds:
 - Oracle disagreement exceeds **1%** (spread between the highest and
   lowest accepted oracle reports).
 - A settlement fix is missing or delayed beyond its publication window.
+
+Implemented in the Phase 1 prototype (2026-12-12): the 1%
+disagreement halt is enforced at the consumer, not only by the
+producer emitting nothing -- mint and liquidation refuse any
+attestation (either leg) whose published `confidence_bps` is
+unknown (0) or over 100 bps, and the cap may be tightened by
+policy but never widened past 1%. Publishing dispersion the
+consumer ignores would trust the price precisely when the
+oracle flags it untrustworthy.
 
 **Redemption never halts for a circuit breaker alone:** a holder can
 always exit at the last good TWAP, minus the redeem fee. Halting mint

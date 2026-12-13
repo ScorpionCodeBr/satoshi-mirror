@@ -168,8 +168,782 @@
   finding: `bitcoin` 0.32 pins `secp256k1` 0.29 while `musig2` 0.4
   wraps 0.31, so the boundary conversion goes through the 32-byte
   x-only serialization. The vault can now derive its funding
-  address (`tb1p…` on Signet) from the MuSig2 aggregate. Next:
-  the lock transaction — still gated on faucet coins.
+  address (`tb1p…` on Signet) from the MuSig2 aggregate.
+- Release spend DONE 10 Dec 2026 (`prototype/vault/src/release.rs`,
+  7 new Rust tests, 22 total, clippy + fmt clean): the 1-in/1-out
+  Taproot key-path spend of the vault UTXO is built and signed
+  offline — output = lock − 10 bps redeem fee − on-chain fee
+  measured from the real 111 vB signed shape (demo 37,895 locked →
+  **36,747 sats** to the user at 10 sat/vB; canonical 37,894,737 →
+  **37,855,732 sats**); the two-party MuSig2 session signs the
+  BIP 341 key-spend sighash under the TapTweak-applied aggregate,
+  and the signature verifies against the Taproot output key but
+  not the untweaked aggregate; the sighash binds the output (a
+  1-satoshi change invalidates the signature). The lock
+  transaction's *broadcast* is still gated on faucet coins, but
+  the spend path is fully built, signed, and verified offline.
+- P2WSH vault variant DONE 11 Dec 2026 (`prototype/vault/src/p2wsh.rs`,
+  7 new Rust tests, 29 total, clippy + fmt clean) — the WP2b answer
+  to the §5.1 backing gap, built and verified offline; on-Signet
+  funding/release still gated on the same faucet coins. Key finding:
+  SegWit v0 has no Schnorr, so the variant is a plain 2-of-2 ECDSA
+  multisig (`OP_2 <pk1> <pk2> OP_2 OP_CHECKMULTISIG`, 71-byte witness
+  script, keys BIP 67 sorted), not a MuSig2 vault — a MuSig2 Schnorr
+  signature would fail consensus in a P2WSH script. The `tb1q…`
+  funding address commits only to `sha256(script)` and the tests pin
+  that neither key appears in the scriptPubKey, while the Taproot
+  scriptPubKey embeds its output key directly. The BIP 143 sighash
+  is computed two ways (the `bitcoin` crate and a manual
+  implementation) and the tests require them to agree; each ECDSA
+  signature verifies against its own party's key and no other.
+  Measured cost of the switch at 10 sat/vB: the signed release is
+  149–150 vB (fee measured at the 72-byte DER ceiling) vs the Taproot
+  111 vB, so the demo release is 36,357 sats to the user instead of
+  36,747 (−390 sats) and the canonical release 37,855,342 instead of
+  37,855,732. Honest limit stated in the docs: at spend time the keys
+  appear in the mempool, so hiding buys time, not immunity — the
+  delay-plus-clawback path is the answer to that race, not this
+  variant. Making P2WSH the default vault is the project owner's decision and
+  is not taken here.
+  ML-DSA-65 half DONE 2026-12-11 (this run, local only):
+  `prototype/vault/src/pqc.rs`, 10 new Rust tests, 39 total — the
+  hybrid authorisation half of WP2 step 4, built on the RustCrypto
+  `ml-dsa` 0.1.3 crate (FIPS 204 ML-DSA-65: 32-byte seed, 1,952-byte
+  public key, 3,309-byte signature). Keygen and deterministic signing
+  reproduce the independent Wycheproof vector exactly (seed `2a`×32,
+  message "Hello world", tcId 1) — the implementation is pinned
+  against a standard vector set, not just against itself. The signed
+  message is the SHA-256 digest of a canonical encoding of the vault
+  terms (domain + vault id + asset + minted value + collateral ratio
+  + BTC price + lock + created time), so a signature binds every term
+  field: changing any one field invalidates it, and a mint signature
+  is not a burn authorisation (the burn message binds vault id +
+  release amount; the release destination is bound by the Schnorr
+  signature over the BIP 341 sighash, not by this message). The
+  keypair is fully determined by its 32-byte seed, so the CLI stores
+  the seed and rebuilds the keypair from it. Invalid signature
+  encodings are rejected at decode (all-0xFF out-of-range
+  coefficients, all-zero malformed hint). Honest limit stated in the
+  docs: the ML-DSA-65 half is generated and verified off-chain in
+  Phase 1 — no L1 spend can verify it until Bitcoin adopts a
+  post-quantum signature opcode.
+  WP3 first slice DONE 2026-12-11 (this run, local only):
+  `prototype/vault/src/oracle.rs`, 9 new Rust tests, 48 total —
+  the single-oracle attestation format, signing, and verification.
+  Canonical JSON (keys sorted, no whitespace, integer USD cents,
+  schema string as domain separator) signed with plain BIP 340
+  Schnorr over its SHA-256, so the format is threshold-ready: a
+  Phase 2 FROST signature verifies through the same code, only
+  the pinned key changes. Bounded staleness and published
+  dispersion (research/sota-oracles.md R3/R4) are in the payload
+  now: observed/expires timestamps with signer- and
+  verifier-side freshness gates, and `confidence_bps` where 0 =
+  unknown (single source) fails any capped-dispersion policy.
+  Premise corrected: the oracle does not refuse prices that would
+  liquidate a position (that veto belongs to no price source);
+  liquidation is the ledger's decision on a verified attestation.
+  Verification pinned against BIP 340 test vector 0. The 1%
+  corroboration check (ORACLE_SPEC.md sections 2/5) is
+  implemented as integer deviation math. Not yet: the live fetch
+  of SPY/AAPL closes (WP3 second slice) — no live attestation
+  produced yet.
+  WP4 first slice DONE 2026-12-11 (this run, local only):
+  `prototype/ledger.py` + `tests/test_ledger.py`, 12 new Python
+  tests (90 total, all passing; `simulate.py` exit 0) — the CLI
+  lifecycle driver and local ledger. One vault moves through exactly
+  PROPOSED -> LOCKED -> MINTED -> BURNED -> RELEASED, with
+  LIQUIDATED / DEFAULTED reachable only from MINTED by the manual
+  liquidation command; every other transition is refused with state
+  unchanged. Integer sat/cent/bps math matches `terms.rs` (demo
+  US$ 10 mSPY lock 37,895 sats, release 37,857 after the 10 bps
+  redeem fee; canonical lock 37,894,737). Mint and liquidation
+  verify the oracle attestation in Python before proceeding: the
+  canonical JSON is byte-identical to `oracle.rs`, checked with a
+  pure-Python BIP 340 verifier pinned against test vector 0, with
+  the same freshness and dispersion gates. Liquidation is gated by
+  the math, not the operator: refused at or above the 150% line;
+  the WP6 shock row reproduces on the ledger (200% position, BTC
+  -50%, asset +10% -> CR 9,091 bps, gap drawn from the insurance
+  fund first, remainder recorded as a haircut, vault DEFAULTED not
+  settled). Honest limits stated in the module: the burn's Schnorr
+  half is verified, the ML-DSA-65 half is length-checked and
+  recorded with `mldsa_verified: false` until WP4 slice 2 wires the
+  Rust `pqc.rs` verifier; lock confirmations and the release txid
+  are recorded inputs, not chain queries or broadcasts yet.
+  Next: WP3 live fetch and WP4 slice 2 (Signet confirmation check
+  via public API + ML-DSA-65 verification wiring); on-Signet
+  funding stays gated on faucet coins.
+  WP4 slice 2a DONE 2026-12-11 (this run, local only):
+  `prototype/signet.py` + `tests/test_signet.py`, 15 new Python
+  tests (105 total, all passing; `simulate.py` exit 0) — the lock
+  is now chain-checked through the public Signet API while the
+  shared node is unsynced (CLI `lock-chain`, live fetch or saved
+  `--tx-json`). Confirmations are derived from the tip
+  (`tip - block_height + 1`), never taken from the caller; a tip
+  below the lock's block (inconsistent views / reorg) is refused.
+  Exactly one output may pay the vault address — a split lock is
+  refused, not summed, because the release spend is 1-input and a
+  second UTXO would be stranded outside it. Value, script type
+  (`v1_p2tr` or `v0_p2wsh`), txid and confirmed status are all
+  checked, and a mainnet `bc1...` vault address is refused loudly.
+  Verified against the live chain the same run: Signet tip 334,714
+  and a real P2TR output in that block (99,286,300 sats) passes
+  `verify_lock_tx` as a 1-confirmation lock. Honest limit stated
+  in the module: a public API is a trusted third party — the
+  evidence records `source: mempool.space-signet`, and Phase 2
+  must use a self-hosted node or header/Merkle proofs. Still
+  open in slice 2: ML-DSA-65 verification wiring and release
+  broadcast; on-Signet funding stays gated on faucet coins.
+  WP3 second slice DONE 2026-12-11 (this run, local only) — WP3
+  complete: `prototype/oracle_fetch.py` + `tests/test_oracle_fetch.py`,
+  12 new Python tests (117 total, all passing; `simulate.py`
+  exit 0). The oracle now fetches the live SPY/AAPL official
+  closes, signs the `oracle.rs` payload (pure-Python BIP 340
+  signing, pinned against test vector 0 — secret 3, aux 0
+  reproduces the published signature exactly), and verifies
+  through the ledger's independent verifier before emitting the
+  JSON `ledger.py mint` consumes. Source finding: Finnhub needs
+  a key this machine does not have and Stooq's CSV endpoint now
+  answers with a JavaScript bot-wall, so the source is the Nasdaq
+  historical-quote API and the payload slug says `nasdaq`; its
+  8 Dec 2026 closes (SPY US$ 724.36, AAPL US$ 354.05) match
+  ASSET_REGISTRY.md exactly. First live attestations 11 Dec 2026:
+  10 Dec closes mSPY US$ 703.50 and mAAPL US$ 341.43, observed
+  14.2h before fetch, `confidence_bps: 0` (single source — a
+  capped-dispersion policy refuses them, by design). Premise
+  finding: `observed_at_unix` is the 16:00 ET close, never the
+  fetch time, so a Friday close is ~65.5h old at Monday's open
+  and the ledger's flat 24h `max_age_secs` refuses every
+  official-close attestation from Saturday morning to Monday's
+  close — freshness policy must become kind-aware before WP5.
+  Oracle test key lives outside the repo
+  (`~/.config/satoshi-mirror-oracle/`, mode 0600; a
+  group/other-readable key file is refused). Next: WP4 slice 2
+  remainder (ML-DSA-65 verification wiring, release broadcast);
+  on-Signet funding stays gated on faucet coins.
+  Kind-aware freshness DONE 2026-12-11 (this run, local only):
+  the flat 24h gate above is replaced by `default_max_age_secs`
+  in both `prototype/ledger.py` and `prototype/vault/src/oracle.rs`
+  — official close 96h (= signer expiry; Friday close mints
+  Monday, >96h holiday stretch fails), TWAP window + 300s grace,
+  BTCUSD official-close refused in both (24/7 collateral leg must
+  be a live TWAP). Python field validation now matches the Rust
+  signer's construction rules exactly. 2 new Python tests (119
+  total), 1 new Rust test (49 total), clippy + fmt clean,
+  `simulate.py` exit 0. Policy recorded in ORACLE_SPEC.md
+  section 4, including the Phase 1 compromise (execution on the
+  close until a TWAP feed exists). Next: WP4 slice 2 remainder
+  (ML-DSA-65 verification wiring, release broadcast); faucet
+  coins still gate on-Signet funding.
+  WP4 slice 2b DONE 2026-12-11 (this run, local only):
+  ML-DSA-65 verification is wired into the ledger — a burn is now
+  recorded only with BOTH halves of the hybrid authorisation
+  verified. Python delegates to a new Rust binary
+  (`prototype/vault/src/bin/mirror-mldsa.rs`, verify/pubkey/sign,
+  hex over stdin so seeds never hit argv) wrapping the same
+  `pqc.rs` verifier pinned against Wycheproof, via
+  `prototype/mldsa.py`, which computes the canonical burn digest
+  byte-identically to `pqc.rs` (domain || vault_id || release
+  u64be) and fails closed: no binary, no pinned ML-DSA-65 pubkey,
+  or a bad signature refuses the burn with state unchanged; the
+  record now carries `mldsa_verified: true` plus the pubkey
+  SHA-256 fingerprint. 7 new Python tests (126 total, incl. a
+  cross-language round trip against the real binary: sign with
+  seed `42`x32, verify, +1 satoshi / other vault / other key all
+  fail; garbage signature is invalid, not an error), 49 Rust
+  tests, clippy + fmt clean, `simulate.py` exit 0. Divergence
+  found and recorded in `mldsa.py`, not hidden: the ledger's
+  `vault_id` derivation differs from `terms.rs`, so one id does
+  not yet name both the on-chain vault and the ledger row —
+  unify before WP5. Next: release broadcast (still gated on
+  faucet coins for a real spend) and the vault_id unification.
+  Vault-id unification DONE 2026-12-11 (this run, local only):
+  one canonical `derive_vault_id` in `terms.rs` and `ledger.py` —
+  domain-separated, length-prefixed asset, every term bound (owner
+  key, asset, value, collateral ratio, BTC price, lock sats,
+  creation time) plus a 16-byte proposer nonce, golden-vector
+  pinned in both languages (`64e16cea…e1f` for the demo terms).
+  Premise finding: neither old encoding could win as-is — the Rust
+  id omitted ratio/price/lock and had no uniqueness term, so
+  identical same-second proposals would collide and silently
+  overwrite a live ledger record; the ledger id had no owner.
+  `propose` now requires the owner's compressed pubkey (nonce
+  random unless `--nonce`, always recorded), duplicate ids are
+  refused with state unchanged, and burn refuses a valid Schnorr
+  signature from any key but the recorded owner. 5 new Python
+  tests (131 total), 1 new Rust test (50 total), clippy + fmt
+  clean, `simulate.py` exit 0. Next: release broadcast, still
+  gated on faucet coins for a real spend.
+  Release chain-verification DONE 2026-12-11 (next loop run, local
+  only): `verify_release_tx` / `fetch_release_evidence` in
+  `prototype/signet.py`, `Ledger.release_verified` + CLI
+  `release-chain` in `prototype/ledger.py`. Premise finding: the
+  lock was chain-checked but the release was not — any 64-hex
+  txid closed a burned vault, and the ledger booked the nominal
+  release (37,857 sats demo) rather than what the user receives
+  after the on-chain fee (36,747). Now the release must spend
+  this vault's lock UTXO (txid/vout/prevout value/address match
+  the lock evidence) in the exact 1-in/1-out `release.rs` shape,
+  pay the user's Signet address, and decompose exactly: paid +
+  capped on-chain fee (default cap 1,110 sats = 111 vB at
+  10 sat/vB) = nominal release; evidence records the redeem-fee
+  (38) vs miner-fee (1,148) split and the ledger books the paid
+  amount. Chain-checked release refuses without chain-checked
+  lock evidence. 12 new Python tests (143 total), `simulate.py`
+  exit 0. Broadcast itself still gated on faucet coins.
+- **Release broadcast DONE 11 Dec 2026** (local only, upload
+  freeze): WP4 slice 2d — the raw signed Taproot release is
+  validated locally before sending (exact shape, lock UTXO, user
+  script via checksum-verified bech32/bech32m, exact fee
+  decomposition, witness signature verified over the BIP 341
+  sighash), POSTed only to a Signet API base with the echoed txid
+  required to match the locally computed one; `--dry-run`
+  validates and sends nothing. The ledger records the broadcast
+  and stays BURNED until `release-chain` confirms that same txid;
+  a different second release txid is refused. 10 new Python tests
+  (153 total), `simulate.py` exit 0. Real broadcast still needs
+  faucet coins. WP4 slice 2e (same day, local, upload freeze):
+  lock broadcast — the signed funding tx is validated locally
+  (exactly one vault output at/above the required lock, split
+  locks and unsigned txs refused, funding signatures honestly
+  not verified), POSTed only to a Signet API base; the ledger
+  stays PROPOSED and `lock-chain` must confirm that same
+  txid/vout/value. 9 new Python tests (162 total),
+  `simulate.py` exit 0. WP4 slice 2f (same day, local, upload
+  freeze): Merkle proof-of-lock — fetched lock/release evidence
+  must carry an Electrum-format inclusion proof folded locally
+  to the Merkle root of the 80-byte block header, header hash
+  pinned to the tx-status hash and cross-checked against the
+  height lookup, so the public API can no longer invent a
+  confirmed lock; remaining trust (which header is in the best
+  chain) stated honestly. Verified live against Signet block
+  334,758 (388 txs, positions 0/194/387). 6 new Python tests
+  (168 total), `simulate.py` exit 0. WP6 DONE (same day, local,
+  upload freeze): fee split fixed to the whitepaper table (50% of
+  mint/redeem fees to the insurance fund — the ledger routed 0%,
+  the adversarial review's refill finding), `wp6_shock_demo.py`
+  runs the shock end to end (fund at 5% target draws US$ 499.50,
+  haircut US$ 500.42, DEFAULTED; mint fee alone contributes
+  US$ 5.00, so a young fund needs seeding). 5 new Python tests
+  (173 total), `simulate.py` exit 0. Operator CLI built (same
+  day, local): the vault library could derive the funding address
+  and sign the release but no command exposed either, so WP5 was
+  un-runnable even with faucet coins. New Rust binary
+  `mirror-vault` (`pubkey` / `address` / `burn-sign` /
+  `release-sign`; secrets on stdin only, fresh /dev/urandom nonce
+  seeds, mainnet user address refused, signature self-verified
+  before emitting) — its release passes the ledger's own
+  `validate_raw_release_tx` with signature verification, and its
+  burn signature verifies under the ledger's BIP 340 rules.
+  6 new Python tests (179 total), `simulate.py` exit 0. Remaining
+  WP5 blocker is only the faucet coins (the lock-transaction
+  builder gap found writing the runbook was closed the same
+  day: `mirror-vault lock-sign`, 153 vB, change to the funding
+  address, dust/insufficient/mainnet/self refused, validated by
+  the ledger's own lock validator; 6 new tests, 192 total). WP7 runbook DONE (same
+  day, local, upload freeze): `prototype/RUNBOOK.md` — full
+  mSPY/mAAPL operator sequence, fresh keys per vault, expected
+  amounts, limitations, Phase 2 handover; writing it exposed
+  that nothing printed the ML-DSA-65 burn digest to sign, fixed
+  via `mldsa.py burn-digest`; `tests/test_runbook.py` drift-checks
+  every runbook command/amount against the real CLIs and ledger
+  math. 7 new Python tests (186 total at that point), `simulate.py` exit 0.
+  Mint hybrid authorisation DONE (same day, local, upload freeze):
+  premise check found `Ledger.mint` verified neither hybrid half —
+  `pqc.rs` claimed the ledger refused a mint without ML-DSA-65, but
+  an attestation alone minted against anyone's locked vault. Mint
+  now requires owner Schnorr (`mirror-vault mint-sign` over
+  `ledger.mint_message`) + ML-DSA-65 over every term field
+  (`mldsa.py mint-digest`, byte-identical to `pqc.rs`), fail-closed
+  like burn, recorded as `mint_authorisation`; WP6 demo uses the
+  real Rust ML-DSA-65 binary. 6 new tests (198 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+  Unverified-provenance guard DONE (same day, local, upload
+  freeze): premise check found the plain CLI lock/release booked
+  any 64-hex txid with caller-supplied numbers, indistinguishable
+  in `status()` from a chain-checked WP5 round trip. Plain
+  lock/release now need an explicit `--unverified-offline`
+  acknowledgement, are recorded `lock/release_chain_verified:
+  false` (legacy bare txids count unverified, recorded evidence
+  counts verified), and `status()` lists
+  `unverified_lock/release_vaults` — non-empty means the ledger
+  is not WP5 evidence for those vaults. 3 new tests (201 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+  Vault-address binding DONE (same day, local, upload freeze):
+  premise check found the ledger never recorded the HP key, so
+  `lock-chain` accepted a confirmed payment of the right amount
+  to ANY `tb1p...` address — a single-signature wallet the user
+  controls alone would have minted like a 2-of-2 vault lock.
+  `propose` now requires both party keys on the CLI, derives the
+  funding address itself (pure-Python BIP 327 MuSig2 KeyAgg +
+  BIP 341 TapTweak + bech32m, pinned against the Rust
+  `mirror-vault address` golden for the secret-1/secret-2 keys),
+  and `lock-chain` / `lock-broadcast` refuse any other address
+  (pre-network on the CLI) and refuse HP-less vaults
+  (`unbound_vaults` in `status()`). 5 new tests (206 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+  Payout-address binding DONE (same day, local, upload freeze):
+  the symmetric hole — the burn authorisation binds the release
+  amount, not its destination, and `release-chain` /
+  `release-broadcast` accepted ANY `tb1...` address as "the user
+  was paid", the HP's own wallet included; worse, the CLI
+  broadcast first and only the booking would have been refused.
+  `propose` now derives the owner's own payout addresses from the
+  recorded owner key (P2WPKH BIP 173 + P2TR BIP 341/350, pure
+  Python incl. a RIPEMD-160 fallback for OpenSSL builds without
+  the legacy provider, pinned against the BIP 173 / Rust
+  `mirror-vault pubkey` secret-1 output), records them, and both
+  release paths plus the CLI (pre-network, before any broadcast)
+  refuse any other destination; a tampered stored list refuses,
+  pre-binding records re-derive from the owner key. 4 new tests
+  (210 total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins. UTXO-uniqueness guard DONE (same day, local,
+  upload freeze): premise check found the same confirmed lock
+  output could be booked against a second vault (same party
+  keys, fresh nonce) and minted against twice -- supply backed
+  by sats counted twice. One `(txid, vout)` now backs one vault
+  across booked locks, chain evidence and broadcast reservations
+  (a different output of the same tx stays legal; a plain
+  caller-supplied lock names no vout, so its whole tx is spoken
+  for), one release tx closes one vault, and a tx booked as one
+  vault's lock cannot be booked as another's release or vice
+  versa. `status()` flags `duplicate_lock_utxos` /
+  `duplicate_release_txids` for pre-guard or hand-edited state.
+  3 new tests (213 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins. Pre-signed timelocked refund
+  DONE 12 Dec 2026 (research/sota-dlc.md R3, first slice; local,
+  upload freeze): premise check -- the 2-of-2 key-path-only
+  vault had no exit if the operator/oracle stalled, so the
+  collateral could brick forever. `build_refund_tx` +
+  `mirror-vault refund-sign` pre-sign a refund of the FULL lock
+  (no redeem fee; demo 36,905 paid / 990 fee to P2WPKH at
+  10 sat/vB) before the lock broadcasts (lock txid is known
+  pre-broadcast), timestamp-form locktime only, sequence
+  0xFFFFFFFE, CLI refuses locktimes under 6h ahead;
+  `signet.validate_raw_refund_tx` re-checks it offline with the
+  BIP 341 signature. Honest limit recorded: the chain cannot
+  see the mint and positions have no expiry term yet, so a
+  refund maturing on an open position would return collateral
+  while the synthetic is outstanding -- ledger recording/gating
+  plus an expiry term are the next slice, and the mainnet
+  locktime policy stays an open question (R3/Q6). 219 Python
+  tests (+6), 54 Rust (+4), clippy/fmt clean, `simulate.py`
+  exit 0. WP5 still blocked only on faucet coins. Mint collateral check DONE 12 Dec 2026
+  (extraordinary round, local, upload freeze): premise check --
+  mint verified only the asset leg while the lock was sized from
+  the operator-supplied propose-time BTC price, so a 10x
+  inflated propose price minted US$ 10 backed at 18% CR.
+  `Ledger.mint` now requires a fresh BTCUSD TWAP attestation,
+  re-prices the locked sats, and refuses below the 150%
+  liquidation line (never born liquidatable); mints between line
+  and the 180% target are flagged `thin_mint_vaults` in
+  `status()`. `oracle_fetch.py BTCUSD` produces the leg (signed
+  5-minute TWAP, single source, live US$ 47,398.12 on 12 Dec
+  2026); RUNBOOK step 6 fetches it right before minting. 7 new
+  tests (226 total), `simulate.py` exit 0. WP5 still blocked only
+  on faucet coins. Refund recording/gating DONE 12 Dec 2026
+  (research/sota-dlc.md R3, second slice; local, upload
+  freeze): premise check -- the pre-signed refund existed but
+  the ledger neither recorded nor gated on it, so funding
+  without a unilateral exit was operator discipline only.
+  `Ledger.record_refund` / CLI `refund-record` book the
+  validated refund (full lock, bound payout, verified
+  signature, locktime >= 6h ahead; a second different refund
+  refused, the earlier locktime governs), `lock-broadcast`
+  (checked pre-POST on the CLI) and `lock_verified` refuse a
+  lock UTXO no recorded refund spends, mint refuses a
+  chain-locked vault with no refund or a matured locktime,
+  and `status()` flags `no_refund_vaults` /
+  `refund_matured_open_vaults`. 6 new tests (232 total),
+  `simulate.py` exit 0. Remaining R3 work: an expiry term /
+  mainnet locktime policy (open question Q6, the project owner's).
+  WP5 still blocked only on faucet coins. Refund settlement
+  DONE 12 Dec 2026 (research/sota-dlc.md R3, third slice;
+  local, upload freeze): premise check -- the recorded refund
+  gated funding but nothing could broadcast it at maturity or
+  book its confirmation, so a stalled pre-mint vault stayed
+  LOCKED forever even after the user recovered the collateral.
+  `refund-broadcast` refuses an immature locktime pre-POST and
+  accepts only the recorded txid; `refund-chain` verifies the
+  exact locktime/sequence on chain (a cooperative release
+  cannot book as a refund) and closes LOCKED -> REFUNDED,
+  full lock minus miner fee, supply untouched. A refund
+  settling against a MINTED/BURNED vault is refused as an
+  incident, not a clean close. 8 new tests (240 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+  Fresh-address enforcement DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- "fresh address per lock" was runbook
+  discipline only, and the MuSig2 aggregate is a pure function of
+  the two party keys, so re-proposing with the same key pair (in
+  either role order, for either asset) silently reused the vault
+  address, linking both locks on chain. `propose` now refuses a
+  vault address this ledger already knows, whatever state the
+  first vault is in (a released vault's address stays burned),
+  and `status()` flags `reused_vault_addresses` for pre-guard or
+  hand-edited state. 2 new tests (242 total), `simulate.py`
+  exit 0. WP5 still blocked only on faucet coins.
+  Liquidation-collateral guard DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- liquidation/default is accounting
+  only and moves no sats, yet `status()` neither flagged the
+  seized collateral as unsettled nor counted LIQUIDATED/
+  DEFAULTED in `refund_matured_open_vaults`, so a matured
+  pre-signed refund could return the full lock on top of the
+  written-off synthetic (double recovery) invisibly.
+  `liquidate` now records `collateral_sats_unsettled`, `status()`
+  flags `liquidation_collateral_unsettled_vaults` until a
+  disposition is booked, and the matured-refund flag covers
+  liquidated/defaulted vaults. 2 new tests (244 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins;
+  a seized-collateral settlement path remains future work.
+  Seized-collateral booking DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- the unsettled flag could never clear
+  through the ledger and the matured-refund flag never stood
+  down, so a correctly disposed lock read as unsettled forever.
+  `signet.verify_seizure_tx` / CLI `seizure-chain` book the
+  confirmed spend of a LIQUIDATED/DEFAULTED vault's lock UTXO:
+  outputs recorded verbatim (destination split -- fund, user
+  residual, keeper -- is unsettled policy, not judged), but a
+  timelocked spend (the refund shape), an output back to the
+  vault address, an over-cap miner fee, and the recorded refund
+  txid itself are refused; booking clears both flags and keeps
+  the LIQUIDATED/DEFAULTED distinction. Signing/broadcasting
+  the seizure spend remains future work. 6 new tests (250
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
+  Seizure signing/broadcast DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- booking existed but nothing in the
+  prototype could build, sign, validate or send the
+  disposition, so the unsettled flag could only clear via an
+  externally crafted tx. `build_seizure_tx` +
+  `mirror-vault seizure-sign` build the cooperative spend
+  (fixed outputs exact + residual last, full lock minus only
+  the miner fee, dust/overcommit/>8 outputs/vault-address/
+  mainnet refused; demo split 5,000 + 31,595, fee 1,300 =
+  130 vB at 10 sat/vB), `signet.validate_raw_seizure_tx` /
+  `broadcast_seizure_tx` re-check it offline (BIP 341 sighash
+  over every output; default fee cap 10 sat/vB x vsize, not
+  the flat 1-output 1,110), and CLI `seizure-broadcast` runs
+  every ledger refusal before the POST and records the
+  broadcast without settling -- `status` flags
+  `seizure_broadcast_unconfirmed_vaults` and the collateral
+  stays unsettled until `seizure-chain` confirms the same
+  txid (a different confirmed spend is refused). Honest
+  limit recorded everywhere: signing needs BOTH keys, so a
+  liquidated user who refuses cannot be seized against
+  cooperatively; the non-cooperative path is the DLC
+  CET/adaptor machinery (research/sota-dlc.md), still future
+  work. 7 new Python tests (257 total), 3 new Rust tests
+  (57 total), clippy/fmt clean, `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
+  Oracle-key pinning DONE 12 Dec 2026 (local, upload freeze):
+  premise check -- the "pinned" oracle key was supplied per
+  call and the runbook told the operator to read it from the
+  attestation JSON itself, so the signer pinned itself: any
+  fresh key could sign a fake SPY/BTC price, mint
+  undercollateralised supply or liquidate a healthy vault,
+  and verification would agree the signer matched the "pin"
+  (`$ORACLE_PK` was also never set anywhere in the runbook).
+  The pin now lives in ledger state (`pin-oracle`, key read
+  out of band from the oracle key file via
+  `oracle_fetch.py --pubkey-only`); CLI mint/liquidate refuse
+  with no pin recorded and refuse any other key, re-pinning a
+  different key is refused (rotation = new ledger / Phase 2
+  threshold set), the mint/liquidation oracle key is recorded
+  on the vault, and `status()` flags
+  `oracle_unpinned_vaults` / `oracle_key_mismatch_vaults` so a
+  library/demo or hand-edited ledger cannot pass as WP5
+  evidence. WP6 demo pins its demo oracle. 6 new tests (263
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
+  ML-DSA-65 key binding DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- the symmetric hole to oracle
+  pinning. The "pinned" ML-DSA-65 verifying key was supplied
+  per mint/burn call and the runbook claimed mint/burn checked
+  against the pinned file, but nothing recorded it: any fresh
+  keypair signed and pinned itself, so whoever held (or
+  quantum-broke) the owner Schnorr key needed no ML-DSA seed
+  and the hybrid authorisation was one signature in two
+  costumes. `propose` now binds the key's SHA-256 fingerprint
+  to the vault (CLI requires the key file; wrong-size/non-hex
+  refused before funding), mint/burn refuse any other key,
+  the CLI refuses vaults with no bound key, and `status()`
+  flags `mldsa_unpinned_vaults` / `mldsa_key_mismatch_vaults`.
+  WP6 demo binds its real ML-DSA-65 key at propose. 4 new
+  tests (267 total), `simulate.py` exit 0. WP5 still blocked
+  only on faucet coins.
+  Refund-lead-at-mint DONE 12 Dec 2026 (local, upload freeze):
+  premise check -- the refund's 6h minimum lead was checked
+  only when the refund was recorded, while mint refused only
+  an already-matured locktime, so a vault could mint a minute
+  before maturity and the supply was born against collateral
+  the user could spend alone almost immediately. Mint now
+  re-checks the same `REFUND_MIN_LEAD_SECS` lead at issuance
+  (refused state-unchanged inside the lead; exactly at the
+  lead mints, same boundary as `record_refund`). The runbook's
+  7-day locktime is unaffected. 1 new test (268 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
+  Lock-unspent recheck at mint DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- `lock-chain` proved the lock UTXO
+  at booking time, but mint could come hours or days later and
+  nothing re-asked the chain, so a cooperative spend, a
+  matured refund, or a reorg between booking and mint issued
+  supply against backing that had already left, undetectable
+  until the release failed to confirm. The CLI mint now
+  re-fetches the output's spend status plus the lock tx's
+  confirmation status (`signet.fetch_lock_unspent_evidence`;
+  the status leg catches a reorg-erased lock, whose outspend
+  lookup also reads unspent), fail-closed on API failure, and
+  refuses a lock that was never chain-checked at all. The
+  evidence is recorded on the vault and `status()` flags
+  chain-locked mints without it
+  (`mint_lock_unspent_unchecked_vaults`). 9 new tests (277
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins; burn/liquidate do not re-check the UTXO yet.
+  Lock-unspent recheck at burn/liquidate DONE 12 Dec 2026
+  (local, upload freeze): premise check -- the mint recheck
+  closed issuance, but both exits still trusted mint-time
+  state, so a lock spent since mint (matured refund,
+  cooperative spend, reorg) burned cleanly (supply destroyed,
+  redeem fee charged, release impossible, claim record erased)
+  and liquidated against phantom collateral (draw/haircut
+  sized from `locked_sats`, understating the loss). One shared
+  `_require_lock_unspent` now gates mint/burn/liquidate; the
+  CLI fetches fresh evidence fail-closed at all three and
+  refuses a never-chain-checked lock pre-network; a spent lock
+  refuses state-unchanged as an incident, never a clean exit.
+  Evidence recorded (`burn_lock_unspent_evidence`, liquidation
+  record); `status()` flags unchecked chain-locked exits
+  (`burn_lock_unspent_unchecked_vaults`,
+  `liquidation_lock_unspent_unchecked_vaults`). 4 new tests
+  (281 total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
+  TWAP-window cap DONE 12 Dec 2026 (local, upload freeze):
+  premise check -- ORACLE_SPEC.md section 3 defines 60s and 300s
+  TWAPs only, but both implementations accepted any positive
+  window, and the freshness budget is window + 300s grace, so a
+  30-day "TWAP" observed 29 days ago verified as fresh: a stale
+  average laundered into an execution price by relabelling its
+  window. `MAX_TWAP_WINDOW_SECS = 300` now caps construction in
+  `oracle.rs`, re-checked at Rust verification (public fields can
+  bypass `Attestation::new`) and in `ledger.verify_attestation`;
+  300s verifies, 301s and the 30-day case refuse correctly
+  signed. 1 new Python test (282 total), 1 new Rust test (58
+  total), clippy/fmt clean, `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
+  BTCUSD two-venue leg DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- ORACLE_SPEC.md section 2 gives
+  BTC/USD the strongest diversity requirement, but the
+  producer read Kraken alone with `confidence_bps: 0`, so one
+  venue's bad print re-priced every vault's collateral.
+  `oracle_fetch.py BTCUSD` now combines Kraken VWAP TWAP and
+  Coinbase close TWAP over the same five completed minutes
+  (mean attested, spread published as `confidence_bps`,
+  floored at 1), and emits nothing on >1% venue disagreement
+  (no median to discard against with two sources -- the
+  round is skipped). Live: US$ 48,128.97, spread 3 bps; the
+  first live attempt caught Coinbase serving ~4-minute-stale
+  candles without an explicit start/end window, now sent.
+  Equity leg stays single-source. 2 new tests (284 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
+  Equity two-source corroboration DONE 12 Dec 2026 (local,
+  upload freeze): the symmetric gap -- the mSPY/mAAPL leg was
+  Nasdaq alone with `confidence_bps: 0`, refused by any
+  capped-dispersion policy, so one vendor's bad print priced
+  every mint. The close is now corroborated against Yahoo
+  Finance's unadjusted close for the identical session
+  (session date read in America/New_York, `adjclose` never
+  read, wrong symbol/currency/null/missing session refuse);
+  the Nasdaq official print is attested as-is (a vendor mean
+  would be a price neither published), spread published as
+  `confidence_bps` floored at 1, >1% disagreement emits
+  nothing. Live: 11 Dec closes agreed to the cent (SPY
+  US$ 705.29, AAPL US$ 338.65, confidence 1 bp). Honest
+  limit: both vendors report the same auction/tape --
+  independence of vendor path, not of price formation;
+  ORACLE_SPEC.md section 2 updated to say so. 2 new tests
+  (286 total), `simulate.py` exit 0. WP5 still blocked only
+  on faucet coins.
+  Dispersion cap enforced at the consumer DONE 12 Dec 2026
+  (local, upload freeze): premise check -- both legs now publish
+  measured dispersion and the producer emits nothing on >1%
+  disagreement, but nothing consumed it: mint defaulted
+  `max_confidence_bps` to None (no cap), the CLI never passed
+  one, and liquidate accepted none, so a correctly signed
+  attestation with `confidence_bps` 5000 -- or 0, unknown /
+  single-source -- minted and liquidated exactly like a tight
+  one (the unchecked-confidence failure mode: the price is
+  trusted precisely when the oracle flags it untrustworthy).
+  `MAX_CONFIDENCE_BPS = 100` (ORACLE_SPEC.md sections 2/5) now
+  applies by default on both legs at mint and liquidate; a
+  caller may tighten it, never widen it; burn/redemption takes
+  no price and never halts on dispersion. The producer
+  self-verifies under the same cap, the WP6 demo publishes
+  measured dispersion, and `status()` flags
+  `wide_dispersion_vaults` for pre-guard/hand-edited records.
+  5 new tests (291 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
+  Class A target floor DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- the 180% Class A target was a
+  default, not a floor: `propose` (and Rust `VaultTerms::new`)
+  accepted any target above the 150% liquidation line, so a
+  151% vault locked 31,789 sats for the US$ 10 demo mint
+  instead of 37,895, supply born with a 1-point buffer the
+  class pricing never agreed to, and `thin_mint_vaults`
+  compared against the vault's own lowered target so nothing
+  flagged it. Targets below 18,000 bps now refuse in both
+  implementations (higher stays legal; WP6 proposes 200%),
+  and the thin-mint flag floors at the Class A target so a
+  pre-guard/hand-edited low-target vault still flags.
+  1 new Python test (292 total), Rust assertions extended
+  (58 total), clippy/fmt clean, `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
+  Freshness budget cannot widen DONE 12 Dec 2026 (local,
+  upload freeze): premise check -- the kind-aware max age was
+  documented as the widest policy, but an explicit
+  `max_age_secs` overrode it in both implementations, and
+  `liquidate` shares one budget across both legs, so the
+  equity leg's 96h verified a 3-day-old BTCUSD TWAP as fresh
+  (a long signer-chosen expiry does not bound age) and a
+  365-day budget verified a month-old official close. The
+  budget may now only tighten the kind-aware default
+  (`_effective_max_age_secs` in `ledger.py`, capped in
+  `oracle.rs::check_fresh`, so signing a stale price under a
+  wide budget refuses too); `status()` flags
+  `stale_attestation_vaults` for pre-guard/hand-edited records,
+  aged at consumption time. 1 new Python test (293 total),
+  1 new Rust test (59 total), clippy/fmt clean,
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
+  Attestation provenance bound at the consumer DONE 12 Dec
+  2026 (local, upload freeze): premise check -- ORACLE_SPEC.md
+  section 2 requires two sources per leg and both producer
+  legs emit the two-source slug, but mint/liquidate checked
+  only the slug's shape, so a correctly signed single-vendor
+  print (`nasdaq` / `kraken`) claiming `confidence_bps` 1, or
+  an equity TWAP from a hand-typed source (no such Phase 1
+  feed), minted exactly like the spec'd print (reproduced).
+  Mint/liquidate now require the exact Phase 1 (kind, source)
+  path per leg (`official_close`/`nasdaq-yahoo`,
+  `twap`/`kraken-coinbase`); `status()` flags
+  `wrong_source_vaults` for pre-guard/hand-edited records.
+  Honest limit: a compromised signer can lie in the slug --
+  the check makes the provenance claim explicit and auditable,
+  it does not verify the vendors were read. 2 new Python
+  tests (295 total), `simulate.py` exit 0, WP6 demo OK. WP5
+  still blocked only on faucet coins.
+  Attestation replay refused DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- freshness is a window, not an
+  ordering, so a vault minted on the current close could be
+  liquidated on an older, higher close still inside its 96h
+  window (reproduced: debt doubled, healthy 180% vault
+  DEFAULTED), shielded by an older low close, or priced on an
+  older BTCUSD print inside the TWAP window. Acceptance is now
+  monotonic per asset in the ledger (high-water mark derived
+  from recorded attestations, so pre-guard state files gain the
+  guard on load; equal timestamps stay legal), and `status()`
+  flags `replayed_attestation_vaults` for pre-guard/hand-edited
+  records. Honest limit: per-ledger only -- a newer print no
+  transition has presented is invisible, so Phase 2 needs a
+  round/sequence id. 2 new Python tests (297 total),
+  `simulate.py` exit 0, WP6 demo OK. WP5 still blocked only on
+  faucet coins.
+  Inclusive liquidation line, exact comparison DONE 12 Dec 2026
+  (local, upload freeze): premise check -- WHITEPAPER.md
+  sections 3.4/10.1 and simulate.py make the 150% line
+  inclusive ("LIQ = at or below"), but the ledger compared the
+  rounded bps and got the boundary backwards on both sides
+  (reproduced: 40,000 sats at BTC US$ 37,500 = exactly 1,500
+  cents against the US$ 10 demo mint minted at 15,000 bps --
+  born liquidatable -- and the same position then refused
+  liquidation; collateral of 1,499.6 cents rounds to 1,500 /
+  15,000 bps, so a below-line position minted and could not be
+  liquidated). `_at_or_below_liquidation_line` cross-multiplies
+  the exact rationals (sats x BTC price vs minted value at
+  mint; vs minted x asset / mint price at liquidation), so no
+  cent/bps rounding gates either transition; 1 satoshi over
+  the exact line mints thin / refuses liquidation even though
+  the recorded rounded bps still reads 15,000. 2 new Python
+  tests (299 total), `simulate.py` exit 0, WP6 demo OK. WP5
+  still blocked only on faucet coins.
+  Negated party key refused DONE 12 Dec 2026 (local, upload
+  freeze): premise check -- identical user/HP keys were refused
+  as a 1-of-1 in 2-of-2 costume, but a key paired with its
+  negation (same x-coordinate, 02/03 prefix flipped) passed in
+  both implementations (reproduced: G + -G proposed in the
+  ledger and derived Taproot + P2WSH addresses in the Rust
+  CLI), yet whoever knows one secret knows its negation, so a
+  single party held both shares and could spend the lock alone
+  while supply was outstanding. Distinct now means distinct
+  x-coordinates in `ledger.musig2_aggregate_xonly`, Rust
+  `key_agg_context` (covering the CLI address/sign paths and
+  release signing) and both CLI party checks; `status()` flags
+  `single_secret_party_key_vaults` for pre-guard/hand-edited
+  state. 2 new Python tests (301 total), 1 new Rust test (60
+  total), clippy/fmt clean, `simulate.py` exit 0, WP6 demo OK.
+  WP5 still blocked only on faucet coins.
+  Ledger file lock DONE 12 Dec 2026 (local, upload freeze):
+  premise check -- every CLI command is load -> dispatch ->
+  save, dispatch can sit on a network fetch for seconds, and
+  nothing serialised two overlapping commands, so the second
+  save silently erased the first command's transition
+  (reproduced: insurance fund funded 500 cents, a stale save
+  -- `status` saves too -- took it back to 0; the same shape
+  erases a mint or a broadcast record after the sats moved).
+  The CLI now holds an exclusive advisory flock on
+  `<ledger>.lock` for the whole command, broadcast POST
+  included, and `save` uses a per-process tmp file with fsync
+  before/after the atomic replace, so a crash leaves the old
+  state or the new one, never a torn acceptance record.
+  Advisory only: hand-editing the JSON still bypasses it,
+  which is what the `status()` audit flags exist for.
+  2 new Python tests (303 total), `simulate.py` exit 0.
+  WP5 still blocked only on faucet coins.
+  Broadcast refused before the POST DONE 12 Dec 2026 (local,
+  upload freeze): premise check -- seizure-broadcast ran every
+  ledger refusal before sending, but lock/release-broadcast
+  checked only the bound address (and the recorded refund)
+  before the POST, so release-broadcast on a MINTED vault
+  posted the cooperative spend -- collateral returned while
+  the synthetic was outstanding -- and only the booking was
+  refused (reproduced with a faked network: POST, then
+  refusal); a second, different signed release and a re-run
+  lock-broadcast on a LOCKED vault (a second funding UTXO
+  stranded outside the 1-input release) posted first too.
+  `_require_lock_broadcastable` /
+  `_require_release_broadcastable` now hold every locally
+  decidable refusal, shared by `record_*` and the CLI, which
+  validates the raw tx, runs them, and only then broadcasts
+  (dry-run surfaces the same refusal); the refund settlement
+  check likewise refuses a txid another vault claims before
+  the POST. 2 new Python tests (305 total), `simulate.py`
+  exit 0. WP5 still blocked only on faucet coins.
+  Raw-content binding DONE 13 Dec 2026 (local, upload freeze):
+  premise check -- the Merkle proof binds the txid to a block,
+  but every field the chain verifiers consume (input identity,
+  output values/scripts/addresses, locktime, sequence) came
+  from the API's JSON, so a lying API could take any confirmed
+  txid, fabricate JSON saying it pays the vault the required
+  lock, attach the genuine proof, and mint against backing
+  that never existed (reproduced). The four fetchers
+  (lock/release/refund/seizure) now also fetch the raw
+  transaction, parse it locally, recompute its txid from the
+  stripped serialization, and require every consumed JSON
+  field to match the bytes before recording evidence
+  (`raw_tx.contents_verified` + sha256/size in the evidence);
+  `status()` flags `unproven_chain_evidence_vaults` for booked
+  evidence lacking the Merkle proof or the raw binding
+  (`--tx-json` fixtures, pre-guard records). Honest limits:
+  prevout value/address are not in the spending transaction
+  (checked against the raw-bound lock evidence; the input
+  identity spending that UTXO is in the bytes), and
+  confirmation/tip/header-chain remain API assertions narrowed
+  by the Merkle proof. Live API check attempted this run and
+  timed out; binding is verified offline against fixtures in
+  the API's exact shape, incl. a legacy P2PKH raw tx.
+  6 new Python tests (311 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
