@@ -1329,11 +1329,69 @@ def mldsa_pubkey_fingerprint(mldsa_pubkey_hex):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _strict_json_load(fh, label):
+    """Parse JSON the way the evidence record must be read.
+
+    Python's default parser is more permissive than JSON: a
+    duplicate key silently keeps the last value (so a state file
+    carrying ``"vaults": {...minted...}, "vaults": {}`` loaded as
+    an empty ledger and booked further transitions -- reproduced
+    2026-12-13, and a first-wins or duplicate-rejecting reader,
+    e.g. serde struct decoding, sees a different record), and the
+    non-JSON constants ``NaN``/``Infinity`` parse into floats no
+    other JSON reader accepts. The state file is the WP5
+    acceptance record, so it must mean one thing to every reader:
+    duplicate keys at any depth and non-JSON constants refuse,
+    and malformed JSON refuses as LedgerError, not a traceback.
+    Operator-supplied evidence JSON (attestations, tx dumps)
+    goes through the same parser for the same reason.
+    """
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise LedgerError(
+                    f"{label}: duplicate JSON key {key!r}; refusing "
+                    "to guess which value the record means")
+            obj[key] = value
+        return obj
+
+    def no_constants(name):
+        raise LedgerError(
+            f"{label}: {name} is not JSON; refusing a value no "
+            "strict JSON reader can read back")
+
+    try:
+        return json.load(fh, object_pairs_hook=no_duplicates,
+                         parse_constant=no_constants)
+    except LedgerError:
+        raise
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise LedgerError(f"{label} is not valid JSON: {exc}")
+
+
+# Top-level fields every state file this ledger ever wrote carries.
+# The legacy-optional fields (fee split, oracle pin, replay marks)
+# may be absent and are backfilled in __init__; a file missing a
+# core field is truncated or not a ledger state at all, and load()
+# refuses it visibly instead of inventing the missing books.
+CORE_STATE_FIELDS = (
+    "vaults", "synthetic_supply_cents", "fees_collected_cents",
+    "insurance_fund_cents", "insurance_draws_cents",
+    "haircuts_cents", "seq", "log",
+)
+
+
 # ------------------------------------------------------------- ledger
 
 class Ledger:
     def __init__(self, state=None):
-        self.state = state or {
+        if state is not None and not isinstance(state, dict):
+            raise LedgerError(
+                f"ledger state must be a JSON object, not "
+                f"{type(state).__name__}; refusing to treat it as "
+                "a fresh empty ledger")
+        self.state = state if state is not None else {
             "vaults": {},
             "synthetic_supply_cents": 0,
             "fees_collected_cents": 0,
@@ -4253,10 +4311,31 @@ class Ledger:
 
     @classmethod
     def load(cls, path):
-        if os.path.exists(path):
-            with open(path) as fh:
-                return cls(json.load(fh))
-        return cls()
+        # Only a missing file is a fresh ledger. An existing file
+        # that is not a strict-JSON object carrying the core books
+        # refuses: until 2026-12-13 a file containing ``[]``,
+        # ``null`` or ``0`` loaded as a fresh empty ledger (the
+        # ``state or {...}`` default), so the next save silently
+        # overwrote whatever the file had been, and duplicate keys
+        # silently dropped the earlier value (see
+        # _strict_json_load).
+        if not os.path.exists(path):
+            return cls()
+        with open(path) as fh:
+            state = _strict_json_load(fh, f"ledger state {path}")
+        if not isinstance(state, dict):
+            raise LedgerError(
+                f"ledger state {path} is a JSON "
+                f"{type(state).__name__}, not an object; refusing "
+                "to treat it as a fresh empty ledger")
+        missing = [field for field in CORE_STATE_FIELDS
+                   if field not in state]
+        if missing:
+            raise LedgerError(
+                f"ledger state {path} is missing core field(s) "
+                f"{missing}; refusing to invent the missing books "
+                "(truncated or foreign file -- fix it visibly)")
+        return cls(state)
 
     def save(self, path):
         # Unique tmp name (two writers must not share one tmp file),
@@ -4265,10 +4344,24 @@ class Ledger:
         # crash must leave either the old state or the new one,
         # never a torn or vanished file.
         tmp = f"{path}.tmp.{os.getpid()}"
-        with open(tmp, "w") as fh:
-            json.dump(self.state, fh, indent=2, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
+        try:
+            with open(tmp, "w") as fh:
+                # allow_nan=False: never write a NaN/Infinity token
+                # the strict loader (or any strict JSON reader)
+                # would refuse to read back.
+                json.dump(self.state, fh, indent=2, sort_keys=True,
+                          allow_nan=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except ValueError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise LedgerError(
+                f"ledger state is not strict JSON ({exc}); "
+                "refusing to write a state file that cannot be "
+                "read back -- the previous file is untouched")
         os.replace(tmp, path)
         dir_fd = os.open(os.path.dirname(os.path.abspath(path)),
                          os.O_RDONLY)
@@ -7001,7 +7094,7 @@ class Ledger:
 
 def _load_json_arg(path):
     with open(path) as fh:
-        return json.load(fh)
+        return _strict_json_load(fh, f"JSON argument {path}")
 
 
 def _fetch_lock_unspent_or_refuse(ledger, vault_id, action):

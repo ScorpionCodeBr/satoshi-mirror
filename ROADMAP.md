@@ -1589,6 +1589,26 @@
   refuse while any exist (sane-books gate). 2 new Python
   tests (386 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- Strict state-load gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The audits judge the parsed
+  state, but the parser itself was permissive: a state file
+  with a duplicate `"vaults"` key loaded with the last value
+  silently winning (a minted vault hidden from this reader,
+  visible to first-wins/duplicate-rejecting readers), a file
+  containing `[]`/`null`/`0` loaded as a fresh empty ledger
+  whose next save overwrote it, and `NaN`/`Infinity` tokens
+  parsed into floats no strict JSON reader accepts (all
+  reproduced). `Ledger.load` now parses strictly (duplicate
+  keys at any depth and non-JSON constants refuse, malformed
+  JSON refuses as `LedgerError`), requires a JSON object
+  carrying the core books (legacy-optional fields still
+  backfill), and only a missing file is a fresh ledger;
+  `save` refuses to write non-JSON floats, leaving the
+  previous file untouched, and operator JSON arguments
+  (attestations, tx dumps) parse through the same strict
+  reader. 6 new Python tests (392 total), `simulate.py`
+  exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

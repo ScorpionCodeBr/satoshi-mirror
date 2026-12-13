@@ -5,8 +5,10 @@ test keys, no value); ledger.py itself is verify-only.
 """
 
 import hashlib
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
@@ -4741,6 +4743,98 @@ class TestUnauditedFieldAudit(unittest.TestCase):
         led.state["log"][-1]["memo"] = "y"
         self.assertEqual(
             led.status()["unaudited_field_mismatches"], ["<log>"])
+
+
+class TestStrictStateLoad(unittest.TestCase):
+    """The state file must mean one thing to every JSON reader:
+    duplicate keys, non-JSON constants, a non-object top level or
+    missing core books refuse at load instead of silently becoming
+    a fresh empty ledger."""
+
+    def _load_text(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            with open(path, "w") as fh:
+                fh.write(text)
+            return L.Ledger.load(path)
+
+    def test_duplicate_keys_refuse_at_any_depth(self):
+        # The second "vaults" used to win silently, hiding the
+        # first from this reader while other readers see it.
+        with self.assertRaises(L.LedgerError):
+            self._load_text(
+                '{"vaults": {"a": {}}, "vaults": {},'
+                ' "synthetic_supply_cents": 0,'
+                ' "fees_collected_cents": 0,'
+                ' "insurance_fund_cents": 0,'
+                ' "insurance_draws_cents": 0, "haircuts_cents": 0,'
+                ' "seq": 0, "log": []}')
+        with self.assertRaises(L.LedgerError):
+            self._load_text(
+                '{"vaults": {}, "synthetic_supply_cents": 0,'
+                ' "fees_collected_cents": 0,'
+                ' "insurance_fund_cents": 100,'
+                ' "insurance_draws_cents": 0, "haircuts_cents": 0,'
+                ' "seq": 0, "log": [{"at_unix": 1, "at_unix": 2,'
+                ' "vault_id": null, "from": null,'
+                ' "to": "INSURANCE_FUNDED",'
+                ' "detail": "+100 cents"}]}')
+
+    def test_non_json_constants_and_malformed_refuse(self):
+        for text in ('{"vaults": {}, "insurance_fund_cents": NaN}',
+                     '{"vaults": {}, "seq": Infinity}',
+                     '{"vaults": {}, "seq": -Infinity}',
+                     '', '{"vaults": ', 'not json'):
+            with self.assertRaises(L.LedgerError, msg=text):
+                self._load_text(text)
+
+    def test_non_object_top_level_is_not_a_fresh_ledger(self):
+        for text in ('[]', 'null', '0', '"state"', 'true'):
+            with self.assertRaises(L.LedgerError, msg=text):
+                self._load_text(text)
+        for state in ([], 0, "state"):
+            with self.assertRaises(L.LedgerError):
+                L.Ledger(state)
+
+    def test_missing_core_fields_refuse(self):
+        with self.assertRaises(L.LedgerError):
+            self._load_text('{}')
+        with self.assertRaises(L.LedgerError):
+            self._load_text('{"vaults": {}, "log": []}')
+
+    def test_missing_file_fresh_and_saved_state_round_trips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            led = L.Ledger.load(path)
+            self.assertEqual(led.state["vaults"], {})
+            led.fund_insurance(500, NOW)
+            led.save(path)
+            reloaded = L.Ledger.load(path)
+            self.assertEqual(
+                reloaded.state["insurance_fund_cents"], 500)
+            # A state holding a non-JSON float refuses to save and
+            # leaves the previous file byte-identical.
+            with open(path) as fh:
+                before = fh.read()
+            reloaded.state["seq"] = float("nan")
+            with self.assertRaises(L.LedgerError):
+                reloaded.save(path)
+            with open(path) as fh:
+                self.assertEqual(fh.read(), before)
+
+    def test_operator_json_argument_is_strict_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "att.json")
+            with open(path, "w") as fh:
+                fh.write('{"price_usd_cents": 1,'
+                         ' "price_usd_cents": 2}')
+            with self.assertRaises(L.LedgerError):
+                L._load_json_arg(path)
+            with open(path, "w") as fh:
+                json.dump({"price_usd_cents": 2}, fh)
+            self.assertEqual(
+                L._load_json_arg(path), {"price_usd_cents": 2})
+
 
 if __name__ == "__main__":
     unittest.main()
