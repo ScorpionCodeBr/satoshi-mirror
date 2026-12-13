@@ -2855,7 +2855,64 @@ class TestAccountingConservation(unittest.TestCase):
         led.state["treasury_fees_cents"] += 1
         self.assertEqual(
             led.status(NOW)["accounting_mismatch_fields"],
-            ["fees_collected_cents", "haircuts_cents"])
+            ["haircuts_cents", "treasury_fees_cents"])
+
+    def test_status_flags_inflated_fund_and_consistent_fees(self):
+        # Only the split-sum was checked before: inflating the
+        # fund alone, or fees + both split halves + fund
+        # consistently, passed clean -- liquidation then drew
+        # against coverage that never existed.
+        led, _ = minted_ledger(1_000_000)
+        led.fund_insurance(10_000, NOW)
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"], [])
+        led.state["insurance_fund_cents"] += 1_000_000
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"],
+            ["insurance_fund_cents"])
+        led.state["insurance_fund_cents"] -= 1_000_000
+        led.state["fees_collected_cents"] += 1_000
+        led.state["insurance_fees_cents"] += 500
+        led.state["treasury_fees_cents"] += 500
+        led.state["insurance_fund_cents"] += 500
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"],
+            ["fees_collected_cents", "insurance_fees_cents",
+             "insurance_fund_cents", "treasury_fees_cents"])
+
+    def test_burn_fees_conserve_and_missing_record_flags(self):
+        led, vault = minted_ledger()
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(7, digest)
+        led.burn(vault["vault_id"], user_pubkey, sig,
+                 (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                 mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                 mldsa_verifier=lambda *a: True)
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"], [])
+        del vault["redeem_fee_cents"]  # hand-edited record
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"],
+            ["fees_collected_cents", "insurance_fees_cents",
+             "insurance_fund_cents"])
+
+    def test_fund_insurance_refuses_corrupt_books(self):
+        for bad in (-500, 10.5, "100"):
+            led = L.Ledger()
+            led.state["insurance_fund_cents"] = bad
+            with self.assertRaises(L.LedgerError):
+                led.fund_insurance(100, NOW)
+            self.assertEqual(led.state["insurance_fund_cents"], bad)
+            self.assertEqual(led.state["log"], [])
+
+    def test_pre_split_legacy_books_not_flagged(self):
+        old = {"vaults": {}, "synthetic_supply_cents": 0,
+               "fees_collected_cents": 7, "insurance_fund_cents": 3,
+               "insurance_draws_cents": 0, "haircuts_cents": 0,
+               "seq": 0, "log": []}
+        self.assertEqual(
+            L.Ledger(old).status(NOW)["accounting_mismatch_fields"],
+            [])
 
 
 if __name__ == "__main__":

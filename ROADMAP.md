@@ -1043,6 +1043,22 @@
   of mint fee, draws/haircuts vs liquidation records, fee
   split vs fees collected). 4 new Python tests (333 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+  Fee/fund conservation DONE 13 Dec 2026: premise check -- the
+  previous audit checked only that the fee split sums to fees
+  collected, so a hand-inflated insurance fund, or fees and
+  both split halves inflated consistently, passed `status()`
+  clean and liquidation drew against coverage that never
+  existed (reproduced); `fund_insurance` also booked onto
+  corrupt books (negative deepened, fractional booked, string
+  crashed). Fees now re-derive from the recorded per-vault
+  mint/redeem fee records (missing/misplaced/mis-sized records
+  flag), each split half from its share of those fees, and
+  the fund from the logged `INSURANCE_FUNDED` seeding plus
+  the insurance fee share minus recorded draws -- seeding is
+  operator input, but logged input (pre-split unsplit legacy
+  still exempt); `fund_insurance` refuses corrupt books.
+  4 new Python tests (337 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

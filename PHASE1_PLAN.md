@@ -1123,6 +1123,23 @@ input not derivable from the vaults. 333 Python tests (+4),
 `simulate.py` exit 0. WP5 remains blocked only on faucet
 coins.
 
+**Fee/fund conservation DONE 2026-12-13**: premise check --
+that audit checked only that the fee split sums to fees
+collected, so a hand-inflated insurance fund (or fees and
+both split halves inflated consistently) passed `status()`
+clean and liquidation drew against coverage that never
+existed (reproduced); `fund_insurance` also booked onto
+corrupt books. The honest limit above was too pessimistic:
+seeding is operator input, but *logged* input. Fees now
+re-derive from the recorded per-vault mint/redeem fee
+records (missing/misplaced/mis-sized records flag), each
+split half from its share of those fees, and the fund from
+the logged `INSURANCE_FUNDED` seeding plus the insurance
+fee share minus recorded draws (pre-split unsplit legacy
+still exempt); `fund_insurance` refuses corrupt books,
+state unchanged. 337 Python tests (+4), `simulate.py`
+exit 0. WP5 remains blocked only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

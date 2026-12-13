@@ -1265,15 +1265,22 @@ class Ledger:
         evidence: supply is exactly the MINTED vaults' value net
         of the mint fee (burn/liquidate remove the same amount
         mint added); total draws/haircuts are exactly the
-        liquidation records'; the fee split sums to fees
-        collected -- with one legacy exception, a pre-split file
-        whose split fields are both zero while fees were
-        collected unsplit is not flagged for that alone, but a
-        split that over- or under-counts once either half is
-        non-zero is. The fund balance itself has no identity
-        here: seeding is operator input, not derivable from the
-        vaults. Defensive by design -- corrupt records flag a
-        mismatch instead of crashing the audit.
+        liquidation records'; fees collected are exactly the
+        recorded per-vault mint/redeem fees (each re-derived from
+        the minted value), each split half is exactly its share
+        of those fees, and the fund balance is exactly the
+        seeded total (the ``INSURANCE_FUNDED`` log entries --
+        seeding is operator input, but it is logged input) plus
+        the insurance share of fees minus the recorded draws.
+        Until 2026-12-13 only the split-sum was checked, so a
+        hand-inflated fund -- or fees and split inflated
+        consistently -- passed clean and liquidation drew
+        against coverage that never existed (reproduced). One
+        legacy exception: a pre-split file whose split fields
+        are both zero while fees were collected unsplit cannot
+        re-derive the fee/fund identities and is not flagged
+        for that alone. Defensive by design -- corrupt records
+        flag a mismatch instead of crashing the audit.
         """
         def sane_int(value):
             return (isinstance(value, int)
@@ -1290,12 +1297,42 @@ class Ledger:
         expected_supply = 0
         expected_draws = 0
         expected_haircuts = 0
+        expected_fees = 0
+        expected_insurance_fees = 0
+        expected_treasury_fees = 0
         for vault in vaults.values():
             if not isinstance(vault, dict):
-                mismatch.update(("synthetic_supply_cents",
-                                 "insurance_draws_cents",
-                                 "haircuts_cents"))
+                mismatch.update(ACCOUNTING_FIELDS)
                 continue
+            # Fee records: mint fee exists exactly on vaults that
+            # minted, redeem fee exactly on vaults that burned.
+            # A missing, misplaced or mis-sized record means the
+            # fee totals cannot re-derive from the vaults.
+            minted_value = vault.get("minted_value_usd_cents")
+            for key, bps, states in (
+                    ("mint_fee_cents", MINT_FEE_BPS,
+                     ("MINTED", "BURNED", "RELEASED",
+                      "LIQUIDATED", "DEFAULTED")),
+                    ("redeem_fee_cents", REDEEM_FEE_BPS,
+                     ("BURNED", "RELEASED"))):
+                recorded = vault.get(key)
+                if vault.get("state") in states:
+                    if not sane_int(recorded) or recorded < 0 \
+                            or not sane_int(minted_value) \
+                            or minted_value < 0 \
+                            or recorded != fee_cents(
+                                minted_value, bps):
+                        mismatch.add("fees_collected_cents")
+                        continue
+                elif recorded is not None:
+                    mismatch.add("fees_collected_cents")
+                    continue
+                else:
+                    continue
+                insurance, treasury = split_fee(recorded)
+                expected_fees += recorded
+                expected_insurance_fees += insurance
+                expected_treasury_fees += treasury
             if vault.get("state") == "MINTED":
                 minted = vault.get("minted_value_usd_cents")
                 if not sane_int(minted) or minted < 0:
@@ -1336,11 +1373,52 @@ class Ledger:
         fees = self.state.get("fees_collected_cents")
         insurance_fees = self.state.get("insurance_fees_cents")
         treasury_fees = self.state.get("treasury_fees_cents")
-        if all(sane_int(v) for v in
-               (fees, insurance_fees, treasury_fees)) \
-                and (insurance_fees or treasury_fees) \
-                and insurance_fees + treasury_fees != fees:
-            mismatch.add("fees_collected_cents")
+        # Pre-split legacy: fees collected unsplit (both halves
+        # zero) predate the split and the per-vault fee records
+        # cannot re-derive them; anything else must conserve.
+        pre_split_legacy = (
+            sane_int(fees) and fees > 0
+            and insurance_fees == 0 and treasury_fees == 0)
+        if not pre_split_legacy:
+            for field, expected in (
+                    ("fees_collected_cents", expected_fees),
+                    ("insurance_fees_cents",
+                     expected_insurance_fees),
+                    ("treasury_fees_cents",
+                     expected_treasury_fees)):
+                if self.state.get(field) != expected:
+                    mismatch.add(field)
+            # Fund = seeded (logged) + insurance fee share
+            # - recorded draws. A malformed seeding entry makes
+            # the balance unprovable, which flags the same way.
+            seeded = 0
+            log = self.state.get("log")
+            if not isinstance(log, list):
+                mismatch.add("insurance_fund_cents")
+            else:
+                for entry in log:
+                    if not isinstance(entry, dict) \
+                            or entry.get("to") \
+                            != "INSURANCE_FUNDED":
+                        continue
+                    detail = entry.get("detail")
+                    amount = (detail[1:-len(" cents")]
+                              if isinstance(detail, str)
+                              and detail.startswith("+")
+                              and detail.endswith(" cents")
+                              else "")
+                    if not amount.isdigit():
+                        mismatch.add("insurance_fund_cents")
+                    else:
+                        seeded += int(amount)
+            if self.state.get("insurance_fund_cents") != (
+                    seeded + expected_insurance_fees
+                    - expected_draws):
+                mismatch.add("insurance_fund_cents")
+        else:
+            mismatch.difference_update((
+                "fees_collected_cents", "insurance_fees_cents",
+                "treasury_fees_cents", "insurance_fund_cents"))
         return negative, sorted(mismatch)
 
     def _require_sane_books(self, action):
@@ -3285,6 +3363,10 @@ class Ledger:
     def fund_insurance(self, cents, now_unix):
         _require_int(cents, "insurance funding (cents)", 1)
         _require_int(now_unix, "funding time", 0)
+        # Seeding books onto the same fund liquidation draws
+        # from: on corrupt books it used to deepen a negative
+        # fund, book fractional cents, or crash on a string.
+        self._require_sane_books("fund the insurance fund")
         self.state["insurance_fund_cents"] += cents
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": None, "from": None,
