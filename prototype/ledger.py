@@ -218,6 +218,20 @@ What is verified here, and what is not (stated plainly):
   still booked further transitions on a timeline whose
   freshness and refund-lead gates may have been evaluated
   against a backdated now (reproduced).
+- Fresh address per lock is held across vaults the same way:
+  two records sharing one ``vault_address`` (released vaults
+  included) make mint/burn/liquidate/fund and the chain paths
+  refuse, and ``status()`` flags
+  ``reused_address_mismatch_vaults`` alongside the older
+  ``reused_vault_addresses``. Until 2026-12-13 that flag was
+  the whole defence for pre-guard state: ``propose`` refuses
+  to create a reuse, and each record's binding re-derives
+  cleanly on its own, so a second vault bound to the first
+  vault's address -- same party keys, its own creation entry
+  naming them -- passed every audit and still booked, its
+  locks linked to the first vault's on chain and its funding
+  indistinguishable by address and amount from the first
+  vault's (reproduced).
 - The booked lock is held to its log entry and evidence the
   same way: ``locked_sats`` must be the amount the PROPOSED ->
   LOCKED entry named, between the required lock and MAX_MONEY,
@@ -3612,6 +3626,40 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _reused_address_vaults(self):
+        """Vault keys sharing one bound vault address.
+
+        Fresh address per lock is a design rule ``propose``
+        enforces by refusing a key pair whose derived address
+        this ledger already knows, released vaults included.
+        Until 2026-12-13 a pre-guard or hand-edited reuse was
+        only *flagged* in ``status()``
+        (``reused_vault_addresses``): each record's binding
+        re-derives cleanly on its own -- the second vault
+        carries the same party keys and a creation entry
+        naming them -- so the pair passed the binding audit
+        and still booked further transitions, with both
+        vaults' locks linked on chain and a funding payment
+        to that address indistinguishable by address and
+        amount between the two vaults (reproduced). Unbound
+        legacy records claim no address and never count.
+        Defensive by design -- malformed records flag instead
+        of crashing.
+        """
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        by_address = {}
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                continue
+            address = vault.get("vault_address")
+            if isinstance(address, str) and address:
+                by_address.setdefault(address, []).append(vid)
+        return sorted(
+            vid for vids in by_address.values() if len(vids) > 1
+            for vid in vids)
+
     def _require_binding_record(self, vault, action):
         """Refuse ``action`` on a vault whose propose-time
         bindings do not re-derive (see
@@ -3621,7 +3669,19 @@ class Ledger:
         release or refund against an HP key, vault address,
         ML-DSA-65 pin or payout list edited after propose:
         those fields are what make the lock 2-of-2 backing
-        and the payout the owner's."""
+        and the payout the owner's. A vault address another
+        record also claims refuses here too (see
+        ``_reused_address_vaults``): fresh address per lock
+        is what keeps this vault's funding distinguishable
+        from every other vault's."""
+        if vault.get("vault_id") in self._reused_address_vaults():
+            raise LedgerError(
+                f"vault {vault.get('vault_id')} shares its "
+                "vault address with another record; refusing "
+                f"to {action} while fresh address per lock is "
+                "violated and this vault's funding is "
+                "indistinguishable by address from the other "
+                "vault's (fix the state file visibly first)")
         if vault.get("vault_id") in \
                 self._binding_record_mismatches():
             raise LedgerError(
@@ -3923,6 +3983,20 @@ class Ledger:
                 "the 2-of-2 backing or replace the "
                 "post-quantum half (fix the state file "
                 "visibly first)")
+        reused_address = self._reused_address_vaults()
+        if reused_address:
+            raise LedgerError(
+                f"vault record(s) {reused_address} share a "
+                "vault address with another record; refusing "
+                f"to {action} while fresh address per lock "
+                "is violated -- each binding re-derives "
+                "cleanly on its own, so only the cross-vault "
+                "check sees that two vaults' locks are linked "
+                "on chain and their funding is "
+                "indistinguishable by address (the booking "
+                "paths refuse to create these, so this is "
+                "pre-guard or hand-edited state; fix the "
+                "state file visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
             raise LedgerError(
@@ -6153,7 +6227,12 @@ class Ledger:
             # Vault addresses shared by two vaults: propose refuses
             # to create these (fresh address per lock), so a
             # non-empty list means a pre-guard or hand-edited state
-            # file whose locks are linked on chain.
+            # file whose locks are linked on chain. Booking
+            # transitions and the chain paths refuse while any
+            # exist (see _reused_address_vaults, which names the
+            # vaults; this list names the addresses).
+            "reused_address_mismatch_vaults":
+                self._reused_address_vaults(),
             "reused_vault_addresses": sorted(
                 addr for addr in {
                     v.get("vault_address")

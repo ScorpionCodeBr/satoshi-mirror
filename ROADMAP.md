@@ -1494,6 +1494,25 @@
   passes -- the log is evidence, not a signature. 2 new
   Python tests (377 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- Reused-address gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). Fresh address per lock was
+  enforced only at `propose` and flagged in `status()`
+  (`reused_vault_addresses`) for pre-guard state -- but each
+  record's binding re-derives cleanly on its own, so a
+  second vault bound to the first vault's address (same
+  party keys, its own creation entry naming them) passed
+  the binding audit and still booked, both vaults' locks
+  linked on chain and their funding indistinguishable by
+  address and amount (reproduced).
+  `_reused_address_vaults` now names every record sharing
+  a bound address (released vaults included, unbound
+  legacy records never count); `status()` flags
+  `reused_address_mismatch_vaults`; mint/burn/liquidate/
+  fund (sane-books gate) and the chain paths (binding
+  gate) refuse while any exist. 1 new Python test (378
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

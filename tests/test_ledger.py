@@ -1372,6 +1372,56 @@ class TestVaultAddressBinding(unittest.TestCase):
         self.assertEqual(led.status()["reused_vault_addresses"],
                          [self.BOUND])
 
+    def test_reused_address_refuses_booking_until_fixed(self):
+        # The flag alone was not a gate: a pre-guard second
+        # vault bound to the first vault's address -- same
+        # party keys, its own creation entry naming them, so
+        # each binding re-derives cleanly -- lit
+        # reused_vault_addresses yet still booked.
+        led = L.Ledger()
+        first = self._bound_vault(led)
+        point = L._point_mul(L._G, 3)
+        hp3 = (bytes([0x02 | (point[1] & 1)])
+               + point[0].to_bytes(32, "big")).hex()
+        second = led.propose("mAAPL", 1_000, BTC_CENTS, NOW,
+                             GENERATOR_PUBKEY, hp_pubkey_hex=hp3)
+        self.assertEqual(
+            led.status()["reused_address_mismatch_vaults"], [])
+        saved = {key: second[key] for key in (
+            "hp_pubkey", "vault_address", "aggregate_pubkey",
+            "taproot_output_key")}
+        for key in saved:
+            second[key] = first[key]
+        for entry in led.state["log"]:
+            if entry.get("vault_id") == second["vault_id"] \
+                    and entry.get("to") == "PROPOSED":
+                entry["detail"] = led._propose_detail(second)
+        self.assertEqual(
+            led.status()["binding_record_mismatch_vaults"], [])
+        self.assertEqual(
+            led.status()["reused_address_mismatch_vaults"],
+            sorted([first["vault_id"], second["vault_id"]]))
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(led.state["insurance_fund_cents"], 0)
+        # The chain paths refuse the reused vault too.
+        ev = {"txid": TXID,
+              "locked_sats": second["required_lock_sats"],
+              "confirmations": 3,
+              "vault_address": self.BOUND, "vout_index": 1}
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(second["vault_id"], ev, NOW)
+        self.assertEqual(second["state"], "PROPOSED")
+        # Fixed visibly, booking resumes.
+        second.update(saved)
+        for entry in led.state["log"]:
+            if entry.get("vault_id") == second["vault_id"] \
+                    and entry.get("to") == "PROPOSED":
+                entry["detail"] = led._propose_detail(second)
+        self.assertEqual(
+            led.status()["reused_address_mismatch_vaults"], [])
+        self.assertEqual(led.fund_insurance(100, NOW), 100)
+
     def test_lock_to_other_address_refused_state_unchanged(self):
         # A confirmed payment of the exact amount to a different
         # tb1p address (e.g. the user's own single-sig wallet) is
