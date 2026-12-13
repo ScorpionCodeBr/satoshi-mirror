@@ -2905,6 +2905,55 @@ class TestAccountingConservation(unittest.TestCase):
             self.assertEqual(led.state["insurance_fund_cents"], bad)
             self.assertEqual(led.state["log"], [])
 
+    def test_inflated_fund_liquidation_refused_state_unchanged(self):
+        # The audit flagged the inflated fund, but liquidation
+        # never consulted it: the phantom coverage drew the
+        # full gap and booked a zero haircut (reproduced).
+        led, vault = minted_ledger(1_000_000, 20_000)
+        led.state["insurance_fund_cents"] += 1_000_000
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"],
+            ["insurance_fund_cents"])
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(
+                vault["vault_id"],
+                signed_attestation("BTCUSD", BTC_CENTS // 2,
+                                   observed=NOW),
+                signed_attestation("mSPY", SPY_CENTS * 110 // 100,
+                                   observed=NOW),
+                ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertNotIn("liquidation", vault)
+        self.assertEqual(led.state["insurance_draws_cents"], 0)
+        self.assertEqual(led.state["haircuts_cents"], 0)
+
+    def test_mismatched_books_refuse_mint_burn_and_funding(self):
+        # Same gate at every booking transition: supply that no
+        # vault backs must not mint or burn on top of itself,
+        # and seeding must not launder mismatched books.
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1000, BTC_CENTS, NOW,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        led.state["synthetic_supply_cents"] = 999_999
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        led.state["synthetic_supply_cents"] = 0
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        led.state["fees_collected_cents"] += 1
+        with self.assertRaises(L.LedgerError):
+            led.burn(vault["vault_id"], "x", "x", "x", NOW)
+        self.assertEqual(vault["state"], "MINTED")
+        self.assertNotIn("redeem_fee_cents", vault)
+
     def test_pre_split_legacy_books_not_flagged(self):
         old = {"vaults": {}, "synthetic_supply_cents": 0,
                "fees_collected_cents": 7, "insurance_fund_cents": 3,

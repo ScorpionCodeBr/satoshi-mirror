@@ -1140,6 +1140,20 @@ still exempt); `fund_insurance` refuses corrupt books,
 state unchanged. 337 Python tests (+4), `simulate.py`
 exit 0. WP5 remains blocked only on faucet coins.
 
+**Audit-as-gate DONE 2026-12-13**: premise check -- that
+audit only *flagged* a mismatch in `status()`; the booking
+transitions consulted only the non-negative-integer check,
+so a hand-inflated fund (flagged `insurance_fund_cents`)
+still liquidated, drew the full US$ 999.92 gap from
+coverage that never existed, and booked a zero haircut
+(reproduced). A flag nobody is forced to read is not a
+gate: `_require_sane_books` now also refuses while any
+conservation identity fails, at mint, burn, liquidate and
+`fund_insurance`, state unchanged (pre-split legacy stays
+exempt via the audit itself). 339 Python tests (+2),
+`simulate.py` exit 0. WP5 remains blocked only on faucet
+coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

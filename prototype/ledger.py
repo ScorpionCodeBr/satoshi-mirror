@@ -1428,8 +1428,18 @@ class Ledger:
         arithmetic assume non-negative integer books; a negative
         fund books a negative draw and inflates the haircut by
         exactly the deficit, and a fractional one books
-        fractional cents into the draw. Corrupt books are fixed
-        visibly in the state file, never booked over.
+        fractional cents into the draw. Non-negative integers are
+        not enough, though: until 2026-12-13 the conservation
+        audit only *flagged* a mismatch in ``status()``, so a
+        hand-inflated insurance fund -- flagged
+        ``insurance_fund_cents`` -- still liquidated, drew the
+        full gap from coverage that never existed, and booked a
+        zero haircut (reproduced); inflated supply likewise
+        minted/burned on top of itself. A flag nobody is forced
+        to read is not a gate, so every transition that books
+        supply, fees, draws or seeding now refuses while any
+        audit identity fails. Corrupt books are fixed visibly in
+        the state file, never booked over.
         """
         corrupt = sorted(
             field for field in ACCOUNTING_FIELDS
@@ -1443,6 +1453,15 @@ class Ledger:
                 "on corrupt books (the draw/supply arithmetic "
                 "assumes sane books -- fix the state file "
                 "visibly first)")
+        _, mismatch = self._accounting_audit()
+        if mismatch:
+            raise LedgerError(
+                f"accounting field(s) {mismatch} do not "
+                f"re-derive from the vault records; refusing to "
+                f"{action} on books that fail the conservation "
+                "audit (an inflated fund or supply must not "
+                "book real draws or issuance -- fix the state "
+                "file visibly first)")
 
     @classmethod
     def load(cls, path):

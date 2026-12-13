@@ -1059,6 +1059,16 @@
   still exempt); `fund_insurance` refuses corrupt books.
   4 new Python tests (337 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+  Audit-as-gate DONE 13 Dec 2026: premise check -- the
+  conservation audit only flagged mismatches in `status()`;
+  mint/burn/liquidate/`fund_insurance` checked only
+  non-negative integers, so a hand-inflated fund still
+  liquidated and drew the full gap from phantom coverage
+  with a zero haircut (reproduced). `_require_sane_books`
+  now refuses every booking transition while any audit
+  identity fails, state unchanged. 2 new Python tests
+  (339 total), `simulate.py` exit 0. WP5 still blocked only
+  on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
