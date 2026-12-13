@@ -2089,6 +2089,86 @@ class TestSeizureBooking(unittest.TestCase):
                 vault["vault_id"], self._broadcast_evidence(vault),
                 NOW)
 
+    def test_fabricated_seizure_record_flagged_and_refused(self):
+        # Regression: the stored seizure record was never held
+        # to its log entries, so hand-writing seizure_txid /
+        # seized_sats / chain-verified and zeroing the
+        # unsettled sats (no entry, no chain evidence) cleared
+        # the unsettled and matured-refund flags and presented
+        # collateral still in the vault as recovered.
+        led = L.Ledger()
+        vault = self._liquidated(led)
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "seizure_record_mismatch_vaults"], [])
+        vault["seizure_txid"] = "56" * 32
+        vault["seized_sats"] = vault["locked_sats"] - 990
+        vault["seizure_chain_verified"] = True
+        vault["liquidation"]["collateral_sats_unsettled"] = 0
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "seizure_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.seizure_verified(vault["vault_id"],
+                                 self._evidence(vault), NOW)
+        with self.assertRaises(L.LedgerError):
+            led.record_seizure_broadcast(
+                vault["vault_id"],
+                self._broadcast_evidence(vault), NOW)
+        # Zeroing the unsettled sats alone flags the same way.
+        led2 = L.Ledger()
+        vault2 = self._liquidated(led2)
+        vault2["liquidation"]["collateral_sats_unsettled"] = 0
+        self.assertEqual(
+            led2.status(now_unix=NOW)[
+                "seizure_record_mismatch_vaults"],
+            [vault2["vault_id"]])
+
+    def test_deleted_or_edited_seizure_record_refused(self):
+        # Deleting a booked seizure must not let a second,
+        # different disposition book over the logged one (the
+        # lock UTXO spends once), and editing the booked
+        # outputs away from the log entry must flag.
+        led = L.Ledger()
+        vault = self._liquidated(led)
+        led.record_seizure_broadcast(
+            vault["vault_id"], self._broadcast_evidence(vault),
+            NOW)
+        led.seizure_verified(vault["vault_id"],
+                             self._evidence(vault), NOW)
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "seizure_record_mismatch_vaults"], [])
+        saved = {key: vault[key] for key in (
+            "seizure_txid", "seized_sats",
+            "seizure_chain_verified", "seizure_evidence",
+            "seizure_broadcast")}
+        for key in saved:
+            del vault[key]
+        vault["liquidation"]["collateral_sats_unsettled"] = \
+            vault["locked_sats"]
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "seizure_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.seizure_verified(
+                vault["vault_id"],
+                self._evidence(vault, txid="78" * 32), NOW)
+        self.assertNotIn("seizure_txid", vault)
+        vault.update(saved)
+        vault["liquidation"]["collateral_sats_unsettled"] = 0
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "seizure_record_mismatch_vaults"], [])
+        vault["seizure_evidence"]["outputs"][0]["address"] = \
+            OWNER_PAYOUT
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "seizure_record_mismatch_vaults"],
+            [vault["vault_id"]])
+
     def test_live_position_and_tampered_evidence_refused(self):
         led = L.Ledger()
         vault = self._liquidated(led, state="MINTED")

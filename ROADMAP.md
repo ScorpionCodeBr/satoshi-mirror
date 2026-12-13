@@ -1288,6 +1288,36 @@
   log is evidence, not a signature. 2 new Python tests
   (361 total), `simulate.py` exit 0. WP5 still blocked only
   on faucet coins.
+- Seizure-record gate DONE 2026-12-13 (this run): premise
+  check on the WP5 bottleneck (width frozen, no new asset).
+  The seizure booking paths validated the disposition before
+  booking and zeroed `collateral_sats_unsettled` -- the field
+  that stands the unsettled and matured-refund flags down --
+  but nothing held the stored record to the log entries
+  written when it booked: hand-writing `seizure_txid` /
+  `seized_sats` / `seizure_chain_verified` and zeroing the
+  unsettled sats (no log entry, no chain evidence) cleared
+  both flags and presented collateral still sitting in the
+  2-of-2 vault, refund maturing against it, as recovered,
+  and deleting a booked record let a second, different
+  disposition book over the logged one (both reproduced).
+  `_seizure_record_mismatches` now requires exactly one log
+  entry per record (broadcast and/or booked) naming it
+  identically (txid, every output destination and amount,
+  miner fee, confirmations on the booked entry), every field
+  the booking paths gated on still satisfied -- agreement
+  with the booked lock, the chain-checked lock evidence and
+  any broadcast record, never the pre-signed refund -- and
+  the unsettled sats zero exactly when a seizure is booked,
+  the whole lock otherwise; absent records + absent entries
+  stays the ordinary unsettled liquidation. `status()` flags
+  `seizure_record_mismatch_vaults`; mint/burn/liquidate/fund
+  (sane-books gate) and the seizure broadcast/booking paths
+  refuse while any exist. Honest limit: rewriting record and
+  log consistently still passes -- the log is evidence, not
+  a signature. 2 new Python tests (363 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -248,6 +248,20 @@ What is verified here, and what is not (stated plainly):
   the real locktime -- minted a minute before the actual
   refund matured, and deleting the record let a different
   refund be recorded over the logged one.
+- The seizure record is held to its log entries the same
+  way: exactly one entry per record (broadcast and/or
+  booked) naming it identically (txid, every output,
+  miner fee, confirmations), every field the booking paths
+  gated on still satisfied, and the unsettled sats zero
+  exactly when a seizure is booked, or mint/burn/
+  liquidate/fund and the seizure paths refuse and
+  ``status()`` flags ``seizure_record_mismatch_vaults``.
+  Until 2026-12-13 hand-writing ``seizure_txid`` and
+  zeroing the unsettled sats -- no log entry, no chain
+  evidence -- cleared the unsettled and matured-refund
+  flags and presented collateral still in the vault as
+  recovered, and deleting a booked record let a second,
+  different disposition book over the logged one.
 - The oracle pin is held to its log entry the same way: the
   ``pinned_oracle_pubkey`` field must be exactly the key the
   single ``ORACLE_PINNED`` log entry named (no entry, a second
@@ -2469,6 +2483,251 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _seizure_record_mismatches(self):
+        """Vault keys whose seizure record does not re-derive.
+
+        ``record_seizure_broadcast`` / ``seizure_verified``
+        validate the disposition before booking it -- this
+        vault's lock UTXO, outputs plus miner fee equal to the
+        full lock, never the pre-signed refund -- and booking
+        zeroes ``collateral_sats_unsettled``, which is what
+        stands the unsettled and matured-refund flags down.
+        Until 2026-12-13 nothing checked the stored record
+        against the log entries written when it booked:
+        hand-writing ``seizure_txid`` / ``seized_sats`` /
+        ``seizure_chain_verified`` and zeroing the unsettled
+        sats (no log entry, no chain evidence) cleared both
+        flags and presented collateral still sitting in the
+        2-of-2 vault -- with the refund maturing against it --
+        as recovered (reproduced); deleting a booked seizure
+        record likewise let a second, different disposition
+        book over the logged one, although the lock UTXO
+        spends once. A seizure record counts only when it
+        re-derives end to end: present only on LIQUIDATED /
+        DEFAULTED vaults; exactly one log entry per record
+        (broadcast and/or booked) naming it identically
+        (txid, every output destination and amount, miner
+        fee, confirmations on the booked entry); every field
+        the booking paths gated on still satisfied, including
+        agreement with the booked lock, the chain-checked
+        lock evidence and any broadcast record; and the
+        unsettled sats zero exactly when a seizure is booked,
+        the whole lock otherwise. Absent records + absent
+        entries is the ordinary unsettled liquidation
+        (``liquidation_collateral_unsettled_vaults`` judges
+        that); either one without the other mismatches.
+        Honest limit, same as the other record audits:
+        rewriting record and log consistently still passes --
+        Phase 2 needs the log anchored. Defensive by design
+        -- malformed records flag instead of crashing.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        def hex64(value):
+            return (isinstance(value, str) and len(value) == 64
+                    and all(c in "0123456789abcdef"
+                            for c in value.lower()))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        broadcast_entries = {}
+        booked_entries = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if not isinstance(entry, dict) \
+                        or not isinstance(entry.get("detail"), str):
+                    continue
+                if entry["detail"].startswith(
+                        "seizure broadcast "):
+                    broadcast_entries.setdefault(
+                        entry.get("vault_id"), []).append(entry)
+                elif entry["detail"].startswith("seizure ") \
+                        and " disposed of the lock: " \
+                        in entry["detail"]:
+                    booked_entries.setdefault(
+                        entry.get("vault_id"), []).append(entry)
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            broadcast = vault.get("seizure_broadcast")
+            evidence = vault.get("seizure_evidence")
+            booked = vault.get("seizure_txid") is not None
+            logged_broadcast = broadcast_entries.get(vid, [])
+            logged_booked = booked_entries.get(vid, [])
+            if broadcast is None and evidence is None \
+                    and not booked \
+                    and vault.get("seized_sats") is None \
+                    and not vault.get("seizure_chain_verified") \
+                    and not logged_broadcast and not logged_booked:
+                # No seizure claimed: the unsettled sats must
+                # still be the whole lock, or the zero alone
+                # presents the collateral as recovered.
+                liquidation = vault.get("liquidation")
+                if vault.get("state") in ("LIQUIDATED",
+                                          "DEFAULTED") \
+                        and isinstance(liquidation, dict) \
+                        and liquidation.get(
+                            "collateral_sats_unsettled") \
+                        != vault.get("locked_sats"):
+                    mismatches.append(vid)
+                continue
+            try:
+                lock_ev = vault.get("lock_evidence")
+                refund = vault.get("refund_evidence")
+                refund_txid = refund.get("txid") \
+                    if isinstance(refund, dict) else None
+
+                def evidence_ok(ev, confirmations):
+                    if not isinstance(ev, dict):
+                        return False
+                    outputs = ev.get("outputs")
+                    if not isinstance(outputs, list) \
+                            or not outputs:
+                        return False
+                    for output in outputs:
+                        if not isinstance(output, dict) \
+                                or not isinstance(
+                                    output.get("address"), str) \
+                                or not output["address"].startswith(
+                                    "tb1") \
+                                or output["address"] == ev.get(
+                                    "vault_address") \
+                                or not sane_int(output.get("sats")) \
+                                or output["sats"] <= 0:
+                            return False
+                    seized = sum(o["sats"] for o in outputs)
+                    return (
+                        ev.get("kind") == "seizure"
+                        and hex64(ev.get("txid"))
+                        and hex64(vault.get("lock_txid"))
+                        and ev["txid"].lower()
+                        != vault["lock_txid"].lower()
+                        and (not hex64(refund_txid)
+                             or ev["txid"].lower()
+                             != refund_txid.lower())
+                        and ev.get("lock_txid")
+                        == vault.get("lock_txid")
+                        and isinstance(lock_ev, dict)
+                        and ev.get("lock_vout_index")
+                        == lock_ev.get("vout_index")
+                        and ev.get("vault_address")
+                        == lock_ev.get("vault_address")
+                        and not self._vault_address_mismatch(vault)
+                        and sane_int(vault.get("locked_sats"))
+                        and ev.get("locked_sats")
+                        == vault["locked_sats"]
+                        and ev.get("seized_sats") == seized
+                        and sane_int(ev.get("miner_fee_sats"))
+                        and ev["miner_fee_sats"] >= 0
+                        and seized + ev["miner_fee_sats"]
+                        == vault["locked_sats"]
+                        and ev.get("onchain_fee_sats",
+                                   ev["miner_fee_sats"])
+                        == ev["miner_fee_sats"]
+                        and (not confirmations
+                             or (sane_int(ev.get("confirmations"))
+                                 and ev["confirmations"] >= 1)))
+
+                def destinations(ev):
+                    return ", ".join(
+                        f"{o['sats']} sats to {o['address']}"
+                        for o in ev["outputs"])
+
+                ok = vault.get("state") in ("LIQUIDATED",
+                                            "DEFAULTED")
+                if broadcast is None:
+                    ok = ok and not logged_broadcast
+                else:
+                    entry = logged_broadcast[0] \
+                        if len(logged_broadcast) == 1 else {}
+                    ok = ok and evidence_ok(broadcast, False) \
+                        and broadcast.get(
+                            "signature_verified") is True \
+                        and len(logged_broadcast) == 1 \
+                        and entry.get("from") == entry.get("to") \
+                        == vault.get("state") \
+                        and sane_int(entry.get("at_unix")) \
+                        and entry["at_unix"] >= 0 \
+                        and entry.get("detail") == (
+                            f"seizure broadcast "
+                            f"{broadcast.get('txid')} disposes "
+                            f"of the lock: "
+                            f"{destinations(broadcast)} (miner "
+                            f"fee {broadcast.get('miner_fee_sats')}"
+                            "); awaiting seizure-chain "
+                            "confirmation -- collateral still "
+                            "unsettled until then")
+                if not booked:
+                    ok = ok and evidence is None \
+                        and vault.get("seized_sats") is None \
+                        and not vault.get(
+                            "seizure_chain_verified") \
+                        and not logged_booked
+                else:
+                    entry = logged_booked[0] \
+                        if len(logged_booked) == 1 else {}
+                    ok = ok and evidence_ok(evidence, True) \
+                        and vault.get("seizure_txid") \
+                        == evidence.get("txid") \
+                        and vault.get("seized_sats") \
+                        == evidence.get("seized_sats") \
+                        and vault.get("seizure_chain_verified") \
+                        is True \
+                        and len(logged_booked) == 1 \
+                        and entry.get("from") == entry.get("to") \
+                        == vault.get("state") \
+                        and sane_int(entry.get("at_unix")) \
+                        and entry["at_unix"] >= 0 \
+                        and entry.get("detail") == (
+                            f"seizure {evidence.get('txid')} "
+                            f"disposed of the lock: "
+                            f"{destinations(evidence)} (miner "
+                            f"fee {evidence.get('miner_fee_sats')}"
+                            f", {evidence.get('confirmations')} "
+                            "conf, chain-checked; destination "
+                            "policy not judged)")
+                    if ok and broadcast is not None:
+                        ok = all(
+                            broadcast.get(key) == evidence.get(key)
+                            for key in ("txid", "outputs",
+                                        "seized_sats",
+                                        "miner_fee_sats"))
+                liquidation = vault.get("liquidation")
+                if ok and isinstance(liquidation, dict):
+                    ok = liquidation.get(
+                        "collateral_sats_unsettled") == (
+                            0 if booked
+                            else vault.get("locked_sats"))
+                if not ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
+    def _require_seizure_record(self, vault, action):
+        """Refuse ``action`` on a vault whose seizure record
+        does not re-derive (see ``_seizure_record_mismatches``).
+        The seizure paths do not run the full sane-books gate
+        -- they book no supply, fees or draws -- but they must
+        not broadcast or book a disposition over a record
+        that was fabricated or deleted after booking."""
+        if vault.get("vault_id") in \
+                self._seizure_record_mismatches():
+            raise LedgerError(
+                f"vault {vault.get('vault_id')} seizure record "
+                f"does not re-derive from its log entries and "
+                f"the booked lock; refusing to {action} while "
+                "a fabricated or deleted seizure could present "
+                "collateral still in the vault as recovered "
+                "(fix the state file visibly first)")
+
     def _require_refund_record(self, vault, action):
         """Refuse ``action`` on a vault whose refund record
         does not re-derive (see ``_refund_record_mismatches``).
@@ -2636,6 +2895,15 @@ class Ledger:
                 "could hide how soon the collateral becomes "
                 "spendable by the user alone (fix the state "
                 "file visibly first)")
+        seizure_record = self._seizure_record_mismatches()
+        if seizure_record:
+            raise LedgerError(
+                f"seizure record(s) {seizure_record} do not "
+                "re-derive from their log entries and the "
+                "booked lock; refusing to "
+                f"{action} while a fabricated seizure could "
+                "present collateral still in the vault as "
+                "recovered (fix the state file visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
             raise LedgerError(
@@ -4295,6 +4563,7 @@ class Ledger:
                 "DEFAULTED to broadcast a seized-collateral "
                 "disposition; spending a live position's lock "
                 "is not a seizure")
+        self._require_seizure_record(vault, "broadcast a seizure")
         self._require_refund_record(vault, "broadcast a seizure")
         lock_ev = vault.get("lock_evidence")
         if not lock_ev:
@@ -4440,6 +4709,7 @@ class Ledger:
                 f"vault is {vault['state']}, need LIQUIDATED or "
                 "DEFAULTED to book a seized-collateral disposition; "
                 "spending a live position's lock is not a seizure")
+        self._require_seizure_record(vault, "book a seizure")
         self._require_refund_record(vault, "book a seizure")
         lock_ev = vault.get("lock_evidence")
         if not lock_ev:
@@ -5193,6 +5463,17 @@ class Ledger:
             # any exist.
             "refund_record_mismatch_vaults":
                 self._refund_record_mismatches(),
+            # Seizure-record audit (see
+            # _seizure_record_mismatches): the disposition
+            # missing against its log entries, fabricated with
+            # no entry or chain evidence, edited (txid,
+            # outputs, amounts, verified flag), or the
+            # unsettled sats zeroed with nothing booked -- the
+            # record whose booking stands the unsettled and
+            # matured-refund flags down. Booking transitions
+            # and the seizure paths refuse while any exist.
+            "seizure_record_mismatch_vaults":
+                self._seizure_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix
