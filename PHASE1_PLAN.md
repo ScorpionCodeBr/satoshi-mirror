@@ -1193,6 +1193,23 @@ records keep their leniency there and stay flagged
 `simulate.py` exit 0. WP5 remains blocked only on faucet
 coins.
 
+**Duplicate-claim gate DONE 2026-12-13**: premise check --
+the booking paths refuse one lock UTXO backing two vaults,
+one release tx closing two, and one tx as both a lock and
+another vault's release, but a pre-guard or hand-edited
+duplicate was only flagged in `status()`
+(`duplicate_lock_utxos` / `duplicate_release_txids`), so
+copying a lock txid onto a second LOCKED record minted
+both -- 1,998 cents of supply against one 37,895-sat lock
+(reproduced); the lock/release cross-shape was not even
+flagged. `_claim_conflicts` mirrors the booking rules
+exactly (lock vouts must not overlap, an unnamed vout
+covers the whole tx, different named outputs of one tx
+stay legal) and `_require_sane_books` refuses mint, burn,
+liquidate and `fund_insurance` while any conflict exists,
+state unchanged. 345 Python tests (+2), `simulate.py`
+exit 0. WP5 remains blocked only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

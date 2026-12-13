@@ -1536,6 +1536,18 @@ class Ledger:
                 "it claims to be (edited terms must not book "
                 "supply, fees or draws -- fix the state file "
                 "visibly first)")
+        conflicts = self._claim_conflicts()
+        if conflicts:
+            raise LedgerError(
+                f"duplicate chain claim(s) {conflicts}; refusing "
+                f"to {action} while one lock UTXO backs two "
+                "vaults, one release tx closes two, or one tx "
+                "is both a lock and another vault's release "
+                "(the booking paths refuse to create these, so "
+                "this is pre-guard or hand-edited state -- a "
+                "flag in status() is not a gate, and minting "
+                "here would issue supply against sats counted "
+                "twice; fix the state file visibly first)")
 
     @classmethod
     def load(cls, path):
@@ -1746,6 +1758,47 @@ class Ledger:
             for txid in txids:
                 claims.setdefault(txid, set()).add(vid)
         return claims
+
+    def _claim_conflicts(self):
+        """Chain claims no booking path would have created.
+
+        ``_require_unclaimed_lock`` / ``_require_unclaimed_release``
+        refuse these at booking time, but until 2026-12-13 a
+        pre-guard or hand-edited duplicate was only *flagged* in
+        ``status()``: copying one vault's lock txid onto a second
+        LOCKED record minted both, issuing 1,998 cents of supply
+        against one 37,895-sat lock (reproduced). The conflict
+        shapes mirror the booking rules exactly: two vaults
+        claiming lock outputs of one tx whose vouts overlap (a
+        claim naming no vout covers every output), two vaults
+        claiming one release tx, or one tx booked as a lock for
+        one vault and a release for another. The same tx funding
+        two vaults through different named outputs stays legal.
+        """
+        conflicts = set()
+        lock_claims = self._lock_claims()
+        release_claims = self._release_claims()
+        by_txid = {}
+        for (txid, vout), vids in lock_claims.items():
+            by_txid.setdefault(txid, []).append((vout, vids))
+        for txid, claims in by_txid.items():
+            for i, (vout_a, vids_a) in enumerate(claims):
+                for vout_b, vids_b in claims[i + 1:]:
+                    if vids_a != vids_b and (
+                            vout_a is None or vout_b is None
+                            or vout_a == vout_b):
+                        conflicts.add(f"lock {txid}")
+                if len(vids_a) > 1:
+                    conflicts.add(f"lock {txid}:{vout_a}")
+            lock_vids = set().union(
+                *(vids for _vout, vids in claims))
+            release_vids = release_claims.get(txid, set())
+            if release_vids and lock_vids != release_vids:
+                conflicts.add(f"lock/release {txid}")
+        for txid, vids in release_claims.items():
+            if len(vids) > 1:
+                conflicts.add(f"release {txid}")
+        return sorted(conflicts)
 
     def _require_unclaimed_lock(self, vault, txid, vout_index=None):
         """One UTXO backs one vault, never two.

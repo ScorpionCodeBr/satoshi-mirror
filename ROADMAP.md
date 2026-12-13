@@ -1097,6 +1097,19 @@
   `vault_address_mismatch_vaults`. 2 new Python tests
   (343 total), `simulate.py` exit 0. WP5 still blocked only
   on faucet coins.
+  Duplicate-claim gate DONE 13 Dec 2026: premise check -- the
+  booking paths refuse one lock UTXO backing two vaults, one
+  release tx closing two, and one tx as both lock and another
+  vault's release, but a pre-guard/hand-edited duplicate was
+  only flagged in `status()`, so copying a lock txid onto a
+  second LOCKED record minted both (1,998 cents of supply
+  against one 37,895-sat lock, reproduced). `_claim_conflicts`
+  mirrors the booking rules (vout overlap, unnamed vout covers
+  the tx; different named outputs of one tx stay legal) and
+  `_require_sane_books` now refuses mint/burn/liquidate/
+  `fund_insurance` while any conflict exists, state unchanged.
+  2 new Python tests (345 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

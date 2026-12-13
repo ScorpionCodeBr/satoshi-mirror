@@ -1656,6 +1656,53 @@ class TestUtxoUniqueness(unittest.TestCase):
         self.assertEqual(status["duplicate_lock_utxos"], [f"{TXID}:1"])
         self.assertEqual(status["duplicate_release_txids"], ["12" * 32])
 
+    def test_duplicate_lock_claim_refuses_mint_and_fund(self):
+        # Regression: the duplicate above was only flagged in
+        # status(); copying one vault's lock txid onto a second
+        # LOCKED record minted both -- 1,998 cents of supply
+        # against one lock. Booking transitions now refuse while
+        # any claim conflict exists, state unchanged.
+        led = L.Ledger()
+        a = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        b = led.propose("mAAPL", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        led.lock(a["vault_id"], TXID, a["required_lock_sats"], 1, NOW)
+        b["state"] = "LOCKED"
+        b["lock_txid"] = TXID
+        b["locked_sats"] = b["required_lock_sats"]
+        for vault, asset, price in ((a, "mSPY", SPY_CENTS),
+                                    (b, "mAAPL", 35_405)):
+            with self.assertRaises(L.LedgerError):
+                led.mint(vault["vault_id"],
+                         signed_attestation(asset, price),
+                         ORACLE_PUBKEY, NOW, **mint_auth(vault))
+            self.assertEqual(vault["state"], "LOCKED")
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(led.state["synthetic_supply_cents"], 0)
+        self.assertEqual(led.state["insurance_fund_cents"], 0)
+        # Fixing the record visibly re-opens the gate.
+        b["lock_txid"] = "cd" * 32
+        led.mint(a["vault_id"], signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(a))
+        self.assertEqual(a["state"], "MINTED")
+
+    def test_lock_release_same_tx_across_vaults_refuses_mint(self):
+        # One tx booked as a's lock and b's release is a conflict
+        # even though neither duplicate list names it.
+        led = L.Ledger()
+        a = led.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        b = led.propose("mAAPL", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        led.lock(a["vault_id"], TXID, a["required_lock_sats"], 1, NOW)
+        b["release_txid"] = TXID
+        self.assertEqual(led.status()["duplicate_lock_utxos"], [])
+        self.assertEqual(led.status()["duplicate_release_txids"], [])
+        with self.assertRaises(L.LedgerError):
+            led.mint(a["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(a))
+        self.assertEqual(a["state"], "LOCKED")
+        self.assertEqual(led.state["synthetic_supply_cents"], 0)
+
 
 
 class TestRefundGate(unittest.TestCase):
