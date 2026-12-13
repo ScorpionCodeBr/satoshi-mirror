@@ -1151,6 +1151,27 @@
   `fund_insurance` while any exist. 2 new Python tests (349
   total), `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+  Mint-record re-derivation DONE 13 Dec 2026: premise check --
+  the liquidation audit re-derives debt from the recorded mint
+  attestation, but nothing checked that record itself (the
+  stored attestation carries no signature), so editing the
+  mint price 10x up shrank the debt basis 10x and a vault at a
+  real 60% CR after a BTC crash presented as 600%, with
+  liquidation refusing a position deep below the line and no
+  status flag firing (reproduced). `_mint_record_mismatches`
+  now requires the record present exactly on minted vaults,
+  both legs claiming Phase 1 provenance inside the dispersion
+  cap and fresh/unexpired at the logged mint time, collateral
+  and CR re-derived from the booked lock above the liquidation
+  line, and the mint log entry naming the same fee, prices,
+  source, collateral and CR; `status()` flags
+  `mint_record_mismatch_vaults` and `_require_sane_books`
+  refuses mint/burn/liquidate/`fund_insurance` while any
+  exist. Honest limit: rewriting record and log consistently
+  still passes -- Phase 2 needs the signed envelope stored and
+  re-verified, or the log anchored. 2 new Python tests (351
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

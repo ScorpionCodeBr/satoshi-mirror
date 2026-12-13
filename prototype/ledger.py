@@ -1728,6 +1728,123 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _mint_record_mismatches(self):
+        """Vault keys whose mint record does not re-derive.
+
+        The liquidation audit re-derives debt from the recorded
+        mint attestation, but until 2026-12-13 nothing checked
+        that record itself: editing the mint price 10x up (the
+        stored attestation carries no signature to re-verify)
+        shrank the debt basis 10x, so a vault at a real 60%
+        collateral ratio after a BTC crash presented as 600%
+        and liquidation refused a position deep below the line
+        -- the fund and the holders lost the seizure the math
+        exists to book (reproduced; no status flag fired). A
+        mint record counts only when it re-derives end to end:
+        present exactly on vaults that minted; both legs claim
+        the Phase 1 provenance with dispersion inside the cap;
+        both were fresh and unexpired at the logged mint time;
+        collateral and CR re-derive from the booked lock at
+        the recorded BTC price and sit above the liquidation
+        line (a vault is never born liquidatable); and the
+        mint log entry -- written at mint, before any edit --
+        names the same fee, asset price, source, collateral,
+        CR and BTC price. Honest limit, same as the state/log
+        audit: rewriting record and log consistently still
+        passes -- the log is evidence, not a signature; Phase 2
+        needs the signed envelope stored and re-verified (or
+        the log anchored). Defensive by design -- malformed
+        records flag instead of crashing.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        mint_entries = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if isinstance(entry, dict) \
+                        and entry.get("from") == "LOCKED" \
+                        and entry.get("to") == "MINTED":
+                    mint_entries.setdefault(
+                        entry.get("vault_id"), entry)
+        minted_states = ("MINTED", "BURNED", "RELEASED",
+                         "LIQUIDATED", "DEFAULTED")
+        record_keys = ("mint_attestation", "mint_btc_attestation",
+                       "mint_collateral_cents", "mint_cr_bps")
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            if vault.get("state") not in minted_states:
+                if any(vault.get(key) is not None
+                       for key in record_keys):
+                    mismatches.append(vid)
+                continue
+            try:
+                att = vault["mint_attestation"]
+                btc_att = vault["mint_btc_attestation"]
+                entry = mint_entries[vid]
+                mint_time = entry["at_unix"]
+                collateral = collateral_value_cents(
+                    vault["locked_sats"],
+                    btc_att["price_usd_cents"])
+                mint_cr = cr_bps(
+                    collateral,
+                    vault["minted_value_usd_cents"])
+                fee = fee_cents(
+                    vault["minted_value_usd_cents"], MINT_FEE_BPS)
+                detail = (
+                    f"mint fee {fee} cents, attested "
+                    f"{att['asset']} {att['price_usd_cents']} "
+                    f"cents via {att['source']}; collateral "
+                    f"{collateral} cents, CR {mint_cr} bps at "
+                    f"attested BTC "
+                    f"{btc_att['price_usd_cents']} cents; hybrid "
+                    "authorisation verified (Schnorr + "
+                    "ML-DSA-65)")
+                legs_ok = all(
+                    isinstance(leg, dict)
+                    and (leg.get("kind"), leg.get("source"))
+                    == PHASE1_ATTESTATION_PROVENANCE.get(
+                        leg.get("asset"))
+                    and sane_int(leg.get("price_usd_cents"))
+                    and leg["price_usd_cents"] >= 1
+                    and sane_int(leg.get("confidence_bps"))
+                    and 1 <= leg["confidence_bps"]
+                    <= MAX_CONFIDENCE_BPS
+                    and sane_int(leg.get("observed_at_unix"))
+                    and sane_int(leg.get("expires_at_unix"))
+                    and leg["observed_at_unix"]
+                    <= mint_time + MAX_CLOCK_SKEW_SECS
+                    and mint_time <= leg["expires_at_unix"]
+                    and mint_time - leg["observed_at_unix"]
+                    <= default_max_age_secs(leg)
+                    for leg in (att, btc_att))
+                if not sane_int(mint_time) \
+                        or att.get("asset") != vault.get("asset") \
+                        or btc_att.get("asset") != "BTCUSD" \
+                        or not legs_ok \
+                        or vault.get("mint_collateral_cents") \
+                        != collateral \
+                        or vault.get("mint_cr_bps") != mint_cr \
+                        or _at_or_below_liquidation_line(
+                            vault["locked_sats"],
+                            btc_att["price_usd_cents"],
+                            vault["minted_value_usd_cents"]) \
+                        or not isinstance(entry.get("detail"), str) \
+                        or not entry["detail"].startswith(detail):
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
     def _require_sane_books(self, action):
         """Refuse to book ``action`` on corrupt accounting state.
 
@@ -1797,6 +1914,16 @@ class Ledger:
                 f"in the log; refusing to {action} while a "
                 "draw/haircut split could restore coverage the "
                 "fund already paid out (fix the state file "
+                "visibly first)")
+        mint_record = self._mint_record_mismatches()
+        if mint_record:
+            raise LedgerError(
+                f"mint record(s) {mint_record} do not re-derive "
+                f"from the booked lock, the recorded mint "
+                f"attestations and the mint log entry; refusing "
+                f"to {action} while an edited mint price could "
+                "shrink the debt basis and make a liquidatable "
+                "vault present as healthy (fix the state file "
                 "visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
@@ -4286,6 +4413,14 @@ class Ledger:
             # transitions refuse while any exist.
             "liquidation_record_mismatch_vaults":
                 self._liquidation_record_mismatches(),
+            # Mint-record audit (see _mint_record_mismatches):
+            # records whose mint attestations/collateral/CR do
+            # not re-derive from the booked lock and the mint
+            # log entry -- an edited mint price shrinks the
+            # debt basis every later liquidation divides by.
+            # Booking transitions refuse while any exist.
+            "mint_record_mismatch_vaults":
+                self._mint_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix

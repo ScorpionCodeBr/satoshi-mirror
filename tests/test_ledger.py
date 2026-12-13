@@ -3308,5 +3308,78 @@ class TestLiquidationRecordRederivation(unittest.TestCase):
             led.fund_insurance(100, NOW)
 
 
+class TestMintRecordRederivation(unittest.TestCase):
+    """The mint record must re-derive, not just be read back.
+
+    Regression: the liquidation audit re-derives debt from the
+    recorded mint attestation, but nothing checked that record
+    -- editing the mint price 10x up shrank the debt basis 10x,
+    so a vault at a real 60% CR after a BTC crash presented as
+    600% and liquidation refused it (reproduced, no flag).
+    """
+
+    def test_edited_mint_price_cannot_hide_liquidatable_vault(self):
+        led, vault = minted_ledger(100_000)
+        led.fund_insurance(100_000, NOW)
+        self.assertEqual(
+            led.status(NOW)["mint_record_mismatch_vaults"], [])
+        vault["mint_attestation"]["price_usd_cents"] *= 10
+        self.assertEqual(
+            led.status(NOW)["mint_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        # Liquidation now refuses on the corrupt record, not on
+        # the flattering ratio the edit manufactured; booking
+        # anything else refuses too, state unchanged.
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(
+                vault["vault_id"],
+                signed_attestation("BTCUSD", BTC_CENTS // 3,
+                                   observed=NOW - 30),
+                signed_attestation("mSPY", SPY_CENTS,
+                                   observed=NOW - 30),
+                ORACLE_PUBKEY, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(vault["state"], "MINTED")
+        # Restoring the recorded price re-opens the gate and
+        # the real liquidation books.
+        vault["mint_attestation"]["price_usd_cents"] //= 10
+        self.assertEqual(
+            led.status(NOW)["mint_record_mismatch_vaults"], [])
+        led.liquidate(
+            vault["vault_id"],
+            signed_attestation("BTCUSD", BTC_CENTS // 3,
+                               observed=NOW - 30),
+            signed_attestation("mSPY", SPY_CENTS,
+                               observed=NOW - 30),
+            ORACLE_PUBKEY, NOW)
+        self.assertIn(vault["state"], ("LIQUIDATED", "DEFAULTED"))
+        self.assertEqual(
+            led.status(NOW)["mint_record_mismatch_vaults"], [])
+
+    def test_edited_mint_cr_and_misplaced_record_flag(self):
+        led, vault = minted_ledger()
+        # Inflating the recorded CR hides a thin mint from the
+        # thin_mint flag; re-derivation disagrees.
+        vault["mint_cr_bps"] += 10_000
+        self.assertEqual(
+            led.status(NOW)["mint_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        vault["mint_cr_bps"] -= 10_000
+        self.assertEqual(
+            led.status(NOW)["mint_record_mismatch_vaults"], [])
+        # A mint record on a vault that never minted flags too.
+        led2 = L.Ledger()
+        proposed = led2.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                                USER_PUBKEY)
+        proposed["mint_attestation"] = dict(
+            vault["mint_attestation"])
+        self.assertEqual(
+            led2.status(NOW)["mint_record_mismatch_vaults"],
+            [proposed["vault_id"]])
+
+
 if __name__ == "__main__":
     unittest.main()
