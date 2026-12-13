@@ -1421,6 +1421,64 @@ class Ledger:
                 "treasury_fees_cents", "insurance_fund_cents"))
         return negative, sorted(mismatch)
 
+    def _vault_identity_mismatches(self):
+        """Vault keys whose record is not the vault its id names.
+
+        ``propose`` binds every term into the id (owner, asset,
+        minted value, target CR, propose BTC price, required
+        lock, creation time, nonce -- see ``derive_vault_id``),
+        but until 2026-12-13 nothing ever re-derived it: editing
+        ``minted_value_usd_cents`` +10% after the lock minted
+        1,099 cents of supply against collateral sized for
+        1,000, the fee re-derived from the edited value, and
+        the conservation audit passed clean (reproduced); a
+        cloned MINTED record under a second key likewise
+        double-counted supply once the totals were edited to
+        match. The id is only a binding if it is checked, so a
+        record counts as itself only when its key, its recorded
+        ``vault_id`` and the id re-derived from its recorded
+        terms all agree, the required lock re-derives from
+        value/CR/price, and the terms are ones ``propose``
+        would have accepted (Phase 1 asset, Class A CR floor).
+        A legacy record missing the nonce/owner cannot prove
+        its identity and flags the same way. Defensive by
+        design -- malformed records flag instead of crashing.
+        """
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        mismatches = []
+        for vid, vault in vaults.items():
+            try:
+                if not isinstance(vault, dict) \
+                        or vault.get("vault_id") != vid \
+                        or vault.get("asset") not in PHASE1_ASSETS \
+                        or not isinstance(
+                            vault.get("collateral_ratio_bps"), int) \
+                        or isinstance(
+                            vault.get("collateral_ratio_bps"), bool) \
+                        or vault["collateral_ratio_bps"] \
+                        < CLASS_A_TARGET_CR_BPS \
+                        or vault.get("required_lock_sats") != lock_sats(
+                            vault.get("minted_value_usd_cents"),
+                            vault.get("collateral_ratio_bps"),
+                            vault.get(
+                                "btc_price_usd_cents_at_propose")) \
+                        or derive_vault_id(
+                            vault.get("user_pubkey"),
+                            vault.get("asset"),
+                            vault.get("minted_value_usd_cents"),
+                            vault.get("collateral_ratio_bps"),
+                            vault.get(
+                                "btc_price_usd_cents_at_propose"),
+                            vault.get("required_lock_sats"),
+                            vault.get("created_at_unix"),
+                            vault.get("vault_nonce")) != vid:
+                    mismatches.append(vid)
+            except (LedgerError, TypeError, ValueError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
     def _require_sane_books(self, action):
         """Refuse to book ``action`` on corrupt accounting state.
 
@@ -1462,6 +1520,15 @@ class Ledger:
                 "audit (an inflated fund or supply must not "
                 "book real draws or issuance -- fix the state "
                 "file visibly first)")
+        identity = self._vault_identity_mismatches()
+        if identity:
+            raise LedgerError(
+                f"vault record(s) {identity} do not re-derive "
+                f"from the terms their vault id binds; refusing "
+                f"to {action} on a record that is not the vault "
+                "it claims to be (edited terms must not book "
+                "supply, fees or draws -- fix the state file "
+                "visibly first)")
 
     @classmethod
     def load(cls, path):
@@ -3826,6 +3893,15 @@ class Ledger:
                 negative_accounting_fields,
             "accounting_mismatch_fields":
                 accounting_mismatch_fields,
+            # Identity audit (see _vault_identity_mismatches):
+            # records whose key/recorded id/terms do not
+            # re-derive to one another -- edited terms, a
+            # cloned record under a second key, or a legacy
+            # record that cannot prove its identity. Booking
+            # transitions refuse while any exist; a flagged
+            # vault is not WP5 evidence.
+            "vault_identity_mismatch_vaults":
+                self._vault_identity_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix

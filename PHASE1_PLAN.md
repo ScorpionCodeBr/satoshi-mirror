@@ -1154,6 +1154,26 @@ exempt via the audit itself). 339 Python tests (+2),
 `simulate.py` exit 0. WP5 remains blocked only on faucet
 coins.
 
+**Vault-identity re-derivation DONE 2026-12-13**: premise
+check -- `propose` binds every term into the vault id, but
+nothing ever re-derived it, so editing
+`minted_value_usd_cents` +10% after the lock minted 1,099
+cents against collateral sized for 1,000 with a clean
+conservation audit (the fee re-derives from the edited
+value), and a MINTED record cloned under a second key
+double-counted supply once totals were edited to match
+(both reproduced). `_vault_identity_mismatches` now
+requires key, recorded `vault_id` and the id re-derived
+from the recorded terms to agree, the required lock to
+re-derive from value/CR/price, and the terms to be ones
+`propose` would accept; `status()` flags
+`vault_identity_mismatch_vaults` and the booking
+transitions (mint, burn, liquidate, `fund_insurance`)
+refuse while any exist, state unchanged. A legacy record
+missing its nonce/owner cannot prove its identity and
+flags the same way. 341 Python tests (+2), `simulate.py`
+exit 0. WP5 remains blocked only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

@@ -345,6 +345,70 @@ class TestVaultId(unittest.TestCase):
                      mldsa_verifier=lambda *a: True)
         self.assertEqual(vault["state"], "MINTED")
 
+    def test_edited_terms_cannot_mint(self):
+        # Regression: the id binds the terms at propose, but
+        # nothing re-derived it, so editing the minted value
+        # +10% after the lock minted 1,099 cents against
+        # collateral sized for 1,000 and the conservation
+        # audit passed clean (the fee re-derived from the
+        # edited value).
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        self.assertEqual(
+            led.status()["vault_identity_mismatch_vaults"], [])
+        vault["minted_value_usd_cents"] = 1_100
+        self.assertEqual(
+            led.status()["vault_identity_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")  # unchanged
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+
+    def test_cloned_record_cannot_book(self):
+        # A MINTED record cloned under a second key, totals
+        # edited to match, double-counted supply with a clean
+        # conservation audit; the clone's key is not the id
+        # its terms derive, so booking refuses and status
+        # flags it. A record stripped of its nonce likewise
+        # cannot prove its identity.
+        import copy
+        led, vault = minted_ledger()
+        led.state["vaults"]["ff" * 32] = copy.deepcopy(vault)
+        for field in ("synthetic_supply_cents",
+                      "fees_collected_cents",
+                      "insurance_fees_cents",
+                      "treasury_fees_cents"):
+            led.state[field] *= 2
+        led.state["insurance_fund_cents"] = \
+            led.state["insurance_fees_cents"]
+        self.assertEqual(
+            led.status()["accounting_mismatch_fields"], [])
+        self.assertEqual(
+            led.status()["vault_identity_mismatch_vaults"],
+            ["ff" * 32])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        del led.state["vaults"]["ff" * 32]
+        for field in ("synthetic_supply_cents",
+                      "fees_collected_cents",
+                      "insurance_fees_cents",
+                      "treasury_fees_cents"):
+            led.state[field] //= 2
+        led.state["insurance_fund_cents"] = \
+            led.state["insurance_fees_cents"]
+        del vault["vault_nonce"]
+        self.assertEqual(
+            led.status()["vault_identity_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+
 
 class TestAttestationGates(unittest.TestCase):
     def _locked(self):

@@ -1069,6 +1069,19 @@
   identity fails, state unchanged. 2 new Python tests
   (339 total), `simulate.py` exit 0. WP5 still blocked only
   on faucet coins.
+  Vault-identity re-derivation DONE 13 Dec 2026: premise
+  check -- the vault id binds every term at propose but was
+  never re-derived, so editing the minted value +10% after
+  the lock minted 1,099 cents against collateral sized for
+  1,000 with a clean conservation audit, and a cloned
+  MINTED record under a second key double-counted supply
+  (both reproduced). Key, recorded id and re-derived id
+  must now agree (required lock re-derives too, terms must
+  be propose-legal); `status()` flags
+  `vault_identity_mismatch_vaults` and mint/burn/
+  liquidate/`fund_insurance` refuse while any exist. 2 new
+  Python tests (341 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
