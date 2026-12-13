@@ -2717,5 +2717,68 @@ class TestMaxMoneyCeiling(unittest.TestCase):
             [vault["vault_id"]])
 
 
+class TestMonotonicVaultTime(unittest.TestCase):
+    """Vault timelines never run backwards (2026-12-13).
+
+    Every time gate (attestation freshness/expiry, refund 6h
+    lead, refund maturity) is evaluated against the
+    caller-supplied now_unix, and nothing tied it to the
+    vault's history: a lock booked a year before its proposal
+    was accepted, and backdating made a soon-maturing refund
+    pass its lead check. Equal timestamps stay legal.
+    """
+
+    def test_backdated_lock_and_mint_refused_equal_time_ok(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1000, BTC_CENTS, NOW,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        with self.assertRaises(L.LedgerError):
+            led.lock(vault["vault_id"], TXID,
+                     vault["required_lock_sats"], 1,
+                     NOW - 365 * 86_400)
+        self.assertEqual(vault["state"], "PROPOSED")
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW - 1, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.state["synthetic_supply_cents"], 0)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "MINTED")
+
+    def test_backdated_refund_record_cannot_pass_lead_check(self):
+        led = L.Ledger()
+        hp_point = L._point_mul(L._G, 2)
+        hp_pubkey = (bytes([0x02 | (hp_point[1] & 1)])
+                     + hp_point[0].to_bytes(32, "big")).hex()
+        vault = led.propose("mSPY", 1000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=hp_pubkey)
+        # Locktime 1h ahead: inside the 6h lead at NOW, but a
+        # backdated record time would have made it look fine.
+        evidence = refund_evidence(vault, locktime=NOW + 3_600)
+        with self.assertRaises(L.LedgerError):
+            led.record_refund(vault["vault_id"], evidence,
+                              NOW - 86_400)
+        self.assertNotIn("refund_evidence", vault)
+        with self.assertRaises(L.LedgerError):  # lead check itself
+            led.record_refund(vault["vault_id"], evidence, NOW)
+        record_refund_for(led, vault)  # proper 7-day refund at NOW
+        self.assertIn("refund_evidence", vault)
+
+    def test_status_flags_out_of_order_log_vaults(self):
+        led, vault = minted_ledger()
+        self.assertEqual(
+            led.status(NOW)["out_of_order_log_vaults"], [])
+        led.state["log"][1]["at_unix"] = NOW - 1  # pre-guard
+        self.assertEqual(
+            led.status(NOW)["out_of_order_log_vaults"],
+            [vault["vault_id"]])
+
+
 if __name__ == "__main__":
     unittest.main()

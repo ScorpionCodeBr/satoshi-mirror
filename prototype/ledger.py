@@ -1268,11 +1268,57 @@ class Ledger:
         except KeyError:
             raise LedgerError(f"unknown vault {vault_id!r}")
 
+    def _require_monotonic_vault_time(self, vault, now_unix,
+                                      action):
+        """A vault's timeline never runs backwards.
+
+        Every time gate in this ledger -- attestation freshness
+        and expiry, the refund's 6h minimum lead at record and
+        at mint, refund maturity -- is evaluated against the
+        caller-supplied ``now_unix`` (the CLI's ``--now``), and
+        until 2026-12-13 nothing tied that value to the vault's
+        own history: a lock booked a year before its proposal
+        was accepted (reproduced), and the same backdating makes
+        a soon-maturing refund pass its lead check and a stale
+        attestation verify as fresh, because both gates ask
+        "how far is the deadline from now?" of a now the caller
+        chose in the past. The floor is the latest integer
+        timestamp already logged for this vault (its creation
+        time included, in case the log was trimmed); equal
+        timestamps stay legal -- same-second transitions are
+        the demo norm. Honest limit: this bounds backdating to
+        the vault's last recorded event, it does not prove the
+        clock -- a first event, or one after a long idle gap,
+        can still be stamped earlier than wall-clock reality.
+        Phase 2 needs a trusted clock / chain-time anchor.
+        """
+        floor = vault.get("created_at_unix")
+        if isinstance(floor, bool) or not isinstance(floor, int):
+            floor = None
+        for entry in self.state.get("log", []):
+            if not isinstance(entry, dict) \
+                    or entry.get("vault_id") != vault["vault_id"]:
+                continue
+            at = entry.get("at_unix")
+            if isinstance(at, int) and not isinstance(at, bool) \
+                    and (floor is None or at > floor):
+                floor = at
+        if floor is not None and now_unix < floor:
+            raise LedgerError(
+                f"{action} time {now_unix} is before this "
+                f"vault's last recorded event at {floor}; "
+                "refusing to run the vault timeline backwards "
+                "(backdating would defeat the attestation "
+                "freshness and refund-lead gates evaluated "
+                "against now)")
+
     def _transition(self, vault, expected, new_state, now_unix, detail):
         # Backstop: every caller guards its own now_unix, but the
         # log this writes is the WP5 evidence record, so no path
         # may ever stamp it with a fractional/string/negative time.
         _require_int(now_unix, "transition time", 0)
+        self._require_monotonic_vault_time(
+            vault, now_unix, f"transition to {new_state}")
         if vault["state"] != expected:
             raise LedgerError(
                 f"vault is {vault['state']}, need {expected} "
@@ -1819,6 +1865,8 @@ class Ledger:
                 f"{evidence.get('txid')} -- both remain valid "
                 "spends and the earlier locktime governs, so "
                 "replacing the record would hide it")
+        self._require_monotonic_vault_time(
+            vault, now_unix, "refund record")
         vault["refund_evidence"] = evidence
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": vault["vault_id"],
@@ -1981,6 +2029,8 @@ class Ledger:
         vault_address = evidence["vault_address"]
         locked = evidence["locked_sats"]
         vout_index = evidence["vout_index"]
+        self._require_monotonic_vault_time(
+            vault, now_unix, "lock broadcast record")
         vault["lock_broadcast"] = evidence
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": vault["vault_id"],
@@ -2447,6 +2497,8 @@ class Ledger:
         paid = evidence["paid_sats"]
         nominal = release_sats(vault["locked_sats"])
         user_address = evidence["user_address"]
+        self._require_monotonic_vault_time(
+            vault, now_unix, "release broadcast record")
         vault["release_broadcast"] = evidence
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": vault["vault_id"],
@@ -2664,6 +2716,8 @@ class Ledger:
                 "already broadcast for this vault; refusing "
                 f"{evidence['txid']}")
         self._require_unclaimed_release(vault, evidence["txid"])
+        self._require_monotonic_vault_time(
+            vault, now_unix, "refund broadcast record")
         vault["refund_broadcast"] = evidence
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": vault["vault_id"],
@@ -2838,6 +2892,8 @@ class Ledger:
         existing = vault.get("seizure_broadcast")
         if existing and existing.get("txid", "").lower() == txid.lower():
             return vault
+        self._require_monotonic_vault_time(
+            vault, now_unix, "seizure broadcast record")
         vault["seizure_broadcast"] = evidence
         destinations = ", ".join(
             f"{o['sats']} sats to {o['address']}"
@@ -2967,6 +3023,8 @@ class Ledger:
                 f"booked for this vault; refusing {txid} (the "
                 "lock UTXO spends once -- resolve manually)")
         self._require_unclaimed_release(vault, txid)
+        self._require_monotonic_vault_time(
+            vault, now_unix, "seizure settlement")
         vault["seizure_txid"] = txid
         vault["seized_sats"] = seized
         vault["seizure_chain_verified"] = True
@@ -3184,6 +3242,26 @@ class Ledger:
             for asset in PHASE1_ASSETS + ("BTCUSD",)
             if self._latest_attestation_observed_at(asset)
             is not None}
+        # Timeline audit: vaults whose logged events run
+        # backwards -- pre-guard or hand-edited state, since
+        # every transition/record now refuses a now_unix before
+        # the vault's last recorded event. A backwards stamp
+        # means the freshness / refund-lead gates were (or
+        # could have been) evaluated against a backdated now.
+        out_of_order_log_vaults = set()
+        latest_log_at_by_vault = {}
+        for entry in self.state.get("log", []):
+            if not isinstance(entry, dict):
+                continue
+            vid, at = entry.get("vault_id"), entry.get("at_unix")
+            if vid is None or not isinstance(at, int) \
+                    or isinstance(at, bool):
+                continue
+            latest = latest_log_at_by_vault.get(vid)
+            if latest is not None and at < latest:
+                out_of_order_log_vaults.add(vid)
+            if latest is None or at > latest:
+                latest_log_at_by_vault[vid] = at
 
         return {
             "vaults": {vid: v["state"]
@@ -3518,6 +3596,8 @@ class Ledger:
                 or isinstance(entry.get("at_unix"), bool)
                 or not isinstance(entry.get("at_unix"), int)
                 or entry["at_unix"] < 0],
+            "out_of_order_log_vaults": sorted(
+                out_of_order_log_vaults),
             # Dust-lock audit: vaults whose required (or booked)
             # lock is below the dust floor -- pre-guard or
             # hand-edited state, since propose now refuses them.

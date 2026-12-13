@@ -1086,6 +1086,22 @@ flags `non_integer_log_timestamps`. 326 Python tests (+3),
 `simulate.py` exit 0. WP5 remains blocked only on faucet
 coins.
 
+**Monotonic vault time DONE 2026-12-13**: every time gate
+(attestation freshness/expiry, refund 6h lead, refund
+maturity) is evaluated against the caller-supplied
+`now_unix`, and nothing tied it to the vault's history -- a
+lock booked a year before its proposal was accepted
+(reproduced), and backdating defeated the lead/freshness
+gates. `_require_monotonic_vault_time` refuses any
+transition or record stamped before the vault's last logged
+event (equal timestamps legal), in `_transition` as a
+backstop and before every non-transition record mutates;
+`status()` flags `out_of_order_log_vaults`. Honest limit:
+bounds backdating to the last recorded event, does not
+prove the clock (Phase 2: trusted clock / chain-time
+anchor). 329 Python tests (+3), `simulate.py` exit 0. WP5
+remains blocked only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

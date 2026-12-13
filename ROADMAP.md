@@ -1014,6 +1014,23 @@
   `status()` flags `non_integer_log_timestamps` for pre-guard
   or hand-edited logs. 3 new Python tests (326 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+  Monotonic vault time DONE 13 Dec 2026: premise check --
+  every time gate (attestation freshness/expiry, the refund
+  6h lead at record and mint, refund maturity) is evaluated
+  against the caller-supplied `now_unix`, and nothing tied it
+  to the vault's own history, so a lock booked a year before
+  its proposal was accepted (reproduced) and backdating made
+  a soon-maturing refund pass its lead check and a stale
+  attestation verify as fresh. `_require_monotonic_vault_time`
+  now refuses any transition or record stamped before the
+  vault's last logged event (creation time included; equal
+  timestamps stay legal), checked in `_transition` as a
+  backstop and before every non-transition record mutates;
+  `status()` flags `out_of_order_log_vaults`. Honest limit:
+  this bounds backdating to the last recorded event, it does
+  not prove the clock -- Phase 2 needs a trusted clock /
+  chain-time anchor. 3 new Python tests (329 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
