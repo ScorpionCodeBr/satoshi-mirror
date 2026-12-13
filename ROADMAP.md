@@ -999,6 +999,21 @@
   3 new Python tests (323 total), Rust assertions extended (62
   total), clippy/fmt clean, `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+  Integer-domain guard, second half DONE 13 Dec 2026: premise
+  check -- the first pass guarded only propose/lock/
+  fund_insurance and the attestation fields, so `mint` with a
+  fractional `now_unix` still minted and wrote a float into the
+  transition log (the WP5 evidence record), `pin_oracle` did
+  the same, and the fee/collateral/CR helpers still returned
+  floats (all reproduced). `_require_int` now guards every
+  `now_unix` entry point (mint/burn/liquidate/release, the
+  record/verified chain paths, `verify_attestation`,
+  `pin_oracle`, `status`), `_transition` re-checks as a
+  backstop so no path can stamp the log with a non-integer
+  time, the math helpers refuse non-integer inputs, and
+  `status()` flags `non_integer_log_timestamps` for pre-guard
+  or hand-edited logs. 3 new Python tests (326 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

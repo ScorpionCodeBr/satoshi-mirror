@@ -1074,6 +1074,18 @@ of truncating; `status()` flags `over_max_money_lock_vaults`.
 clippy/fmt clean, `simulate.py` exit 0. WP5 remains blocked
 only on faucet coins.
 
+**Integer-domain guard, second half DONE 2026-12-13**: the
+first pass guarded only propose/lock/fund_insurance and the
+attestation fields, so a fractional `now_unix` still minted
+and wrote a float into the transition log (the WP5 evidence
+record), and the fee/collateral/CR helpers still returned
+floats (reproduced). Every `now_unix` entry point now routes
+through `_require_int`, `_transition` re-checks as a backstop,
+the math helpers refuse non-integer inputs, and `status()`
+flags `non_integer_log_timestamps`. 326 Python tests (+3),
+`simulate.py` exit 0. WP5 remains blocked only on faucet
+coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

@@ -347,7 +347,13 @@ def _require_int(value, label, minimum=None, maximum=None):
     refused too: it is an ``int`` subclass, and ``True`` is not
     one cent. Every public entry point that takes money, sats or
     a timestamp routes through here; refusals are LedgerError,
-    state unchanged.
+    state unchanged. (The first pass guarded only propose/lock/
+    fund_insurance and the attestation fields, so a fractional
+    ``now_unix`` still minted and wrote a float into the
+    transition log -- the WP5 evidence record -- and the fee/
+    collateral helpers still returned floats; the guard now
+    covers every ``now_unix`` entry point, ``_transition`` as a
+    backstop, and those helpers.)
     """
     if isinstance(value, bool) or not isinstance(value, int):
         raise LedgerError(
@@ -391,6 +397,8 @@ def release_sats(locked_sats, redeem_fee_bps=REDEEM_FEE_BPS):
 
 
 def fee_cents(value_usd_cents, fee_bps):
+    _require_int(value_usd_cents, "fee base value (cents)", 0)
+    _require_int(fee_bps, "fee (bps)", 0, BPS_DENOM)
     return _round_half_up(value_usd_cents * fee_bps, BPS_DENOM)
 
 
@@ -398,17 +406,20 @@ def split_fee(fee):
     """(insurance, treasury) for a mint/redeem fee, WHITEPAPER.md
     fee table. An odd cent goes to the insurance fund: the fund is
     the solvency backstop, the treasury can wait a cent."""
+    _require_int(fee, "fee (cents)", 0)
     insurance = _round_half_up(fee * FEE_INSURANCE_SHARE_BPS, BPS_DENOM)
     return insurance, fee - insurance
 
 
 def collateral_value_cents(locked_sats, btc_price_usd_cents):
+    _require_int(locked_sats, "locked sats", 0)
+    _require_int(btc_price_usd_cents, "BTC price (cents)", 1)
     return _round_half_up(locked_sats * btc_price_usd_cents, SATS_PER_BTC)
 
 
 def cr_bps(collateral_cents, debt_cents):
-    if debt_cents <= 0:
-        raise LedgerError("debt must be positive")
+    _require_int(collateral_cents, "collateral (cents)", 0)
+    _require_int(debt_cents, "debt (cents)", 1)
     return _round_half_up(collateral_cents * BPS_DENOM, debt_cents)
 
 
@@ -896,6 +907,7 @@ def verify_attestation(signed, pinned_oracle_pubkey_hex, now_unix,
     Python verifier accepts exactly the payloads the Rust signer
     can produce.
     """
+    _require_int(now_unix, "verification time", 0)
     if not isinstance(signed, dict):
         raise LedgerError("signed attestation must be an object")
     att = signed.get("attestation") or {}
@@ -1088,6 +1100,7 @@ class Ledger:
         refused -- rotation is a deliberate, visible act (new
         ledger / Phase 2 threshold set), never a silent swap.
         """
+        _require_int(now_unix, "oracle pin time", 0)
         if not isinstance(pubkey_hex, str):
             raise LedgerError("oracle pubkey must be hex")
         pubkey_hex = pubkey_hex.strip().lower()
@@ -1256,6 +1269,10 @@ class Ledger:
             raise LedgerError(f"unknown vault {vault_id!r}")
 
     def _transition(self, vault, expected, new_state, now_unix, detail):
+        # Backstop: every caller guards its own now_unix, but the
+        # log this writes is the WP5 evidence record, so no path
+        # may ever stamp it with a fractional/string/negative time.
+        _require_int(now_unix, "transition time", 0)
         if vault["state"] != expected:
             raise LedgerError(
                 f"vault is {vault['state']}, need {expected} "
@@ -1707,6 +1724,7 @@ class Ledger:
         the one that governs, so silently replacing the record
         would hide it.
         """
+        _require_int(now_unix, "refund record time", 0)
         vault = self._vault(vault_id)
         if vault["state"] not in ("PROPOSED", "LOCKED", "MINTED"):
             raise LedgerError(
@@ -1838,6 +1856,7 @@ class Ledger:
         a caller cannot pair evidence for a smaller lock with this
         vault. The full evidence is recorded on the vault.
         """
+        _require_int(now_unix, "lock time", 0)
         vault = self._vault(vault_id)
         self._require_bound_vault_address(
             vault, evidence.get("vault_address"), "lock")
@@ -1953,6 +1972,7 @@ class Ledger:
         replacement or an operator error, either way a human
         decision. Re-recording the same txid is idempotent.
         """
+        _require_int(now_unix, "lock broadcast time", 0)
         vault = self._vault(vault_id)
         txid = self._require_lock_broadcastable(vault, evidence)
         existing = vault.get("lock_broadcast")
@@ -2122,6 +2142,7 @@ class Ledger:
         chain-checked at all: caller-supplied lock numbers are
         not backing an operator mint may issue against.
         """
+        _require_int(now_unix, "mint time", 0)
         vault = self._vault(vault_id)
         if vault["state"] != "LOCKED":
             raise LedgerError(f"vault is {vault['state']}, need LOCKED to mint")
@@ -2260,6 +2281,7 @@ class Ledger:
         clean-looking burn, so a spent lock refuses, state
         unchanged, as an incident.
         """
+        _require_int(now_unix, "burn time", 0)
         vault = self._vault(vault_id)
         if vault["state"] != "MINTED":
             raise LedgerError(f"vault is {vault['state']}, need MINTED to burn")
@@ -2307,6 +2329,7 @@ class Ledger:
         path is ``release_verified`` (release-chain), which books
         the amount actually paid from chain-checked evidence.
         """
+        _require_int(now_unix, "release time", 0)
         vault = self._vault(vault_id)
         if len(txid) != 64 or any(c not in "0123456789abcdef"
                                   for c in txid.lower()):
@@ -2415,6 +2438,7 @@ class Ledger:
         human decision, not a silent overwrite. Re-recording the
         same txid is idempotent (safe retry after a crash).
         """
+        _require_int(now_unix, "release broadcast time", 0)
         vault = self._vault(vault_id)
         txid = self._require_release_broadcastable(vault, evidence)
         existing = vault.get("release_broadcast")
@@ -2443,6 +2467,7 @@ class Ledger:
         decomposition must sum exactly. Books the amount actually
         paid to the user, not the nominal release.
         """
+        _require_int(now_unix, "release time", 0)
         vault = self._vault(vault_id)
         lock_ev = vault.get("lock_evidence")
         if not lock_ev:
@@ -2612,6 +2637,7 @@ class Ledger:
         ``refund_verified`` confirms this same txid on chain.
         Re-recording the same txid is idempotent (safe retry).
         """
+        _require_int(now_unix, "refund broadcast time", 0)
         vault = self._vault(vault_id)
         self._require_refund_settleable(vault, "refund broadcast")
         recorded = self._require_recorded_refund_settlement(
@@ -2657,6 +2683,7 @@ class Ledger:
         vault, so returning the full lock closes it cleanly and
         supply does not move. Books the amount actually paid.
         """
+        _require_int(now_unix, "refund settlement time", 0)
         vault = self._vault(vault_id)
         self._require_refund_settleable(vault, "refund-chain")
         self._require_recorded_refund_settlement(
@@ -2805,6 +2832,7 @@ class Ledger:
         this way; the non-cooperative path is the DLC CET
         machinery (research/sota-dlc.md), not this ledger.
         """
+        _require_int(now_unix, "seizure broadcast time", 0)
         vault = self._vault(vault_id)
         txid = self._require_seizure_broadcastable(vault, evidence)
         existing = vault.get("seizure_broadcast")
@@ -2843,6 +2871,7 @@ class Ledger:
         different disposition. Re-booking the same txid is
         idempotent (safe retry after a crash).
         """
+        _require_int(now_unix, "seizure settlement time", 0)
         vault = self._vault(vault_id)
         if vault["state"] not in ("LIQUIDATED", "DEFAULTED"):
             raise LedgerError(
@@ -2985,6 +3014,7 @@ class Ledger:
         price liquidation would hide exactly the failure the
         insurance accounting exists to surface.
         """
+        _require_int(now_unix, "liquidation time", 0)
         vault = self._vault(vault_id)
         if vault["state"] != "MINTED":
             raise LedgerError(
@@ -3070,6 +3100,8 @@ class Ledger:
         return self.state["insurance_fund_cents"]
 
     def status(self, now_unix=None):
+        if now_unix is not None:
+            _require_int(now_unix, "status time", 0)
         supply = self.state["synthetic_supply_cents"]
         # When each vault minted / liquidated, from the transition
         # log: the stale-attestation flag below ages the recorded
@@ -3473,6 +3505,19 @@ class Ledger:
                     "haircuts_cents")
                 if isinstance(self.state.get(field), bool)
                 or not isinstance(self.state.get(field), int)),
+            # Same audit for the transition log itself: indexes of
+            # entries whose at_unix is not a non-negative integer
+            # (a fractional mint time booked before the now_unix
+            # guard covered every entry point, or hand-edited
+            # state). The log is the WP5 evidence record; a float
+            # stamp in it means the timeline cannot be trusted.
+            "non_integer_log_timestamps": [
+                index for index, entry in enumerate(
+                    self.state.get("log", []))
+                if not isinstance(entry, dict)
+                or isinstance(entry.get("at_unix"), bool)
+                or not isinstance(entry.get("at_unix"), int)
+                or entry["at_unix"] < 0],
             # Dust-lock audit: vaults whose required (or booked)
             # lock is below the dust floor -- pre-guard or
             # hand-edited state, since propose now refuses them.

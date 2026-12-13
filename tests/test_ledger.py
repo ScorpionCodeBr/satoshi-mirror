@@ -2581,6 +2581,63 @@ class TestIntegerDomain(unittest.TestCase):
         self.assertEqual(
             led.status(NOW)["non_integer_accounting_fields"], [])
 
+    def test_fractional_now_refused_at_every_transition(self):
+        # Second half of the guard: propose/lock/fund_insurance
+        # were covered first, but mint(now + 0.5) still minted
+        # and wrote a float into the transition log.
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1000, BTC_CENTS, NOW,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"], 1, NOW)
+        for bad_now in (NOW + 0.5, True, "now", -1):
+            with self.assertRaises(L.LedgerError):
+                led.mint(vault["vault_id"],
+                         signed_attestation("mSPY", SPY_CENTS),
+                         ORACLE_PUBKEY, bad_now, **mint_auth(vault))
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.state["synthetic_supply_cents"], 0)
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        with self.assertRaises(L.LedgerError):
+            led.burn(vault["vault_id"], "x", "x", "x", NOW + 0.5)
+        self.assertEqual(vault["state"], "MINTED")
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().pin_oracle(ORACLE_PUBKEY, NOW + 0.5)
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(
+                signed_attestation("mSPY", SPY_CENTS),
+                ORACLE_PUBKEY, NOW + 0.5)
+        with self.assertRaises(L.LedgerError):
+            led.status(NOW + 0.5)
+        self.assertTrue(all(
+            isinstance(e["at_unix"], int)
+            for e in led.state["log"]))
+
+    def test_math_helpers_refuse_non_integer_inputs(self):
+        for call in (lambda: L.fee_cents(1000.5, 10),
+                     lambda: L.fee_cents(1000, 10.5),
+                     lambda: L.split_fee(10.5),
+                     lambda: L.collateral_value_cents(37_895.5,
+                                                      BTC_CENTS),
+                     lambda: L.cr_bps(1800.5, 1000),
+                     lambda: L.cr_bps(1800, 0)):
+            with self.assertRaises(L.LedgerError):
+                call()
+        self.assertEqual(L.fee_cents(1000, 10), 1)
+        self.assertEqual(L.split_fee(1), (1, 0))
+        self.assertEqual(
+            L.collateral_value_cents(37_895, BTC_CENTS), 1800)
+
+    def test_status_flags_non_integer_log_timestamps(self):
+        led, _vault = minted_ledger()
+        self.assertEqual(
+            led.status(NOW)["non_integer_log_timestamps"], [])
+        led.state["log"][0]["at_unix"] = NOW + 0.5  # pre-guard
+        self.assertEqual(
+            led.status(NOW)["non_integer_log_timestamps"], [0])
+
 
 class TestDustFloor(unittest.TestCase):
     """Vault outputs below the 330-sat dust floor (2026-12-13).
