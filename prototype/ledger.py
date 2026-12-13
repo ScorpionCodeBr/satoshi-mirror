@@ -215,6 +215,16 @@ What is verified here, and what is not (stated plainly):
   editing ``locked_sats`` 10x up while LOCKED minted after a
   BTC crash at a presented 600% ratio against a real 60% --
   the mint-record audit only catches the edit after mint.
+- The booked release is held to its log entry and evidence
+  the same way: ``released_sats`` must be the amount the
+  BURNED -> RELEASED entry named, at most the nominal
+  release, with ``release_chain_verified`` true only when
+  chain evidence naming that txid and amount is recorded,
+  or mint/burn/liquidate/fund refuse and ``status()`` flags
+  ``release_record_mismatch_vaults``. Until 2026-12-13
+  editing ``released_sats`` 10x up and flipping the verified
+  flag on a caller-supplied release passed every audit and
+  dropped the vault from ``unverified_release_vaults``.
 
 Insurance fund: target 5% of synthetic supply (WHITEPAPER.md
 section 3.5 / simulate.py INSURANCE_TARGET). ``fund`` seeds it
@@ -1960,6 +1970,142 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _release_record_mismatches(self):
+        """Vault keys whose booked release does not re-derive.
+
+        ``released_sats`` is the round trip's closing figure --
+        the number WP5 reads as "the user got the collateral
+        back, minus the redeem fee" -- but until 2026-12-13
+        nothing checked it after booking: editing it 10x up
+        and flipping ``release_chain_verified`` to True on a
+        caller-supplied (UNVERIFIED) release passed every
+        audit, dropped the vault from
+        ``unverified_release_vaults``, and booked further
+        transitions on top (reproduced). A release record
+        counts only when it re-derives end to end: absent
+        exactly on non-RELEASED vaults (no txid, no amount, no
+        evidence, not chain-verified; a recorded broadcast is
+        legal only while BURNED or after the release it
+        names); on RELEASED vaults a 64-hex txid and an
+        integer amount in 1..nominal (nominal =
+        ``release_sats(locked_sats)``) named identically by
+        the BURNED -> RELEASED log entry, with provenance
+        consistent both ways -- the plain path books exactly
+        the nominal amount, unverified, with no evidence; the
+        chain path books the evidence's paid amount with the
+        fee decomposition summing to the nominal, and
+        ``release_chain_verified`` true only with that
+        evidence present (a partial legacy evidence record is
+        judged only on the fields it carries, but it must
+        carry txid and paid amount). Honest limit, same as
+        the lock-record audit: rewriting record and log
+        consistently still passes -- Phase 2 needs the log
+        anchored. Defensive by design -- malformed records
+        flag instead of crashing.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        def hex64(value):
+            return (isinstance(value, str) and len(value) == 64
+                    and all(c in "0123456789abcdef"
+                            for c in value.lower()))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        release_entries = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if isinstance(entry, dict) \
+                        and entry.get("from") == "BURNED" \
+                        and entry.get("to") == "RELEASED":
+                    release_entries.setdefault(
+                        entry.get("vault_id"), entry)
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            broadcast = vault.get("release_broadcast")
+            if vault.get("state") != "RELEASED":
+                if vault.get("release_txid") is not None \
+                        or vault.get("released_sats") not in (0, None) \
+                        or vault.get("release_evidence") is not None \
+                        or vault.get("release_chain_verified") \
+                        or (broadcast is not None
+                            and vault.get("state") != "BURNED"):
+                    mismatches.append(vid)
+                continue
+            try:
+                txid = vault["release_txid"]
+                released = vault["released_sats"]
+                locked = vault["locked_sats"]
+                nominal = release_sats(locked)
+                detail = release_entries[vid].get("detail")
+                evidence = vault.get("release_evidence")
+                verified = vault.get("release_chain_verified")
+                ok = (hex64(txid) and sane_int(released)
+                      and sane_int(locked)
+                      and 1 <= released <= nominal
+                      and isinstance(detail, str))
+                if ok and verified is True:
+                    # Chain path: evidence present, naming this
+                    # txid and paid amount; decomposition fields
+                    # judged when carried.
+                    prefix = (f"release {txid} paid {released} "
+                              f"sats to ")
+                    marker = (f" (nominal {nominal}, on-chain "
+                              f"fee ")
+                    fee_text = ""
+                    if detail.startswith(prefix) \
+                            and marker in detail \
+                            and detail.endswith(
+                                " conf, chain-checked)"):
+                        fee_text = detail.split(marker, 1)[1] \
+                            .split(", ", 1)[0]
+                    ok = (isinstance(evidence, dict)
+                          and evidence.get("txid") == txid
+                          and evidence.get("paid_sats") == released
+                          and fee_text.isdigit()
+                          and released + int(fee_text) == nominal
+                          and all(
+                              evidence.get(key) == want
+                              for key, want in (
+                                  ("lock_txid",
+                                   vault.get("lock_txid")),
+                                  ("locked_sats", locked),
+                                  ("expected_release_sats",
+                                   nominal),
+                                  ("onchain_fee_sats",
+                                   nominal - released),
+                                  ("miner_fee_sats",
+                                   locked - released),
+                                  ("redeem_fee_sats",
+                                   locked - nominal))
+                              if key in evidence))
+                elif ok:
+                    # Plain path: exactly nominal, unverified,
+                    # no evidence, log says so.
+                    ok = (verified is False
+                          and evidence is None
+                          and released == nominal
+                          and detail == (
+                              f"release {txid} {nominal} sats "
+                              "[UNVERIFIED caller-supplied, "
+                              "not chain-checked]"))
+                if ok and broadcast is not None:
+                    ok = (isinstance(broadcast, dict)
+                          and broadcast.get("txid") == txid)
+                if not ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
     def _require_sane_books(self, action):
         """Refuse to book ``action`` on corrupt accounting state.
 
@@ -2050,6 +2196,17 @@ class Ledger:
                 f"inflate the collateral basis and mint a vault "
                 f"that is born liquidatable (fix the state file "
                 f"visibly first)")
+        release_record = self._release_record_mismatches()
+        if release_record:
+            raise LedgerError(
+                f"release record(s) {release_record} do not "
+                f"re-derive from the release log entry, the "
+                f"booked lock and the recorded evidence; "
+                f"refusing to {action} while an edited "
+                f"released_sats or a flipped chain-verified "
+                f"flag could present a payout that never "
+                f"happened as WP5 evidence (fix the state "
+                f"file visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
             raise LedgerError(
@@ -4554,6 +4711,15 @@ class Ledger:
             # Booking transitions refuse while any exist.
             "lock_record_mismatch_vaults":
                 self._lock_record_mismatches(),
+            # Release-record audit (see
+            # _release_record_mismatches): records whose booked
+            # payout/provenance do not re-derive from the
+            # release log entry, booked lock and evidence -- an
+            # edited released_sats or flipped verified flag
+            # fabricates the round trip's closing figure.
+            # Booking transitions refuse while any exist.
+            "release_record_mismatch_vaults":
+                self._release_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix

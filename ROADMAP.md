@@ -1191,6 +1191,28 @@
   `fund_insurance` while any exist. 2 new Python tests (353
   total), `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+  Release-record re-derivation DONE 13 Dec 2026: premise
+  check -- `released_sats` is the round trip's closing
+  figure, but nothing checked it after booking, so editing
+  it 10x up and flipping `release_chain_verified` on a
+  caller-supplied release passed every audit, dropped the
+  vault from `unverified_release_vaults` and booked further
+  transitions on top (reproduced). `_release_record_mismatches`
+  now requires the record absent exactly on non-RELEASED
+  vaults (a recorded broadcast legal only while BURNED or
+  after the release it names); on RELEASED vaults a 64-hex
+  txid and an amount in 1..nominal named identically by
+  the BURNED -> RELEASED log entry, provenance consistent
+  both ways -- plain path exactly nominal/unverified/no
+  evidence, chain path the evidence's paid amount with the
+  decomposition summing to nominal and the verified flag
+  true only with that evidence present (partial legacy
+  evidence judged on the fields it carries, txid + paid
+  required); `status()` flags
+  `release_record_mismatch_vaults` and `_require_sane_books`
+  refuses mint/burn/liquidate/`fund_insurance` while any
+  exist. 2 new Python tests (355 total), `simulate.py`
+  exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

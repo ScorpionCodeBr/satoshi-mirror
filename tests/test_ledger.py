@@ -3464,5 +3464,88 @@ class TestLockRecordRederivation(unittest.TestCase):
             led2.status(NOW)["lock_record_mismatch_vaults"], [])
 
 
+class TestReleaseRecordRederivation(unittest.TestCase):
+    """The booked release must re-derive, not just be read back.
+
+    Regression: ``released_sats`` is the round trip's closing
+    figure, but nothing checked it after booking -- editing it
+    10x up and flipping ``release_chain_verified`` on a
+    caller-supplied release passed every audit, dropped the
+    vault from ``unverified_release_vaults`` and booked further
+    transitions on top (reproduced).
+    """
+
+    def _released_ledger(self):
+        led, vault = minted_ledger()
+        digest = hashlib.sha256(L.burn_message(vault)).digest()
+        user_pubkey, sig = _sign(7, digest)
+        led.burn(vault["vault_id"], user_pubkey, sig,
+                 (b"\x01" * L.ML_DSA_65_SIGNATURE_BYTES).hex(), NOW,
+                 mldsa_pubkey_hex=(b"\x02" * 1952).hex(),
+                 mldsa_verifier=lambda *a: True)
+        led.release(vault["vault_id"], "cd" * 32, NOW)
+        return led, vault
+
+    def test_edited_release_cannot_present_as_chain_checked(self):
+        led, vault = self._released_ledger()
+        self.assertEqual(
+            led.status(NOW)["release_record_mismatch_vaults"], [])
+        self.assertEqual(led.status(NOW)["unverified_release_vaults"],
+                         [vault["vault_id"]])
+        honest = vault["released_sats"]
+        vault["released_sats"] *= 10
+        vault["release_chain_verified"] = True
+        self.assertEqual(
+            led.status(NOW)["release_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        # Restoring the booked amount alone does not re-open the
+        # gate: the flipped verified flag has no evidence behind
+        # it. Restoring provenance too does.
+        vault["released_sats"] = honest
+        self.assertEqual(
+            led.status(NOW)["release_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        vault["release_chain_verified"] = False
+        self.assertEqual(
+            led.status(NOW)["release_record_mismatch_vaults"], [])
+        led.fund_insurance(100, NOW)
+
+    def test_misplaced_release_and_contradicting_evidence_flag(self):
+        # A release record on a vault that never released flags.
+        led, vault = minted_ledger()
+        vault["release_txid"] = "cd" * 32
+        vault["released_sats"] = L.release_sats(vault["locked_sats"])
+        self.assertEqual(
+            led.status(NOW)["release_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        # Evidence naming a different paid amount than the booked
+        # release flags; a partial legacy record carrying only
+        # txid + paid amount is judged on those fields.
+        led2, vault2 = self._released_ledger()
+        nominal = vault2["released_sats"]
+        paid = nominal - 990
+        vault2["release_chain_verified"] = True
+        vault2["released_sats"] = paid
+        for entry in led2.state["log"]:
+            if entry.get("to") == "RELEASED":
+                entry["detail"] = (
+                    f"release {'cd' * 32} paid {paid} sats to "
+                    f"{OWNER_PAYOUT} (nominal {nominal}, "
+                    f"on-chain fee 990, 2 conf, chain-checked)")
+        vault2["release_evidence"] = {
+            "txid": "cd" * 32, "paid_sats": paid + 1}
+        self.assertEqual(
+            led2.status(NOW)["release_record_mismatch_vaults"],
+            [vault2["vault_id"]])
+        vault2["release_evidence"] = {
+            "txid": "cd" * 32, "paid_sats": paid}
+        self.assertEqual(
+            led2.status(NOW)["release_record_mismatch_vaults"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
