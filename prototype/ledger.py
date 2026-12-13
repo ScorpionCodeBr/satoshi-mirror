@@ -277,6 +277,20 @@ What is verified here, and what is not (stated plainly):
   the unchecked flag and presented a mint whose backing was
   never re-checked as WP5 evidence, and deleting a booked
   record silently downgraded a checked transition.
+- The lock/release/refund broadcast records are held to
+  their log entries the same way: exactly one entry naming
+  each record identically (txid, amounts, addresses, fee
+  decomposition), every field the booking path gated on
+  still satisfied, and agreement with the booked lock /
+  recorded refund / settled txid, or mint/burn/liquidate/
+  fund and the lock, release and refund paths refuse and
+  ``status()`` flags ``broadcast_record_mismatch_vaults``.
+  Until 2026-12-13 deleting ``release_broadcast`` after
+  booking let a second, different release pass the pre-POST
+  gate (the existing-broadcast refusal read the deleted
+  field), and hand-writing a broadcast record with no log
+  entry reserved or blocked a UTXO on fabricated evidence,
+  with no status flag firing.
 - The oracle pin is held to its log entry the same way: the
   ``pinned_oracle_pubkey`` field must be exactly the key the
   single ``ORACLE_PINNED`` log entry named (no entry, a second
@@ -2860,6 +2874,274 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _broadcast_record_mismatches(self):
+        """Vault keys whose broadcast records do not re-derive.
+
+        ``record_lock_broadcast`` / ``record_release_broadcast``
+        / ``record_refund_broadcast`` validate before booking
+        and write a self-loop log entry naming the tx; the
+        stored record is then what refuses a second, different
+        spend at the pre-POST gate and what settlement must
+        match. Until 2026-12-13 nothing held the record to
+        that entry: deleting ``release_broadcast`` after
+        booking let a second, different signed release pass
+        ``_require_release_broadcastable`` (the refusal read
+        the deleted field) and reach the POST, deleting
+        ``lock_broadcast`` erased the funding evidence the
+        log still claimed, and hand-writing any of the three
+        with no log entry reserved/blocked a UTXO on
+        fabricated evidence -- no status flag fired in any
+        case (reproduced). A record counts only when exactly
+        one log entry names it identically, the vault is in a
+        state that broadcast can have reached, and every field
+        the booking path gated on still holds, including
+        agreement with the booked lock, the recorded refund
+        and any settled txid. Absent record + absent entry is
+        the ordinary not-yet-broadcast vault. Honest limit,
+        same as the other record audits: rewriting record and
+        log consistently still passes -- Phase 2 needs the
+        log anchored. Defensive by design -- malformed
+        records flag instead of crashing.
+        """
+        def sane_int(value):
+            return (isinstance(value, int)
+                    and not isinstance(value, bool))
+
+        def hex64(value):
+            return (isinstance(value, str) and len(value) == 64
+                    and all(c in "0123456789abcdef"
+                            for c in value.lower()))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        prefixes = ("lock broadcast ", "release broadcast ",
+                    "refund broadcast ")
+        entries = {prefix: {} for prefix in prefixes}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if not isinstance(entry, dict) \
+                        or not isinstance(entry.get("detail"), str):
+                    continue
+                for prefix in prefixes:
+                    if entry["detail"].startswith(prefix):
+                        entries[prefix].setdefault(
+                            entry.get("vault_id"), []).append(entry)
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            try:
+                ok = True
+                # --- lock broadcast ---
+                record = vault.get("lock_broadcast")
+                logged = entries["lock broadcast "].get(vid, [])
+                if record is None:
+                    ok = ok and not logged
+                else:
+                    entry = logged[0] if len(logged) == 1 else {}
+                    detail = (
+                        f"lock broadcast {record.get('txid')} pays "
+                        f"{record.get('locked_sats')} sats to "
+                        f"{record.get('vault_address')} (vout "
+                        f"{record.get('vout_index')}, "
+                        f"rbf_signaling="
+                        f"{record.get('rbf_signaling')}); awaiting "
+                        "lock-chain confirmation"
+                        if isinstance(record, dict) else None)
+                    refund = vault.get("refund_evidence")
+                    lock_ev = vault.get("lock_evidence")
+                    ok = ok and (
+                        isinstance(record, dict)
+                        and len(logged) == 1
+                        and entry.get("from") == "PROPOSED"
+                        and entry.get("to") == "PROPOSED"
+                        and sane_int(entry.get("at_unix"))
+                        and entry["at_unix"] >= 0
+                        and entry.get("detail") == detail
+                        and vault.get("state") in STATES
+                        and hex64(record.get("txid"))
+                        and sane_int(record.get("locked_sats"))
+                        and sane_int(vault.get("required_lock_sats"))
+                        and record.get("required_sats")
+                        == vault["required_lock_sats"]
+                        and vault["required_lock_sats"]
+                        <= record["locked_sats"]
+                        <= MAX_VAULT_LOCK_SATS
+                        and sane_int(record.get("vout_index"))
+                        and record["vout_index"] >= 0
+                        and record.get("rbf_signaling")
+                        in (True, False, None)
+                        and record.get("vault_address")
+                        == vault.get("vault_address")
+                        and not self._vault_address_mismatch(vault)
+                        and (not isinstance(refund, dict)
+                             or (refund.get("lock_txid")
+                                 == record["txid"]
+                                 and refund.get("lock_vout_index")
+                                 == record["vout_index"]
+                                 and refund.get("locked_sats")
+                                 == record["locked_sats"]))
+                        and (vault.get("lock_txid") is None
+                             or (vault["lock_txid"]
+                                 == record["txid"]
+                                 and vault.get("locked_sats")
+                                 == record["locked_sats"]
+                                 and (not isinstance(lock_ev, dict)
+                                      or "vout_index" not in lock_ev
+                                      or lock_ev["vout_index"]
+                                      == record["vout_index"]))))
+                # --- release broadcast ---
+                record = vault.get("release_broadcast")
+                logged = entries["release broadcast "].get(vid, [])
+                if record is None:
+                    ok = ok and not logged
+                else:
+                    entry = logged[0] if len(logged) == 1 else {}
+                    locked = vault.get("locked_sats")
+                    nominal = release_sats(locked) \
+                        if sane_int(locked) else None
+                    paid = record.get("paid_sats") \
+                        if isinstance(record, dict) else None
+                    detail = (
+                        f"release broadcast {record.get('txid')} "
+                        f"pays {paid} sats to "
+                        f"{record.get('user_address')} (nominal "
+                        f"{nominal}, on-chain fee "
+                        f"{record.get('onchain_fee_sats')}); "
+                        "awaiting release-chain confirmation"
+                        if isinstance(record, dict) else None)
+                    lock_ev = vault.get("lock_evidence")
+                    ok = ok and (
+                        isinstance(record, dict)
+                        and len(logged) == 1
+                        and entry.get("from") == "BURNED"
+                        and entry.get("to") == "BURNED"
+                        and sane_int(entry.get("at_unix"))
+                        and entry["at_unix"] >= 0
+                        and entry.get("detail") == detail
+                        and vault.get("state")
+                        in ("BURNED", "RELEASED")
+                        and hex64(record.get("txid"))
+                        and sane_int(locked) and locked > 0
+                        and record.get("lock_txid")
+                        == vault.get("lock_txid")
+                        and isinstance(lock_ev, dict)
+                        and record.get("lock_vout_index")
+                        == lock_ev.get("vout_index")
+                        and record.get("vault_address")
+                        == lock_ev.get("vault_address")
+                        and record.get("locked_sats") == locked
+                        and record.get("expected_release_sats")
+                        == nominal
+                        and sane_int(paid) and 0 < paid <= nominal
+                        and record.get("onchain_fee_sats")
+                        == nominal - paid
+                        and record.get("miner_fee_sats")
+                        == locked - paid
+                        and record.get("redeem_fee_sats")
+                        == locked - nominal
+                        and record.get("signature_verified") is True
+                        and record.get("user_address") in
+                        derive_user_payout_addresses(
+                            vault.get("user_pubkey"))
+                        and (vault.get("state") != "RELEASED"
+                             or vault.get("release_txid")
+                             == record["txid"]))
+                # --- refund broadcast ---
+                record = vault.get("refund_broadcast")
+                logged = entries["refund broadcast "].get(vid, [])
+                if record is None:
+                    ok = ok and not logged
+                else:
+                    entry = logged[0] if len(logged) == 1 else {}
+                    locked = vault.get("locked_sats")
+                    paid = record.get("paid_sats") \
+                        if isinstance(record, dict) else None
+                    detail = (
+                        f"refund broadcast {record.get('txid')} "
+                        f"pays {paid} sats to "
+                        f"{record.get('user_address')} (full lock "
+                        f"{locked}, miner fee "
+                        f"{record.get('miner_fee_sats')}); awaiting "
+                        "refund-chain confirmation"
+                        if isinstance(record, dict) else None)
+                    recorded = vault.get("refund_evidence")
+                    lock_ev = vault.get("lock_evidence")
+                    ok = ok and (
+                        isinstance(record, dict)
+                        and len(logged) == 1
+                        and entry.get("from") == "LOCKED"
+                        and entry.get("to") == "LOCKED"
+                        and sane_int(entry.get("at_unix"))
+                        and entry["at_unix"] >= 0
+                        and entry.get("detail") == detail
+                        and vault.get("state")
+                        in ("LOCKED", "REFUNDED")
+                        and isinstance(recorded, dict)
+                        and record.get("kind") == "refund"
+                        and record.get("txid")
+                        == recorded.get("txid")
+                        and record.get("lock_txid")
+                        == vault.get("lock_txid")
+                        and isinstance(lock_ev, dict)
+                        and record.get("lock_vout_index")
+                        == lock_ev.get("vout_index")
+                        and record.get("vault_address")
+                        == lock_ev.get("vault_address")
+                        and sane_int(locked) and locked > 0
+                        and record.get("locked_sats") == locked
+                        and record.get("locktime_unix")
+                        == recorded.get("locktime_unix")
+                        and sane_int(record.get("locktime_unix"))
+                        and entry["at_unix"]
+                        >= record["locktime_unix"]
+                        and sane_int(paid) and 0 < paid <= locked
+                        and paid == recorded.get("paid_sats")
+                        and record.get("miner_fee_sats")
+                        == locked - paid
+                        and record.get("onchain_fee_sats")
+                        == locked - paid
+                        and record.get("redeem_fee_sats") == 0
+                        and record.get("signature_verified") is True
+                        and record.get("broadcast") is True
+                        and record.get("user_address")
+                        == recorded.get("user_address")
+                        and record.get("user_address") in
+                        derive_user_payout_addresses(
+                            vault.get("user_pubkey"))
+                        and (vault.get("state") != "REFUNDED"
+                             or vault.get("refund_txid")
+                             == record["txid"]))
+                if not ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
+    def _require_broadcast_record(self, vault, action):
+        """Refuse ``action`` on a vault whose broadcast record
+        does not re-derive (see
+        ``_broadcast_record_mismatches``). The lock, release
+        and refund paths do not all run the full sane-books
+        gate -- they book no supply, fees or draws -- but
+        they must not POST or settle over a broadcast record
+        that was fabricated or deleted after booking: the
+        stored record is what refuses a second, different
+        spend before the POST moves the sats."""
+        if vault.get("vault_id") in \
+                self._broadcast_record_mismatches():
+            raise LedgerError(
+                f"vault {vault.get('vault_id')} broadcast record "
+                f"does not re-derive from its log entry and the "
+                f"booked lock; refusing to {action} while a "
+                "fabricated or deleted broadcast could let a "
+                "second, different spend reach the network "
+                "(fix the state file visibly first)")
+
     def _require_seizure_record(self, vault, action):
         """Refuse ``action`` on a vault whose seizure record
         does not re-derive (see ``_seizure_record_mismatches``).
@@ -3063,6 +3345,15 @@ class Ledger:
                 "transition whose backing was never verified "
                 "unspent as WP5 evidence (fix the state file "
                 "visibly first)")
+        broadcast_record = self._broadcast_record_mismatches()
+        if broadcast_record:
+            raise LedgerError(
+                f"broadcast record(s) {broadcast_record} do not "
+                f"re-derive from their log entries and the "
+                f"booked lock; refusing to {action} while a "
+                "fabricated or deleted broadcast could let a "
+                "second, different spend reach the network "
+                "(fix the state file visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
             raise LedgerError(
@@ -3522,6 +3813,7 @@ class Ledger:
         path names no vout, so its txid cannot back any other
         vault either (``_require_unclaimed_lock``)."""
         vault = self._vault(vault_id)
+        self._require_broadcast_record(vault, "book a lock")
         _require_int(locked_sats, "locked sats", 0)
         _require_int(confirmations, "confirmations")
         _require_int(now_unix, "lock time", 0)
@@ -3851,6 +4143,7 @@ class Ledger:
         """
         _require_int(now_unix, "lock time", 0)
         vault = self._vault(vault_id)
+        self._require_broadcast_record(vault, "book a lock")
         self._require_bound_vault_address(
             vault, evidence.get("vault_address"), "lock")
         if evidence.get("locked_sats", 0) < vault["required_lock_sats"]:
@@ -3903,6 +4196,8 @@ class Ledger:
         release, and only the booking would be refused).
         Returns the lock txid.
         """
+        self._require_broadcast_record(
+            vault, "broadcast a lock")
         if vault["state"] != "PROPOSED":
             raise LedgerError(
                 f"vault is {vault['state']}, need PROPOSED to "
@@ -4329,6 +4624,13 @@ class Ledger:
         _require_int(now_unix, "release time", 0)
         vault = self._vault(vault_id)
         self._require_authorisation_record(vault, "release")
+        self._require_broadcast_record(vault, "release")
+        broadcast = vault.get("release_broadcast")
+        if broadcast and broadcast.get("txid") != txid.lower():
+            raise LedgerError(
+                f"release txid {txid} is not the broadcast "
+                f"release {broadcast.get('txid')}; refusing to "
+                "book a different spend of the lock UTXO")
         if len(txid) != 64 or any(c not in "0123456789abcdef"
                                   for c in txid.lower()):
             raise LedgerError("release txid must be 64 hex characters")
@@ -4357,6 +4659,8 @@ class Ledger:
         signed release likewise posted before its refusal).
         Returns the release txid.
         """
+        self._require_broadcast_record(
+            vault, "broadcast a release")
         if vault["state"] != "BURNED":
             raise LedgerError(
                 f"vault is {vault['state']}, need BURNED to broadcast "
@@ -4467,6 +4771,7 @@ class Ledger:
         _require_int(now_unix, "release time", 0)
         vault = self._vault(vault_id)
         self._require_authorisation_record(vault, "release")
+        self._require_broadcast_record(vault, "release")
         lock_ev = vault.get("lock_evidence")
         if not lock_ev:
             raise LedgerError(
@@ -4549,6 +4854,7 @@ class Ledger:
         locktime, to a bound payout address.
         """
         self._require_refund_record(vault, label)
+        self._require_broadcast_record(vault, label)
         recorded = vault.get("refund_evidence")
         if not recorded:
             raise LedgerError(
@@ -5642,6 +5948,17 @@ class Ledger:
             # while any exist.
             "lock_unspent_record_mismatch_vaults":
                 self._lock_unspent_record_mismatches(),
+            # Broadcast-record audit (see
+            # _broadcast_record_mismatches): lock/release/
+            # refund broadcast records missing against their
+            # log entries, fabricated with no entry, or edited
+            # (txid, amounts, addresses, fee decomposition) --
+            # the records whose presence refuses a second,
+            # different spend before the POST. Booking
+            # transitions and the lock, release and refund
+            # paths refuse while any exist.
+            "broadcast_record_mismatch_vaults":
+                self._broadcast_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix

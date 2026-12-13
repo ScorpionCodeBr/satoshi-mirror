@@ -1346,6 +1346,33 @@
   still passes -- the log is evidence, not a signature.
   2 new Python tests (365 total), `simulate.py` exit 0.
   WP5 still blocked only on faucet coins.
+- Broadcast-record gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): the lock/release/refund broadcast
+  records were trusted as stored -- deleting
+  `release_broadcast` after booking let a second, different
+  signed release pass the pre-POST gate (the
+  existing-broadcast refusal read the deleted field) and
+  reach the network, deleting `lock_broadcast` erased the
+  funding evidence its log entry still claimed, and
+  hand-writing any of the three with no log entry
+  reserved/blocked a UTXO on fabricated evidence, with no
+  status flag firing (all reproduced).
+  `_broadcast_record_mismatches` now requires exactly one
+  log entry naming each record identically (txid, amounts,
+  addresses, fee decomposition), a state that broadcast can
+  have reached, and every field the booking path gated on
+  still satisfied, including agreement with the booked
+  lock, the recorded refund and any settled txid;
+  `status()` flags `broadcast_record_mismatch_vaults`;
+  mint/burn/liquidate/fund (sane-books gate) and the lock,
+  release and refund paths refuse while any exist, so the
+  refusal lands before any POST. The plain offline
+  `release` also refuses a txid that is not the broadcast
+  release. Honest limit: rewriting record and log
+  consistently still passes -- the log is evidence, not a
+  signature. 3 new Python tests (368 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -3934,5 +3934,131 @@ class TestAuthorisationRecordRederivation(unittest.TestCase):
             led2.fund_insurance(100, NOW)
 
 
+class TestBroadcastRecordAudit(unittest.TestCase):
+    """Broadcast records held to their log entries.
+
+    Regression: deleting ``release_broadcast`` after booking
+    let a second, different release pass the pre-POST gate
+    (the existing-broadcast refusal read the deleted field),
+    and hand-writing any broadcast record with no log entry
+    reserved/blocked a UTXO on fabricated evidence -- no
+    status flag fired in either case.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BOUND = TestVaultAddressBinding.BOUND
+
+    def _bound(self, led, at=NOW):
+        return led.propose("mSPY", 1_000, BTC_CENTS, at,
+                           GENERATOR_PUBKEY,
+                           hp_pubkey_hex=self.HP_PUBKEY)
+
+    def _lock_ev(self, vault, txid=TXID):
+        return {"txid": txid,
+                "locked_sats": vault["required_lock_sats"],
+                "required_sats": vault["required_lock_sats"],
+                "vault_address": self.BOUND, "vout_index": 1,
+                "rbf_signaling": False}
+
+    def test_deleted_or_fabricated_lock_broadcast_refused(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        record_refund_for(led, vault)
+        led.record_lock_broadcast(
+            vault["vault_id"], self._lock_ev(vault), NOW)
+        self.assertEqual(
+            led.status()["broadcast_record_mismatch_vaults"], [])
+        saved = vault.pop("lock_broadcast")
+        self.assertEqual(
+            led.status()["broadcast_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.record_lock_broadcast(
+                vault["vault_id"], self._lock_ev(vault), NOW)
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(
+                vault["vault_id"],
+                dict(self._lock_ev(vault), confirmations=3), NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+        # Fabricated with no log entry flags too.
+        led2 = L.Ledger()
+        vault2 = self._bound(led2)
+        vault2["lock_broadcast"] = saved
+        self.assertEqual(
+            led2.status()["broadcast_record_mismatch_vaults"],
+            [vault2["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led2.fund_insurance(100, NOW)
+
+    def test_deleted_release_broadcast_cannot_rebroadcast(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        locked = vault["required_lock_sats"]
+        vault["state"] = "BURNED"  # mint/burn covered elsewhere
+        vault["locked_sats"] = locked
+        vault["lock_txid"] = TXID
+        vault["lock_evidence"] = {"vout_index": 1,
+                                  "vault_address": self.BOUND}
+        book_authorisation_records(led, vault)
+        nominal = L.release_sats(locked)
+        paid = nominal - 990
+        ev = {"txid": "cd" * 32, "lock_txid": TXID,
+              "lock_vout_index": 1, "vault_address": self.BOUND,
+              "locked_sats": locked,
+              "expected_release_sats": nominal,
+              "paid_sats": paid, "onchain_fee_sats": 990,
+              "miner_fee_sats": locked - paid,
+              "redeem_fee_sats": locked - nominal,
+              "user_address": OWNER_PAYOUT,
+              "signature_verified": True}
+        led.record_release_broadcast(vault["vault_id"], ev, NOW)
+        self.assertEqual(
+            led.status()["broadcast_record_mismatch_vaults"], [])
+        saved = vault.pop("release_broadcast")
+        self.assertEqual(
+            led.status()["broadcast_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        # The second, different release must refuse at the
+        # pre-POST gate, not post and fail booking.
+        with self.assertRaises(L.LedgerError):
+            led._require_release_broadcastable(
+                vault, dict(ev, txid="ef" * 32))
+        with self.assertRaises(L.LedgerError):
+            led.release(vault["vault_id"], "ef" * 32, NOW)
+        self.assertEqual(vault["state"], "BURNED")
+        # Editing the booked record away from its log entry
+        # flags the same way.
+        vault["release_broadcast"] = dict(saved, paid_sats=paid - 1)
+        self.assertEqual(
+            led.status()["broadcast_record_mismatch_vaults"],
+            [vault["vault_id"]])
+
+    def test_deleted_refund_broadcast_refused(self):
+        led = L.Ledger()
+        vault = self._bound(led, at=NOW - 8 * 86_400)
+        led.record_refund(
+            vault["vault_id"],
+            refund_evidence(vault, locktime=NOW - 1),
+            NOW - 8 * 86_400)
+        led.lock_verified(
+            vault["vault_id"],
+            dict(self._lock_ev(vault), confirmations=3),
+            NOW - 8 * 86_400)
+        ev = dict(vault["refund_evidence"], broadcast=True)
+        led.record_refund_broadcast(vault["vault_id"], ev, NOW)
+        self.assertEqual(
+            led.status()["broadcast_record_mismatch_vaults"], [])
+        del vault["refund_broadcast"]
+        self.assertEqual(
+            led.status()["broadcast_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.record_refund_broadcast(vault["vault_id"], ev, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.refund_verified(
+                vault["vault_id"], dict(ev, confirmations=2), NOW)
+        self.assertEqual(vault["state"], "LOCKED")
+
+
 if __name__ == "__main__":
     unittest.main()
