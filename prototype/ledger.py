@@ -236,6 +236,18 @@ What is verified here, and what is not (stated plainly):
   cleanly and flipping ``burn_authorisation`` to unverified
   under a foreign key still released the collateral -- the
   stored flags were never re-read.
+- The oracle pin is held to its log entry the same way: the
+  ``pinned_oracle_pubkey`` field must be exactly the key the
+  single ``ORACLE_PINNED`` log entry named (no entry, a second
+  entry, a deleted field or a malformed key all mismatch), or
+  pin/mint/liquidate and the sane-books gate refuse and
+  ``status()`` flags ``oracle_pin_mismatches``. Until
+  2026-12-13 the field was trusted as recorded: editing it to
+  an attacker's key -- log still naming the real oracle --
+  minted on attacker-signed prices with no status flag (the
+  mismatch audit compared the mint signer against the edited
+  field), and deleting the field let ``pin_oracle`` silently
+  re-pin a different key over the logged pin.
 
 Insurance fund: target 5% of synthetic supply (WHITEPAPER.md
 section 3.5 / simulate.py INSURANCE_TARGET). ``fund`` seeds it
@@ -1167,6 +1179,64 @@ class Ledger:
                     "latest_attestation_observed_at_unix"), dict):
             self.state["latest_attestation_observed_at_unix"] = {}
 
+    @staticmethod
+    def _is_oracle_pubkey(value):
+        if not isinstance(value, str) or value != value.lower():
+            return False
+        try:
+            raw = bytes.fromhex(value)
+        except ValueError:
+            return False
+        return len(raw) == 32 \
+            and _lift_x(int.from_bytes(raw, "big")) is not None
+
+    def _oracle_pin_mismatches(self):
+        """Why the recorded oracle pin is not the logged pin.
+
+        ``pin_oracle`` writes the field and one ``ORACLE_PINNED``
+        log entry naming the same key, and never appends a
+        second entry (re-pinning the same key is idempotent,
+        a different key is refused). Until 2026-12-13 nothing
+        re-read that entry: editing the field to an attacker's
+        key -- log still naming the real oracle -- minted on
+        attacker-signed prices with no status flag, because the
+        signer-mismatch audit compares the mint signer against
+        the edited field (reproduced); deleting the field let
+        ``pin_oracle`` re-pin a different key over the logged
+        pin, appending a second entry nothing flagged. The pin
+        is only a trust root if the field is held to the entry
+        that recorded the out-of-band decision, so any of --
+        field with no entry, entry with no (or a different)
+        field, more than one entry, a malformed key on either
+        side, an unreadable log while a pin is claimed -- is a
+        mismatch. Honest limit: editing field and log entry
+        together still passes; the log is evidence, not a
+        signature. Defensive by design -- malformed records
+        flag instead of crashing.
+        """
+        field = self.state.get("pinned_oracle_pubkey")
+        log = self.state.get("log")
+        if not isinstance(log, list):
+            return ["<log>"] if field is not None else []
+        pins = [entry.get("detail") for entry in log
+                if isinstance(entry, dict)
+                and entry.get("vault_id") is None
+                and entry.get("to") == "ORACLE_PINNED"]
+        mismatches = []
+        if len(pins) > 1:
+            mismatches.append("duplicate ORACLE_PINNED entries")
+        if pins and not self._is_oracle_pubkey(pins[0]):
+            mismatches.append("malformed ORACLE_PINNED entry")
+        if field is not None and not self._is_oracle_pubkey(field):
+            mismatches.append("malformed pinned_oracle_pubkey")
+        if field is not None and not pins:
+            mismatches.append(
+                "pinned_oracle_pubkey with no ORACLE_PINNED entry")
+        if pins and field != pins[0]:
+            mismatches.append(
+                "pinned_oracle_pubkey is not the logged pin")
+        return mismatches
+
     def pin_oracle(self, pubkey_hex, now_unix):
         """Pin the one oracle key this ledger trusts, out of band.
 
@@ -1185,6 +1255,15 @@ class Ledger:
         ledger / Phase 2 threshold set), never a silent swap.
         """
         _require_int(now_unix, "oracle pin time", 0)
+        pin_mismatches = self._oracle_pin_mismatches()
+        if pin_mismatches:
+            raise LedgerError(
+                f"oracle pin record {pin_mismatches} does not "
+                "re-derive from the ORACLE_PINNED log entry; "
+                "refusing to pin over a pin that was edited, "
+                "deleted or duplicated after the fact (fix the "
+                "state file visibly first -- rotation needs a "
+                "new ledger or a Phase 2 threshold-set change)")
         if not isinstance(pubkey_hex, str):
             raise LedgerError("oracle pubkey must be hex")
         pubkey_hex = pubkey_hex.strip().lower()
@@ -1224,6 +1303,14 @@ class Ledger:
         so it can never pass as WP5 evidence; the operator CLI
         passes ``require_pin=True`` and refuses outright.
         """
+        pin_mismatches = self._oracle_pin_mismatches()
+        if pin_mismatches:
+            raise LedgerError(
+                f"oracle pin record {pin_mismatches} does not "
+                f"re-derive from the ORACLE_PINNED log entry; "
+                f"refusing to {action} against a pin that was "
+                "edited, deleted or duplicated after the fact "
+                "(fix the state file visibly first)")
         supplied = (supplied_pubkey_hex or "").strip().lower()
         pinned = self.state.get("pinned_oracle_pubkey")
         if pinned is None:
@@ -2355,6 +2442,15 @@ class Ledger:
                 f"authorisation could present an unauthorised "
                 f"transition as hybrid-verified (fix the state "
                 f"file visibly first)")
+        oracle_pin = self._oracle_pin_mismatches()
+        if oracle_pin:
+            raise LedgerError(
+                f"oracle pin record {oracle_pin} does not "
+                "re-derive from the ORACLE_PINNED log entry; "
+                f"refusing to {action} while the trust root "
+                "could have been swapped for an attacker's key "
+                "after pinning (fix the state file visibly "
+                "first)")
         conflicts = self._claim_conflicts()
         if conflicts:
             raise LedgerError(
@@ -4687,6 +4783,16 @@ class Ledger:
             # its signer is unknown).
             "pinned_oracle_pubkey":
                 self.state.get("pinned_oracle_pubkey"),
+            # Pin-record audit (see _oracle_pin_mismatches): the
+            # field is not the key the single ORACLE_PINNED log
+            # entry named -- edited, deleted, duplicated or
+            # malformed after pinning. Non-empty means the trust
+            # root itself was tampered with; pin/mint/liquidate
+            # and the sane-books gate refuse, and no mint in
+            # this ledger is WP5 evidence until it is fixed
+            # visibly.
+            "oracle_pin_mismatches":
+                self._oracle_pin_mismatches(),
             "oracle_unpinned_vaults": sorted(
                 vid for vid, v in self.state["vaults"].items()
                 if v.get("mint_attestation") is not None

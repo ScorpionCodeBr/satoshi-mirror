@@ -1242,6 +1242,26 @@
   the signed envelope stored. 2 new Python tests (357
   total), `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+  Oracle-pin re-derivation DONE 13 Dec 2026: premise check
+  -- the pinned oracle key was trusted as recorded in the
+  `pinned_oracle_pubkey` field, and nothing re-read the
+  `ORACLE_PINNED` log entry that recorded the out-of-band
+  decision, so editing the field to an attacker's key (log
+  still naming the real oracle) minted on attacker-signed
+  prices with no status flag -- the signer-mismatch audit
+  compares the mint signer against the edited field -- and
+  deleting the field let `pin_oracle` silently re-pin a
+  different key over the logged pin (both reproduced).
+  `_oracle_pin_mismatches` now holds the field to exactly
+  the key the single log entry named: field with no entry,
+  entry with a deleted/different field, a second entry, or
+  a malformed key on either side all mismatch; `status()`
+  flags `oracle_pin_mismatches`, and pin/mint/liquidate
+  plus `_require_sane_books` refuse while any exist.
+  Honest limit: editing field and log entry together still
+  passes -- the log is evidence, not a signature. 2 new
+  Python tests (359 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

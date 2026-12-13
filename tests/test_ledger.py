@@ -2124,6 +2124,84 @@ class TestOraclePinning(unittest.TestCase):
             led.status()["oracle_key_mismatch_vaults"],
             [vault["vault_id"]])
 
+    def test_edited_pin_field_cannot_mint_for_attacker_oracle(self):
+        # The pin field was trusted as recorded: editing it to
+        # an attacker's key (log still naming the real oracle)
+        # minted on attacker-signed prices, and the signer
+        # audit compared against the edited field, so nothing
+        # flagged. The field must re-derive from the single
+        # ORACLE_PINNED log entry.
+        led = L.Ledger()
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        vault = self._locked(led)
+        fake = signed_attestation("mSPY", SPY_CENTS,
+                                  secret=self.FAKE_SECRET)
+        auth = mint_auth(vault)
+        auth["signed_btc_attestation"] = signed_attestation(
+            "BTCUSD", BTC_CENTS, secret=self.FAKE_SECRET)
+        led.state["pinned_oracle_pubkey"] = fake["oracle_pubkey"]
+        self.assertTrue(led.status()["oracle_pin_mismatches"])
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"], fake, fake["oracle_pubkey"],
+                     NOW, **auth)
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+        # Even the real oracle cannot mint over a tampered pin.
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        # Restoring the logged pin clears the gate.
+        led.state["pinned_oracle_pubkey"] = ORACLE_PUBKEY
+        self.assertEqual(led.status()["oracle_pin_mismatches"], [])
+        led.mint(vault["vault_id"],
+                 signed_attestation("mSPY", SPY_CENTS),
+                 ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        self.assertEqual(vault["state"], "MINTED")
+
+    def test_deleted_or_duplicated_pin_record_refuses(self):
+        fake = signed_attestation("mSPY", SPY_CENTS,
+                                  secret=self.FAKE_SECRET)
+        # Deleting the field used to let pin_oracle re-pin a
+        # different key over the logged pin.
+        led = L.Ledger()
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        led.state["pinned_oracle_pubkey"] = None
+        self.assertTrue(led.status()["oracle_pin_mismatches"])
+        with self.assertRaises(L.LedgerError):
+            led.pin_oracle(fake["oracle_pubkey"], NOW)
+        with self.assertRaises(L.LedgerError):
+            led.pin_oracle(ORACLE_PUBKEY, NOW)
+        self.assertIsNone(led.state["pinned_oracle_pubkey"])
+        # A hand-appended second pin entry flags even when the
+        # field still names the first pin.
+        led = L.Ledger()
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        led.state["log"].append({
+            "at_unix": NOW, "vault_id": None, "from": None,
+            "to": "ORACLE_PINNED", "detail": fake["oracle_pubkey"]})
+        self.assertTrue(led.status()["oracle_pin_mismatches"])
+        vault = self._locked(led)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        # A pin field with no log entry was never pinned out of
+        # band; it flags and cannot mint.
+        led = L.Ledger()
+        led.state["pinned_oracle_pubkey"] = ORACLE_PUBKEY
+        self.assertTrue(led.status()["oracle_pin_mismatches"])
+        vault = self._locked(led)
+        with self.assertRaises(L.LedgerError):
+            led.mint(vault["vault_id"],
+                     signed_attestation("mSPY", SPY_CENTS),
+                     ORACLE_PUBKEY, NOW, **mint_auth(vault))
+        # An honest pin (and no pin at all) stays clean.
+        led = L.Ledger()
+        self.assertEqual(led.status()["oracle_pin_mismatches"], [])
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        self.assertEqual(led.status()["oracle_pin_mismatches"], [])
+
     def test_cli_refuses_mint_and_liquidate_without_pin(self):
         import json
         import subprocess
