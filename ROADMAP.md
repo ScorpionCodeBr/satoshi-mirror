@@ -1373,6 +1373,32 @@
   signature. 3 new Python tests (368 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Binding-record gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): the propose-time bindings were
+  trusted as stored -- the creation log entry named only
+  asset, value and required lock, so editing `hp_pubkey`
+  plus the derived aggregate/output/address to an
+  attacker's key before funding booked a confirmed lock to
+  a 2-of-2 vault the operator does not co-sign as this
+  vault's backing, and editing `mldsa_pubkey_sha256`
+  replaced the post-quantum half mint/burn verify against,
+  with no status flag firing (both reproduced; every later
+  audit compares records against the edited fields). The
+  creation entry now names the HP key, vault address,
+  ML-DSA-65 pin and payout addresses, and
+  `_binding_record_mismatches` requires exactly one
+  creation entry naming the stored bindings identically,
+  the vault binding re-derived from the party keys, the
+  payout list re-derived from the owner key, and HP/pin
+  fields `propose` would have written (legacy entries
+  naming no bindings flag); `status()` flags
+  `binding_record_mismatch_vaults`; mint/burn/liquidate/
+  fund (sane-books gate) and the chain paths refuse while
+  any exist. Honest limit: rewriting record and log
+  consistently still passes -- the log is evidence, not a
+  signature. 2 new Python tests (370 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

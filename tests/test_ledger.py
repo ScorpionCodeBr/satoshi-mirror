@@ -1559,13 +1559,20 @@ class TestPayoutAddressBinding(unittest.TestCase):
             led.record_release_broadcast(
                 vault["vault_id"],
                 self._release_evidence(vault, self.HP_WALLET), NOW)
-        # Pre-binding record (no stored list): still derived from
-        # the recorded owner key, diversion still refused.
+        # Deleted stored list: the creation entry named the
+        # payouts, so the record no longer re-derives and even
+        # the owner's own payout refuses until the list is
+        # restored visibly (binding-record gate, 2026-12-13).
         del vault["user_payout_addresses"]
         with self.assertRaises(L.LedgerError):
             led.record_release_broadcast(
                 vault["vault_id"],
                 self._release_evidence(vault, self.HP_WALLET), NOW)
+        with self.assertRaises(L.LedgerError):
+            led.record_release_broadcast(
+                vault["vault_id"],
+                self._release_evidence(vault, self.PAYOUTS[0]), NOW)
+        vault["user_payout_addresses"] = list(self.PAYOUTS)
         out = led.record_release_broadcast(
             vault["vault_id"],
             self._release_evidence(vault, self.PAYOUTS[0]), NOW)
@@ -4058,6 +4065,93 @@ class TestBroadcastRecordAudit(unittest.TestCase):
             led.refund_verified(
                 vault["vault_id"], dict(ev, confirmations=2), NOW)
         self.assertEqual(vault["state"], "LOCKED")
+
+
+class TestBindingRecordAudit(unittest.TestCase):
+    """Propose-time bindings held to the creation log entry.
+
+    Regression: the creation entry named only asset, value and
+    required lock, so editing ``hp_pubkey`` plus the derived
+    binding to an attacker's key before funding booked a lock
+    to a 2-of-2 vault the operator does not co-sign, and
+    editing ``mldsa_pubkey_sha256`` replaced the post-quantum
+    half -- no status flag fired, because every later audit
+    compares against the edited fields.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BOUND = TestVaultAddressBinding.BOUND
+    MLDSA_PUBKEY = (b"\x02" * 1952).hex()
+
+    def _bound(self, led):
+        return led.propose(
+            "mSPY", 1_000, BTC_CENTS, NOW, GENERATOR_PUBKEY,
+            hp_pubkey_hex=self.HP_PUBKEY,
+            mldsa_pubkey_hex=self.MLDSA_PUBKEY)
+
+    def test_edited_hp_binding_and_pin_refused(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        self.assertEqual(
+            led.status()["binding_record_mismatch_vaults"], [])
+        # Attacker HP (the secret-7 key) with the binding
+        # re-derived to match, and a replaced ML-DSA-65 pin:
+        # internally consistent, but not what propose bound.
+        vault["hp_pubkey"] = USER_PUBKEY
+        vault.update(L.derive_vault_address(
+            GENERATOR_PUBKEY, USER_PUBKEY))
+        vault["mldsa_pubkey_sha256"] = L.mldsa_pubkey_fingerprint(
+            (b"\x03" * 1952).hex())
+        self.assertEqual(
+            led.status()["binding_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        ev = {"txid": TXID,
+              "locked_sats": vault["required_lock_sats"],
+              "required_sats": vault["required_lock_sats"],
+              "vault_address": vault["vault_address"],
+              "vout_index": 1, "rbf_signaling": False}
+        with self.assertRaises(L.LedgerError):
+            led.record_lock_broadcast(vault["vault_id"], ev, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(
+                vault["vault_id"], dict(ev, confirmations=3), NOW)
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+
+    def test_edited_payout_deleted_pin_and_legacy_detail_flag(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        honest_payout = list(vault["user_payout_addresses"])
+        vault["user_payout_addresses"] = [OWNER_PAYOUT]
+        self.assertEqual(
+            led.status()["binding_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        vault["user_payout_addresses"] = honest_payout
+        vault["mldsa_pubkey_sha256"] = None
+        self.assertEqual(
+            led.status()["binding_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        # A legacy creation entry naming no bindings cannot
+        # prove them, even with the record restored.
+        vault["mldsa_pubkey_sha256"] = L.mldsa_pubkey_fingerprint(
+            self.MLDSA_PUBKEY)
+        self.assertEqual(
+            led.status()["binding_record_mismatch_vaults"], [])
+        led.state["log"][0]["detail"] = (
+            f"mSPY US$ 10.00 requires "
+            f"{vault['required_lock_sats']} sats")
+        self.assertEqual(
+            led.status()["binding_record_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        # An honest unbound propose (no HP, no ML-DSA key)
+        # still re-derives: none is a binding too.
+        led2 = L.Ledger()
+        led2.propose("mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
+        self.assertEqual(
+            led2.status()["binding_record_mismatch_vaults"], [])
 
 
 if __name__ == "__main__":

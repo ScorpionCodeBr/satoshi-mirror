@@ -303,6 +303,20 @@ What is verified here, and what is not (stated plainly):
   mismatch audit compared the mint signer against the edited
   field), and deleting the field let ``pin_oracle`` silently
   re-pin a different key over the logged pin.
+- The propose-time bindings are held to the creation log entry
+  the same way: the HP key, vault address, ML-DSA-65 pin and
+  payout addresses stored on the vault must be exactly the
+  ones the single ``PROPOSED`` entry named (and re-derive
+  from the party/owner keys), or mint/burn/liquidate/fund
+  and the chain paths refuse and ``status()`` flags
+  ``binding_record_mismatch_vaults``. Until 2026-12-13 the
+  entry named only asset, value and required lock, so
+  editing ``hp_pubkey`` plus the derived binding to an
+  attacker's key before funding booked a lock to a 2-of-2
+  vault the operator does not co-sign -- and editing the
+  ML-DSA-65 pin replaced the post-quantum half -- with no
+  status flag firing (reproduced): every later audit
+  compared records against the edited fields.
 
 Insurance fund: target 5% of synthetic supply (WHITEPAPER.md
 section 3.5 / simulate.py INSURANCE_TARGET). ``fund`` seeds it
@@ -3122,6 +3136,142 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    @staticmethod
+    def _propose_detail(vault):
+        """The creation log entry's detail, naming every binding.
+
+        ``propose`` writes it and ``_binding_record_mismatches``
+        rebuilds it from the stored record, so the two can
+        never drift apart in format.
+        """
+        return (
+            f"{vault.get('asset')} US$ "
+            f"{vault.get('minted_value_usd_cents') / 100:.2f} "
+            f"requires {vault.get('required_lock_sats')} sats; "
+            f"hp {vault.get('hp_pubkey') or 'none'}; "
+            f"vault {vault.get('vault_address') or 'none'}; "
+            f"mldsa {vault.get('mldsa_pubkey_sha256') or 'none'}; "
+            f"payout "
+            f"{','.join(vault.get('user_payout_addresses') or [])}")
+
+    def _binding_record_mismatches(self):
+        """Vault keys whose propose-time bindings do not re-derive.
+
+        ``propose`` binds the HP key (hence the MuSig2 vault
+        address), the ML-DSA-65 verifying-key fingerprint and
+        the owner's payout addresses, but until 2026-12-13 the
+        creation log entry named none of them -- only asset,
+        value and required lock -- so the stored fields were
+        trusted as recorded: editing ``hp_pubkey`` and the
+        derived aggregate/output/address to an attacker's key
+        before funding booked a confirmed lock to a 2-of-2
+        vault the operator does not co-sign as this vault's
+        backing, and editing ``mldsa_pubkey_sha256`` replaced
+        the post-quantum half mint/burn verify against, with
+        no status flag firing (both reproduced; the address
+        and authorisation audits compare against the edited
+        fields, so they passed). The vault id cannot carry
+        these bindings -- it is derived before the HP/ML-DSA
+        keys are bound and is shared with the Rust terms --
+        so the creation entry now names them, and a record
+        counts only when exactly one creation entry names its
+        bindings identically, the vault binding re-derives
+        from the party keys, the payout list re-derives from
+        the owner key, and the HP/ML-DSA fields are ones
+        ``propose`` would have written (a distinct-x HP point
+        or none; a lowercase fingerprint or none). A legacy
+        creation entry without the binding suffix cannot
+        prove bindings it never named, so it counts only for
+        a vault claiming none (no HP, no pin, no vault
+        binding -- the unbound legacy record the exit paths
+        already flag separately); claiming any binding under
+        a legacy entry flags. Honest
+        limit, same as the other record audits: rewriting
+        record and log consistently still passes. Defensive
+        by design -- malformed records flag instead of
+        crashing.
+        """
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        creations = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if isinstance(entry, dict) \
+                        and entry.get("from") is None \
+                        and entry.get("to") == "PROPOSED":
+                    creations.setdefault(
+                        entry.get("vault_id"), []).append(entry)
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            try:
+                hp = vault.get("hp_pubkey")
+                pin = vault.get("mldsa_pubkey_sha256")
+                entries = creations.get(vid, [])
+                detail = (entries[0].get("detail")
+                          if len(entries) == 1 else None)
+                legacy_detail = (
+                    f"{vault.get('asset')} US$ "
+                    f"{vault.get('minted_value_usd_cents') / 100:.2f} "
+                    f"requires {vault.get('required_lock_sats')} "
+                    "sats")
+                ok = (
+                    len(entries) == 1
+                    and entries[0].get("at_unix")
+                    == vault.get("created_at_unix")
+                    and (detail == self._propose_detail(vault)
+                         or (detail == legacy_detail
+                             and hp is None and pin is None
+                             and not vault.get("vault_address")
+                             and not vault.get("aggregate_pubkey")
+                             and not vault.get(
+                                 "taproot_output_key")))
+                    and not self._vault_address_mismatch(vault)
+                    and vault.get("user_payout_addresses")
+                    == derive_user_payout_addresses(
+                        vault.get("user_pubkey"))
+                    and (pin is None or (
+                        isinstance(pin, str) and len(pin) == 64
+                        and all(c in "0123456789abcdef"
+                                for c in pin)))
+                    and (hp is None or (
+                        isinstance(hp, str) and hp == hp.lower()
+                        and _parse_compressed_pubkey(
+                            hp, "hp")[0][1:]
+                        != bytes.fromhex(
+                            vault["user_pubkey"])[1:])))
+                if not ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
+    def _require_binding_record(self, vault, action):
+        """Refuse ``action`` on a vault whose propose-time
+        bindings do not re-derive (see
+        ``_binding_record_mismatches``). The chain paths do
+        not all run the full sane-books gate -- they book no
+        supply, fees or draws -- but they must not fund,
+        release or refund against an HP key, vault address,
+        ML-DSA-65 pin or payout list edited after propose:
+        those fields are what make the lock 2-of-2 backing
+        and the payout the owner's."""
+        if vault.get("vault_id") in \
+                self._binding_record_mismatches():
+            raise LedgerError(
+                f"vault {vault.get('vault_id')} propose-time "
+                f"bindings do not re-derive from its creation "
+                f"log entry and party keys; refusing to "
+                f"{action} while the HP key, vault address, "
+                "ML-DSA-65 pin or payout addresses could have "
+                "been edited after propose (fix the state "
+                "file visibly first)")
+
     def _require_broadcast_record(self, vault, action):
         """Refuse ``action`` on a vault whose broadcast record
         does not re-derive (see
@@ -3354,6 +3504,16 @@ class Ledger:
                 "fabricated or deleted broadcast could let a "
                 "second, different spend reach the network "
                 "(fix the state file visibly first)")
+        binding_record = self._binding_record_mismatches()
+        if binding_record:
+            raise LedgerError(
+                f"binding record(s) {binding_record} do not "
+                f"re-derive from their creation log entry and "
+                f"party keys; refusing to {action} while an "
+                "edited HP key or ML-DSA-65 pin could redirect "
+                "the 2-of-2 backing or replace the "
+                "post-quantum half (fix the state file "
+                "visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
             raise LedgerError(
@@ -3800,8 +3960,14 @@ class Ledger:
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": vault_id,
             "from": None, "to": "PROPOSED",
-            "detail": f"{asset} US$ {minted_value_usd_cents / 100:.2f} "
-                      f"requires {vault['required_lock_sats']} sats"})
+            # The entry names every propose-time binding (HP
+            # key, vault address, ML-DSA-65 pin, payout
+            # addresses), not just the terms: the stored
+            # fields are held to it by
+            # _binding_record_mismatches, so editing the HP
+            # key or the pin after propose cannot redirect
+            # the backing or replace the post-quantum half.
+            "detail": self._propose_detail(vault)})
         return vault
 
     def lock(self, vault_id, txid, locked_sats, confirmations, now_unix,
@@ -3884,6 +4050,7 @@ class Ledger:
 
     def _require_bound_vault_address(self, vault, evidence_address,
                                      action):
+        self._require_binding_record(vault, action)
         if not vault.get("hp_pubkey") \
                 and not vault.get("vault_address"):
             raise LedgerError(
@@ -3942,6 +4109,7 @@ class Ledger:
                 "vault record has no owner key (pre-unification "
                 f"ledger); refusing {action} rather than trusting "
                 "an operator-supplied payout address")
+        self._require_binding_record(vault, action)
         bound = derive_user_payout_addresses(owner)
         stored = vault.get("user_payout_addresses")
         if stored is not None and list(stored) != bound:
@@ -5959,6 +6127,17 @@ class Ledger:
             # paths refuse while any exist.
             "broadcast_record_mismatch_vaults":
                 self._broadcast_record_mismatches(),
+            # Binding-record audit (see
+            # _binding_record_mismatches): propose-time HP
+            # key, vault address, ML-DSA-65 pin or payout
+            # addresses edited after propose (or a legacy
+            # creation entry naming none of them) -- the
+            # fields every later audit compares against, so
+            # an edit there passed them all. Booking
+            # transitions and the chain paths refuse while
+            # any exist.
+            "binding_record_mismatch_vaults":
+                self._binding_record_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix
