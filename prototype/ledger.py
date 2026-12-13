@@ -400,6 +400,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -1420,6 +1421,17 @@ class Ledger:
                 self.state.get(
                     "latest_attestation_observed_at_unix"), dict):
             self.state["latest_attestation_observed_at_unix"] = {}
+        # abspath -> sha256 of the file bytes this ledger was
+        # loaded from (None = the file was missing at load).
+        # save() refuses to overwrite a file that changed since
+        # the load: the CLI file lock serialises CLI commands,
+        # but a direct-API writer (or a hand edit) between load
+        # and save was silently erased by the stale save
+        # (reproduced 2026-12-13: two loads, fund 500 saved,
+        # fund 700 from the stale copy saved over it, books
+        # read 700 -- the 500, and any mint/broadcast/refund
+        # booking in between, gone with no flag).
+        self._loaded_hashes = {}
 
     @staticmethod
     def _is_oracle_pubkey(value):
@@ -4320,9 +4332,13 @@ class Ledger:
         # silently dropped the earlier value (see
         # _strict_json_load).
         if not os.path.exists(path):
-            return cls()
-        with open(path) as fh:
-            state = _strict_json_load(fh, f"ledger state {path}")
+            ledger = cls()
+            ledger._loaded_hashes[os.path.abspath(path)] = None
+            return ledger
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        state = _strict_json_load(
+            io.BytesIO(raw), f"ledger state {path}")
         if not isinstance(state, dict):
             raise LedgerError(
                 f"ledger state {path} is a JSON "
@@ -4335,40 +4351,117 @@ class Ledger:
                 f"ledger state {path} is missing core field(s) "
                 f"{missing}; refusing to invent the missing books "
                 "(truncated or foreign file -- fix it visibly)")
-        return cls(state)
+        ledger = cls(state)
+        ledger._loaded_hashes[os.path.abspath(path)] = \
+            hashlib.sha256(raw).hexdigest()
+        return ledger
 
     def save(self, path):
-        # Unique tmp name (two writers must not share one tmp file),
-        # fsync before the atomic replace and fsync the directory
-        # after it: this file is the WP5 acceptance record, so a
-        # crash must leave either the old state or the new one,
-        # never a torn or vanished file.
-        tmp = f"{path}.tmp.{os.getpid()}"
-        try:
-            with open(tmp, "w") as fh:
-                # allow_nan=False: never write a NaN/Infinity token
-                # the strict loader (or any strict JSON reader)
-                # would refuse to read back.
-                json.dump(self.state, fh, indent=2, sort_keys=True,
-                          allow_nan=False)
-                fh.flush()
-                os.fsync(fh.fileno())
-        except ValueError as exc:
+        # Stale-writer gate: a ledger loaded from ``path`` may
+        # only replace the exact bytes it loaded. The CLI file
+        # lock serialises CLI commands, but it cannot see a
+        # direct-API writer or a hand edit between this load
+        # and this save, and until 2026-12-13 that writer's
+        # booking was silently erased by the stale save
+        # (reproduced: fund 500 saved, stale fund 700 saved
+        # over it, books read 700). ``seq`` -- carried in the
+        # state since the first slice and never written --
+        # is the human-visible generation: every save bumps
+        # it by one, and a corrupt seq refuses instead of
+        # being carried forward unaudited. Honest limit: the
+        # check-then-replace is not atomic against a writer
+        # racing inside the same instant; the CLI lock is
+        # that defence, this gate catches the sequential
+        # stale writer the lock cannot see.
+        key = os.path.abspath(path)
+        if key in self._loaded_hashes:
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                with open(path, "rb") as fh:
+                    current = hashlib.sha256(fh.read()).hexdigest()
+            except FileNotFoundError:
+                current = None
+            if current != self._loaded_hashes[key]:
+                raise LedgerError(
+                    f"ledger state {path} changed since this "
+                    "ledger loaded it; refusing a stale save "
+                    "that would erase the intervening booking "
+                    "(reload and re-apply -- the file on disk "
+                    "is untouched)")
+        seq = self.state.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) \
+                or seq < 0:
+            raise LedgerError(
+                f"ledger seq {seq!r} is not a non-negative "
+                "integer generation; refusing to save corrupt "
+                "books forward (fix the state file visibly "
+                "first -- the previous file is untouched)")
+        self.state["seq"] = seq + 1
+        try:
+            # allow_nan=False: never write a NaN/Infinity token
+            # the strict loader (or any strict JSON reader)
+            # would refuse to read back. Serialise before
+            # touching the filesystem, so a refusal leaves no
+            # tmp file behind either.
+            data = json.dumps(
+                self.state, indent=2, sort_keys=True,
+                allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError) as exc:
+            self.state["seq"] = seq
             raise LedgerError(
                 f"ledger state is not strict JSON ({exc}); "
                 "refusing to write a state file that cannot be "
                 "read back -- the previous file is untouched")
-        os.replace(tmp, path)
-        dir_fd = os.open(os.path.dirname(os.path.abspath(path)),
-                         os.O_RDONLY)
+        # Exclusive tmp creation with an unguessable suffix,
+        # fsync before the atomic replace and fsync the
+        # directory after it: this file is the WP5 acceptance
+        # record, so a crash must leave either the old state
+        # or the new one, never a torn or vanished file. The
+        # old predictable ``<path>.tmp.<pid>`` name was opened
+        # with plain "w", which follows a pre-planted symlink
+        # and truncates its target (reproduced 2026-12-13);
+        # O_CREAT|O_EXCL refuses any pre-existing tmp, symlink
+        # included, and 0o600 keeps the record operator-only.
+        tmp = None
+        try:
+            for _ in range(10):
+                candidate = (
+                    f"{path}.tmp.{os.getpid()}."
+                    f"{secrets.token_hex(8)}")
+                try:
+                    fd = os.open(
+                        candidate,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600)
+                except FileExistsError:
+                    continue
+                tmp = candidate
+                break
+            if tmp is None:
+                raise LedgerError(
+                    "cannot create a fresh tmp file beside "
+                    f"{path}; refusing to write through a "
+                    "pre-existing tmp path")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            tmp = None
+        except BaseException:
+            self.state["seq"] = seq
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            raise
+        dir_fd = os.open(os.path.dirname(key), os.O_RDONLY)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
+        self._loaded_hashes[key] = \
+            hashlib.sha256(data).hexdigest()
 
     # -- helpers
     def _vault(self, vault_id):
@@ -7735,18 +7828,49 @@ def _ledger_file_lock(ledger_path, blocking=True):
         fh.close()  # closing releases the flock
 
 
+def _peek_ledger_path(argv):
+    """The --ledger value argparse will use, or the default.
+
+    The lock must be held before _main loads the state, so
+    main() peeks at the option -- but argparse accepts any
+    unambiguous prefix of a long option, and until
+    2026-12-13 the peek recognised only ``--ledger`` and
+    ``--ledger=...``: ``--led <path> fund 100`` locked the
+    default ledger's lock file and booked against ``<path>``
+    while another command held ``<path>``'s lock
+    (reproduced), re-opening exactly the lost-update race
+    the lock exists to close. Mirror argparse here: any
+    prefix of ``--ledger`` (``--l`` is unambiguous against
+    ``--help``/``--now``), in either form, but only before
+    the subcommand -- a ``--led`` after it is a subcommand
+    argument or value, never this option.
+    """
+    ledger_path = "prototype/ledger-state.json"
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if not arg.startswith("--"):
+            break  # the subcommand; options end here
+        name, eq, value = arg[2:].partition("=")
+        if name and "ledger".startswith(name):
+            if eq:
+                ledger_path = value
+            elif i + 1 < len(argv):
+                ledger_path = argv[i + 1]
+                i += 1
+        elif not eq:
+            i += 1  # skip this option's value (e.g. --now)
+        i += 1
+    return ledger_path
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if "-h" in argv or "--help" in argv:
         return _main(argv)
     # Peek at --ledger (argparse owns real validation in _main);
     # the lock must be held before _main loads the state.
-    ledger_path = "prototype/ledger-state.json"
-    for i, arg in enumerate(argv):
-        if arg == "--ledger" and i + 1 < len(argv):
-            ledger_path = argv[i + 1]
-        elif arg.startswith("--ledger="):
-            ledger_path = arg.split("=", 1)[1]
+    ledger_path = _peek_ledger_path(argv)
     try:
         with _ledger_file_lock(ledger_path):
             return _main(argv)

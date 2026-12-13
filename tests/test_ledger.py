@@ -4836,5 +4836,95 @@ class TestStrictStateLoad(unittest.TestCase):
                 L._load_json_arg(path), {"price_usd_cents": 2})
 
 
+class TestStaleWriterGate(unittest.TestCase):
+    """A save may only replace the bytes its ledger loaded.
+
+    The CLI file lock serialises CLI commands, but a
+    direct-API writer or hand edit between load and save was
+    silently erased by the stale save (fund 500 saved, stale
+    fund 700 saved over it, books read 700), ``seq`` was
+    carried unaudited and never written, the predictable
+    tmp name followed a pre-planted symlink and truncated
+    its target, and ``--led <path>`` locked the default
+    ledger's lock while booking against <path> (argparse
+    accepts unambiguous long-option prefixes; the lock peek
+    did not). All reproduced 2026-12-13.
+    """
+
+    def test_stale_save_refuses_and_seq_is_the_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            L.Ledger().save(path)
+            self.assertEqual(L.Ledger.load(path).state["seq"], 1)
+            first = L.Ledger.load(path)
+            stale = L.Ledger.load(path)
+            first.fund_insurance(500, NOW)
+            first.save(path)
+            stale.fund_insurance(700, NOW)
+            with self.assertRaises(L.LedgerError):
+                stale.save(path)
+            reloaded = L.Ledger.load(path)
+            self.assertEqual(
+                reloaded.state["insurance_fund_cents"], 500)
+            self.assertEqual(reloaded.state["seq"], 2)
+            # The refused save rolled its generation back, and
+            # a hand edit or deletion between load and save
+            # refuses the same way, file untouched.
+            self.assertEqual(stale.state["seq"], 1)
+            edited = L.Ledger.load(path)
+            with open(path, "a") as fh:
+                fh.write("\n")
+            with self.assertRaises(L.LedgerError):
+                edited.save(path)
+            deleted = L.Ledger.load(path)
+            os.unlink(path)
+            with self.assertRaises(L.LedgerError):
+                deleted.save(path)
+            self.assertFalse(os.path.exists(path))
+            # Missing at load, created meanwhile: also stale.
+            fresh = L.Ledger.load(path)
+            L.Ledger().save(path)
+            with self.assertRaises(L.LedgerError):
+                fresh.save(path)
+            # A corrupt generation refuses instead of riding
+            # forward unaudited.
+            corrupt = L.Ledger.load(path)
+            corrupt.state["seq"] = "two"
+            with self.assertRaises(L.LedgerError):
+                corrupt.save(path)
+
+    def test_save_tmp_is_exclusive_and_operator_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "w") as fh:
+                fh.write("IMPORTANT")
+            os.symlink(victim, f"{path}.tmp.{os.getpid()}")
+            L.Ledger().save(path)
+            with open(victim) as fh:
+                self.assertEqual(fh.read(), "IMPORTANT")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            leftovers = [name for name in os.listdir(tmp)
+                         if ".tmp." in name
+                         and not os.path.islink(
+                             os.path.join(tmp, name))]
+            self.assertEqual(leftovers, [])
+
+    def test_ledger_option_prefix_locks_the_named_file(self):
+        path = os.path.join("some", "ledger.json")
+        for argv in (["--ledger", path, "fund", "1"],
+                     ["--ledger=" + path, "fund", "1"],
+                     ["--led", path, "fund", "1"],
+                     ["--l=" + path, "fund", "1"],
+                     ["--now", str(NOW), "--led", path,
+                      "fund", "1"]):
+            self.assertEqual(L._peek_ledger_path(argv), path,
+                             msg=str(argv))
+        # After the subcommand it is not this option.
+        self.assertEqual(
+            L._peek_ledger_path(["fund", "1", "--led", path]),
+            "prototype/ledger-state.json")
+
+
 if __name__ == "__main__":
     unittest.main()

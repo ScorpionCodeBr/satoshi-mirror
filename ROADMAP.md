@@ -1609,6 +1609,34 @@
   (attestations, tx dumps) parse through the same strict
   reader. 6 new Python tests (392 total), `simulate.py`
   exit 0. WP5 still blocked only on faucet coins.
+- Stale-writer gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The CLI file lock
+  serialises CLI commands, but the write path around it
+  was open three ways (all reproduced): a direct-API
+  writer or hand edit between load and save was silently
+  erased by the stale save (fund 500 saved, stale fund
+  700 saved over it, books read 700 -- a mint, broadcast
+  or refund booking in between would vanish the same
+  way); `seq` was carried in the state since the first
+  slice, never written and never audited, so any value
+  rode forward; the predictable `<path>.tmp.<pid>` tmp
+  name was opened with plain "w", following a pre-planted
+  symlink and truncating its target; and `--led <path>`
+  locked the default ledger's lock file while booking
+  against `<path>`, because argparse accepts unambiguous
+  long-option prefixes and the lock peek did not. A save
+  now replaces only the exact bytes its ledger loaded
+  (sha256 recorded at load; changed, deleted or
+  created-meanwhile files refuse, file untouched), `seq`
+  is the generation every save bumps by one (a corrupt
+  seq refuses), the tmp file is created `O_EXCL` with an
+  unguessable suffix at 0o600, and the lock peek mirrors
+  argparse prefixes before the subcommand. Honest limit:
+  check-then-replace is not atomic against a writer
+  racing in the same instant; the CLI lock is that
+  defence. 3 new Python tests (395 total), `simulate.py`
+  exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
