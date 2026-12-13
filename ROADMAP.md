@@ -1570,6 +1570,25 @@
   and a lock at exactly 330 sats still books. 2 new Python
   tests (384 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- Exact-shape record gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). Every re-derivation audit
+  checks the fields it knows, so a field no writer writes --
+  a hand-added "beneficiary" or "private_key" on a minted
+  vault, a "memo" on a log entry, an "operator_note" beside
+  the books -- passed every audit and `status()` with no
+  flag and still booked insurance seeding (reproduced):
+  unaudited content, secrets included, could ride inside
+  the state file that serves as WP5 evidence. Records now
+  count only in their exact writer shape (vault record =
+  propose fields + lifecycle fields, legacy records may
+  lack later fields but never carry extra ones; log entry
+  = the five appended fields; state = books, pin, replay
+  marks, vaults, log); `status()` flags
+  `unaudited_field_mismatches` and mint/burn/liquidate/fund
+  refuse while any exist (sane-books gate). 2 new Python
+  tests (386 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

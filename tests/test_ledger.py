@@ -4695,5 +4695,52 @@ class TestRefundSettlementRecordAudit(unittest.TestCase):
         self.assertEqual(vault["state"], "LOCKED")
 
 
+
+class TestUnauditedFieldAudit(unittest.TestCase):
+    """Exact record shapes: a field no writer writes must not
+    ride inside the evidence record invisibly."""
+
+    def test_extra_vault_field_flags_and_refuses_booking(self):
+        led, vault = minted_ledger()
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"], [])
+        vault["beneficiary"] = "someone-else"
+        vault["private_key"] = "deadbeef"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        fund_before = led.state["insurance_fund_cents"]
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(
+            led.state["insurance_fund_cents"], fund_before)
+        # Removing the unaudited fields restores booking.
+        del vault["beneficiary"], vault["private_key"]
+        led.fund_insurance(100, NOW)
+        self.assertEqual(
+            led.state["insurance_fund_cents"], fund_before + 100)
+
+    def test_extra_state_and_log_fields_flag_and_refuse(self):
+        led, vault = minted_ledger()
+        led.state["operator_note"] = "x"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            ["<state>"])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        del led.state["operator_note"]
+        led.state["log"][0]["memo"] = "y"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        # A ledger-level entry's extra field names the log.
+        del led.state["log"][0]["memo"]
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        led.state["log"][-1]["memo"] = "y"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"], ["<log>"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -544,6 +544,48 @@ ACCOUNTING_FIELDS = (
     "insurance_draws_cents",
     "haircuts_cents",
 )
+# Exact record shapes. Every audit below re-derives the fields it
+# knows; until 2026-12-13 a field no audit knows -- a hand-added
+# "beneficiary" or "private_key" on a vault record, a "memo" on a
+# log entry, an "operator_note" beside the books -- passed every
+# audit and status() clean and booked further transitions
+# (reproduced), so unaudited content could ride inside the state
+# file that serves as WP5 evidence, secrets included. A record
+# counts only when it carries no field its writers never write:
+# vault fields are the propose record plus the lifecycle fields
+# the transitions book (legacy records may lack later fields,
+# never carry extra ones), log entries are exactly the five
+# fields every append writes, and the state itself is exactly
+# the books, the pin, the replay marks, the vaults and the log.
+STATE_FIELDS = frozenset(ACCOUNTING_FIELDS) | {
+    "vaults", "pinned_oracle_pubkey",
+    "latest_attestation_observed_at_unix", "seq", "log",
+}
+LOG_ENTRY_FIELDS = frozenset(
+    {"at_unix", "vault_id", "from", "to", "detail"})
+VAULT_RECORD_FIELDS = frozenset({
+    # propose
+    "vault_id", "asset", "state", "user_pubkey", "hp_pubkey",
+    "aggregate_pubkey", "taproot_output_key", "vault_address",
+    "user_payout_addresses", "mldsa_pubkey_sha256", "vault_nonce",
+    "minted_value_usd_cents", "collateral_ratio_bps",
+    "btc_price_usd_cents_at_propose", "required_lock_sats",
+    "locked_sats", "lock_txid", "release_txid",
+    "lock_chain_verified", "release_chain_verified",
+    "created_at_unix",
+    # lifecycle bookkeeping
+    "lock_evidence", "lock_broadcast", "refund_evidence",
+    "refund_broadcast", "refund_txid", "refunded_sats",
+    "refund_chain_verified", "refund_settlement_evidence",
+    "mint_fee_cents", "mint_oracle_pubkey", "mint_attestation",
+    "mint_btc_attestation", "mint_collateral_cents", "mint_cr_bps",
+    "mint_authorisation", "mint_lock_unspent_evidence",
+    "burn_authorisation", "burn_lock_unspent_evidence",
+    "redeem_fee_cents", "released_sats", "release_evidence",
+    "release_broadcast", "liquidation", "seizure_broadcast",
+    "seizure_txid", "seized_sats", "seizure_chain_verified",
+    "seizure_evidence",
+})
 
 STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
           "REFUNDED", "LIQUIDATED", "DEFAULTED")
@@ -3793,6 +3835,44 @@ class Ledger:
             vid for vids in by_address.values() if len(vids) > 1
             for vid in vids)
 
+    def _unaudited_field_mismatches(self):
+        """Records carrying a field no writer of this ledger writes.
+
+        See STATE_FIELDS / LOG_ENTRY_FIELDS / VAULT_RECORD_FIELDS:
+        the re-derivation audits each check the fields they know,
+        so an extra field was invisible to all of them -- a
+        hand-added "beneficiary" or "private_key" on a minted
+        vault, a "memo" on a log entry and an "operator_note"
+        beside the books all passed status() with no flag and
+        still booked insurance seeding (reproduced 2026-12-13).
+        The state file is the WP5 evidence record; content no
+        audit reads must not ride inside it, and a secret pasted
+        there must surface as corruption, not ship silently.
+        Missing fields stay legal (legacy records predate later
+        fields and the other audits judge what is claimed);
+        extra fields never are. Defensive by design -- malformed
+        records flag instead of crashing.
+        """
+        mismatches = set()
+        if not set(self.state) <= STATE_FIELDS:
+            mismatches.add("<state>")
+        vaults = self.state.get("vaults")
+        if isinstance(vaults, dict):
+            for vid, vault in vaults.items():
+                if not isinstance(vault, dict) or not \
+                        set(vault) <= VAULT_RECORD_FIELDS:
+                    mismatches.add(str(vid))
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if not isinstance(entry, dict) or not \
+                        set(entry) <= LOG_ENTRY_FIELDS:
+                    vid = entry.get("vault_id") \
+                        if isinstance(entry, dict) else None
+                    mismatches.add(
+                        str(vid) if vid is not None else "<log>")
+        return sorted(mismatches)
+
     def _require_binding_record(self, vault, action):
         """Refuse ``action`` on a vault whose propose-time
         bindings do not re-derive (see
@@ -4157,6 +4237,19 @@ class Ledger:
                 "flag in status() is not a gate, and minting "
                 "here would issue supply against sats counted "
                 "twice; fix the state file visibly first)")
+
+        unaudited = self._unaudited_field_mismatches()
+        if unaudited:
+            raise LedgerError(
+                f"record(s) {unaudited} carry field(s) no "
+                "writer of this ledger writes; refusing to "
+                f"{action} while unaudited content -- a "
+                "hand-added beneficiary, memo or secret -- "
+                "could ride inside the state file that serves "
+                "as WP5 evidence (every re-derivation audit "
+                "checks only the fields it knows, so this is "
+                "pre-guard or hand-edited state; fix the state "
+                "file visibly first)")
 
     @classmethod
     def load(cls, path):
@@ -6828,6 +6921,14 @@ class Ledger:
             # any exist.
             "binding_record_mismatch_vaults":
                 self._binding_record_mismatches(),
+            # Exact-shape audit (see _unaudited_field_mismatches):
+            # records carrying a field no writer writes -- the
+            # re-derivation audits check only known fields, so
+            # extra content was invisible until 2026-12-13.
+            # Non-empty means unaudited content rides inside the
+            # evidence record; booking transitions refuse.
+            "unaudited_field_mismatches":
+                self._unaudited_field_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix
