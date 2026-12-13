@@ -1174,6 +1174,25 @@ missing its nonce/owner cannot prove its identity and
 flags the same way. 341 Python tests (+2), `simulate.py`
 exit 0. WP5 remains blocked only on faucet coins.
 
+**Vault-address re-derivation DONE 2026-12-13**: premise
+check -- the funding address is bound at propose, but every
+chain path read it back from the stored `vault_address`
+string, so editing that one field to the owner's
+single-signature P2TR payout address booked a confirmed
+payment there as 2-of-2 backing (reproduced), and swapping
+the recorded HP key after propose left the stored binding
+naming parties it no longer matched. The payout binding
+already re-derived from the owner key on every check; the
+vault binding now does the same from both party keys --
+aggregate key, Taproot output key and address must all
+re-derive at lock, refund-record and lock-broadcast, and
+on the release/refund/seizure exit paths (legacy unbound
+records keep their leniency there and stay flagged
+`unbound_vaults`). `status()` flags
+`vault_address_mismatch_vaults`. 343 Python tests (+2),
+`simulate.py` exit 0. WP5 remains blocked only on faucet
+coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

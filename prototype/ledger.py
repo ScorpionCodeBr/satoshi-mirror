@@ -109,7 +109,14 @@ What is verified here, and what is not (stated plainly):
   key paired with its negation (same x-coordinate, 02/03 prefix
   flipped -- one secret holds both shares), are refused at
   aggregation in both implementations, and ``status()`` flags
-  ``single_secret_party_key_vaults`` in pre-guard state.
+  ``single_secret_party_key_vaults`` in pre-guard state. The
+  binding is re-derived from the party keys on every chain
+  check, not read back from the stored string: until 2026-12-13
+  editing ``vault_address`` to the owner's single-signature
+  payout address booked a payment there as 2-of-2 backing
+  (reproduced); a stored aggregate/output/address that does
+  not re-derive now refuses and flags
+  ``vault_address_mismatch_vaults``.
 - The release destination is bound the same way: ``propose``
   derives the owner's own Signet addresses from the recorded owner
   key (P2WPKH, BIP 173, and P2TR, BIP 341/350) and
@@ -1970,15 +1977,57 @@ class Ledger:
         vault["lock_chain_verified"] = bool(chain_verified)
         return vault
 
+    @staticmethod
+    def _vault_address_mismatch(vault):
+        """True when the stored binding is not the party keys' vault.
+
+        ``propose`` derives aggregate key, Taproot output key and
+        address from the two party keys, but until 2026-12-13 the
+        chain paths trusted the stored ``vault_address`` string:
+        editing it to the owner's single-signature P2TR payout
+        address booked a confirmed payment there as 2-of-2
+        backing (reproduced), exactly the hole the binding was
+        built to close, one hand-edit later. The payout binding
+        already re-derives on every check; the vault binding now
+        does too. A legacy record with no HP key and no stored
+        binding is unbound (flagged separately), not mismatched;
+        a stored binding with no HP key, an underivable key pair,
+        or any stored field disagreeing with the derivation is
+        a tampered record. Defensive: malformed records flag
+        instead of crashing ``status()``.
+        """
+        stored = (vault.get("aggregate_pubkey"),
+                  vault.get("taproot_output_key"),
+                  vault.get("vault_address"))
+        if not vault.get("hp_pubkey"):
+            return any(stored)
+        try:
+            binding = derive_vault_address(
+                vault.get("user_pubkey"), vault["hp_pubkey"])
+        except (LedgerError, TypeError, ValueError):
+            return True
+        return stored != (binding["aggregate_pubkey"],
+                          binding["taproot_output_key"],
+                          binding["vault_address"])
+
     def _require_bound_vault_address(self, vault, evidence_address,
                                      action):
-        expected = vault.get("vault_address")
-        if not expected:
+        if not vault.get("hp_pubkey") \
+                and not vault.get("vault_address"):
             raise LedgerError(
                 "vault was proposed without an HP key, so no vault "
                 f"address is bound to it; refusing {action} rather "
                 "than trusting an operator-supplied address (propose "
                 "again with both party keys)")
+        if self._vault_address_mismatch(vault):
+            raise LedgerError(
+                "stored vault binding (aggregate key, output key, "
+                "address) does not re-derive from the recorded "
+                f"party keys; refusing {action} on a tampered "
+                "record (the stored address string alone is not "
+                "evidence of 2-of-2 backing)")
+        expected = derive_vault_address(
+            vault["user_pubkey"], vault["hp_pubkey"])["vault_address"]
         if evidence_address != expected:
             raise LedgerError(
                 f"{action} evidence pays {evidence_address!r}, not "
@@ -1986,6 +2035,25 @@ class Ledger:
                 "refusing to book a lock that is not the 2-of-2 "
                 "vault (a payment to any other address, however "
                 "well confirmed, is not this vault's backing)")
+        return expected
+
+    def _require_vault_address_consistent(self, vault,
+                                          evidence_address, action):
+        """Exit-path variant: legacy unbound records keep their
+        old leniency (``unbound_vaults`` flags them; they were
+        never chain-funded through this ledger), but any record
+        carrying a binding must re-derive it from the party keys
+        and the evidence must spend that address -- a stored
+        address edited after the lock, with the lock evidence
+        edited to match, must not book a release/refund/seizure
+        against a different UTXO than the 2-of-2 vault's."""
+        if not vault.get("hp_pubkey") \
+                and not vault.get("vault_address") \
+                and not vault.get("aggregate_pubkey") \
+                and not vault.get("taproot_output_key"):
+            return
+        self._require_bound_vault_address(
+            vault, evidence_address, action)
 
     def _require_bound_payout_address(self, vault, evidence_address,
                                       action):
@@ -2719,13 +2787,8 @@ class Ledger:
         # A bound vault's release must spend the bound address,
         # even if a hand-edited state file carries lock evidence
         # naming another one.
-        if vault.get("vault_address") and \
-                evidence.get("vault_address") != vault["vault_address"]:
-            raise LedgerError(
-                f"release evidence vault address "
-                f"{evidence.get('vault_address')!r} is not this "
-                f"vault's bound MuSig2 address "
-                f"{vault['vault_address']!r}")
+        self._require_vault_address_consistent(
+            vault, evidence.get("vault_address"), 'release')
         nominal = release_sats(vault["locked_sats"])
         checks = (
             (evidence.get("lock_txid"), vault["lock_txid"], "lock txid"),
@@ -2827,13 +2890,8 @@ class Ledger:
         # A bound vault's release must spend the bound address,
         # even if a hand-edited state file carries lock evidence
         # naming another one.
-        if vault.get("vault_address") and \
-                evidence.get("vault_address") != vault["vault_address"]:
-            raise LedgerError(
-                f"release evidence vault address "
-                f"{evidence.get('vault_address')!r} is not this "
-                f"vault's bound MuSig2 address "
-                f"{vault['vault_address']!r}")
+        self._require_vault_address_consistent(
+            vault, evidence.get("vault_address"), 'release')
         nominal = release_sats(vault["locked_sats"])
         checks = (
             (evidence.get("lock_txid"), vault["lock_txid"], "lock txid"),
@@ -2916,13 +2974,8 @@ class Ledger:
                 f"{label} needs chain-checked lock evidence "
                 "(lock-chain first); refusing to settle against "
                 "caller-supplied lock numbers")
-        if vault.get("vault_address") and \
-                evidence.get("vault_address") != vault["vault_address"]:
-            raise LedgerError(
-                f"{label} evidence vault address "
-                f"{evidence.get('vault_address')!r} is not this "
-                f"vault's bound MuSig2 address "
-                f"{vault['vault_address']!r}")
+        self._require_vault_address_consistent(
+            vault, evidence.get("vault_address"), label)
         checks = (
             (evidence.get("kind"), "refund", "kind"),
             (evidence.get("txid"), recorded.get("txid"), "txid"),
@@ -3088,13 +3141,8 @@ class Ledger:
                 "seizure broadcast needs chain-checked lock "
                 "evidence (lock-chain first); refusing to spend "
                 "against caller-supplied lock numbers")
-        if vault.get("vault_address") and \
-                evidence.get("vault_address") != vault["vault_address"]:
-            raise LedgerError(
-                f"seizure evidence vault address "
-                f"{evidence.get('vault_address')!r} is not this "
-                f"vault's bound MuSig2 address "
-                f"{vault['vault_address']!r}")
+        self._require_vault_address_consistent(
+            vault, evidence.get("vault_address"), 'seizure')
         checks = (
             (evidence.get("kind"), "seizure", "kind"),
             (evidence.get("lock_txid"), vault["lock_txid"],
@@ -3237,13 +3285,8 @@ class Ledger:
                 "seizure-chain needs chain-checked lock evidence "
                 "(lock-chain first); refusing to verify a seizure "
                 "against caller-supplied lock numbers")
-        if vault.get("vault_address") and \
-                evidence.get("vault_address") != vault["vault_address"]:
-            raise LedgerError(
-                f"seizure evidence vault address "
-                f"{evidence.get('vault_address')!r} is not this "
-                f"vault's bound MuSig2 address "
-                f"{vault['vault_address']!r}")
+        self._require_vault_address_consistent(
+            vault, evidence.get("vault_address"), 'seizure')
         checks = (
             (evidence.get("kind"), "seizure", "kind"),
             (evidence.get("lock_txid"), vault["lock_txid"],
@@ -3589,6 +3632,15 @@ class Ledger:
             "unbound_vaults": sorted(
                 vid for vid, v in self.state["vaults"].items()
                 if not v.get("vault_address")),
+            # Stored binding that does not re-derive from the
+            # recorded party keys: hand-edited address/aggregate/
+            # output key, an HP key swapped after propose, or a
+            # binding with no HP key at all. The chain paths
+            # re-derive and refuse these; a flagged vault's lock
+            # is not proven 2-of-2 backing, never WP5 evidence.
+            "vault_address_mismatch_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if self._vault_address_mismatch(v)),
             "unverified_release_vaults": sorted(
                 vid for vid, v in self.state["vaults"].items()
                 if v.get("release_txid")

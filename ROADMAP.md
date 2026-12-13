@@ -1082,6 +1082,21 @@
   liquidate/`fund_insurance` refuse while any exist. 2 new
   Python tests (341 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+  Vault-address re-derivation DONE 13 Dec 2026: premise
+  check -- the vault address is bound at propose, but the
+  chain paths read it back from the stored string, so
+  editing `vault_address` to the owner's single-signature
+  P2TR payout booked a confirmed payment there as 2-of-2
+  backing (reproduced), the exact hole the binding closed
+  one hand-edit later; the payout binding already
+  re-derived on every check, the vault binding did not.
+  Aggregate key, output key and address must now re-derive
+  from the recorded party keys at lock/refund/broadcast and
+  on the release/refund/seizure exit paths (legacy unbound
+  records keep their leniency and flag); `status()` flags
+  `vault_address_mismatch_vaults`. 2 new Python tests
+  (343 total), `simulate.py` exit 0. WP5 still blocked only
+  on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

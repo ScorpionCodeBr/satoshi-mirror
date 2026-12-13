@@ -1379,6 +1379,66 @@ class TestVaultAddressBinding(unittest.TestCase):
         with self.assertRaises(L.LedgerError):
             led.record_lock_broadcast(vault["vault_id"], ev, NOW)
         self.assertEqual(vault["state"], "PROPOSED")
+        # Legacy unbound is flagged as unbound, not mismatched.
+        self.assertEqual(
+            led.status()["vault_address_mismatch_vaults"], [])
+
+    def test_edited_stored_address_refused_and_flagged(self):
+        # The binding was read back from the stored string, so
+        # editing vault_address to the owner's single-signature
+        # P2TR payout booked a payment there as 2-of-2 backing
+        # (reproduced 2026-12-13). The chain paths now re-derive
+        # the binding from the party keys, like the payout
+        # binding always did.
+        led = L.Ledger()
+        vault = self._bound_vault(led)
+        self.assertEqual(
+            led.status()["vault_address_mismatch_vaults"], [])
+        vault["vault_address"] = vault["user_payout_addresses"][1]
+        self.assertEqual(
+            led.status()["vault_address_mismatch_vaults"],
+            [vault["vault_id"]])
+        ev = {"txid": TXID, "locked_sats": vault["required_lock_sats"],
+              "confirmations": 3,
+              "vault_address": vault["vault_address"],
+              "vout_index": 1}
+        with self.assertRaises(L.LedgerError):
+            record_refund_for(led, vault)
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(vault["vault_id"], ev, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.record_lock_broadcast(vault["vault_id"], ev, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+        self.assertNotIn("refund_evidence", vault)
+
+    def test_swapped_hp_key_or_aggregate_refused_and_flagged(self):
+        # Same hole from the other side: keep the address, swap
+        # the recorded HP key (or just the aggregate) after
+        # propose -- the stored binding no longer names the
+        # recorded parties, so nothing chain-checked may book.
+        led = L.Ledger()
+        vault = self._bound_vault(led)
+        point = L._point_mul(L._G, 3)
+        vault["hp_pubkey"] = (
+            bytes([0x02 | (point[1] & 1)])
+            + point[0].to_bytes(32, "big")).hex()
+        self.assertEqual(
+            led.status()["vault_address_mismatch_vaults"],
+            [vault["vault_id"]])
+        ev = {"txid": TXID, "locked_sats": vault["required_lock_sats"],
+              "confirmations": 3, "vault_address": self.BOUND,
+              "vout_index": 1}
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(vault["vault_id"], ev, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+        vault["hp_pubkey"] = self.HP_PUBKEY
+        vault["aggregate_pubkey"] = "00" * 32
+        self.assertEqual(
+            led.status()["vault_address_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.lock_verified(vault["vault_id"], ev, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
 
 
 class TestPayoutAddressBinding(unittest.TestCase):
