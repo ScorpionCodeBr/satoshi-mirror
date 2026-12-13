@@ -3275,6 +3275,40 @@ class TestMonotonicVaultTime(unittest.TestCase):
             led.status(NOW)["out_of_order_log_vaults"],
             [vault["vault_id"]])
 
+    def test_out_of_order_log_refuses_booking_until_fixed(self):
+        # The flag alone was not a gate: a lock entry edited a
+        # second before the proposal lit out_of_order_log_vaults
+        # yet further transitions still booked on the rewound
+        # timeline.
+        led, vault = minted_ledger()
+        self.assertEqual(
+            led.status(NOW)["log_chronology_mismatch_vaults"], [])
+        led.state["log"][1]["at_unix"] = NOW - 1  # hand-edited
+        self.assertEqual(
+            led.status(NOW)["log_chronology_mismatch_vaults"],
+            [vault["vault_id"]])
+        fund_before = led.state["insurance_fund_cents"]
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        self.assertEqual(led.state["insurance_fund_cents"],
+                         fund_before)
+        led.state["log"][1]["at_unix"] = NOW  # fixed visibly
+        self.assertEqual(led.fund_insurance(100, NOW),
+                         fund_before + 100)
+
+    def test_non_integer_log_stamp_refuses_booking(self):
+        # A fractional stamp is skipped by the monotonic floor,
+        # so it silently lowered the earliest legal now for the
+        # next transition; negative/string stamps likewise.
+        for bad in (NOW + 0.5, -1, "now", True):
+            led, vault = minted_ledger()
+            led.state["log"][1]["at_unix"] = bad  # hand-edited
+            self.assertEqual(
+                led.status(NOW)["log_chronology_mismatch_vaults"],
+                [vault["vault_id"]])
+            with self.assertRaises(L.LedgerError):
+                led.fund_insurance(100, NOW)
+
 
 class TestAccountingConservation(unittest.TestCase):
     """Negative / non-conserving books: status flags them and

@@ -1471,6 +1471,29 @@
   re-verify. 2 new Python tests (375 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Log-chronology gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The timeline audits were
+  flags only -- editing the lock log entry a second before
+  the proposal lit `out_of_order_log_vaults`, and a
+  fractional stamp (silently skipped by the monotonic-time
+  floor, lowering the earliest legal now) lit
+  `non_integer_log_timestamps`, yet further transitions
+  still booked on a timeline whose freshness and
+  refund-lead gates may have been evaluated against a
+  backdated now (both reproduced).
+  `_log_chronology_mismatches` now requires every entry's
+  stamp to be a non-negative integer and each vault's
+  entries to never run backwards in log order (ledger-level
+  entries held on stamp shape only; interleaved vaults may
+  go backwards against each other, so order is per vault,
+  never global); `status()` flags
+  `log_chronology_mismatch_vaults`; mint/burn/liquidate/
+  fund (sane-books gate) refuse while any exist. Honest
+  limit: rewriting the whole timeline consistently still
+  passes -- the log is evidence, not a signature. 2 new
+  Python tests (377 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

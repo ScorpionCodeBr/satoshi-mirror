@@ -206,6 +206,18 @@ What is verified here, and what is not (stated plainly):
   conservation and identity audits -- both derive from the
   edited field -- and a second liquidation drew the insurance
   fund twice for one position (reproduced).
+- The log's chronology is held the same way: every entry's
+  ``at_unix`` must be a non-negative integer and each vault's
+  entries must not run backwards in log order, or mint/burn/
+  liquidate/fund refuse and ``status()`` flags
+  ``log_chronology_mismatch_vaults`` (alongside the older
+  ``out_of_order_log_vaults`` / ``non_integer_log_timestamps``).
+  Until 2026-12-13 those two were flags only: editing the lock
+  entry a second before the proposal, or to a fractional stamp
+  the monotonic-time floor silently skips, lit the flag yet
+  still booked further transitions on a timeline whose
+  freshness and refund-lead gates may have been evaluated
+  against a backdated now (reproduced).
 - The booked lock is held to its log entry and evidence the
   same way: ``locked_sats`` must be the amount the PROPOSED ->
   LOCKED entry named, between the required lock and MAX_MONEY,
@@ -1782,6 +1794,55 @@ class Ledger:
                     or replayed[vid] != vault.get("state"):
                 mismatches.add(vid)
         return sorted(mismatches, key=str)
+
+    def _log_chronology_mismatches(self):
+        """Vault keys whose log timeline is not one this ledger writes.
+
+        Every booking path stamps its entry with a non-negative
+        integer ``now_unix`` and ``_require_monotonic_vault_time``
+        refuses a stamp before the vault's last recorded event,
+        so an honest log has integer stamps and each vault's
+        entries never run backwards in log order. Until
+        2026-12-13 ``status()`` flagged violations
+        (``out_of_order_log_vaults`` /
+        ``non_integer_log_timestamps``) but nothing gated on
+        them: editing the lock entry a second before the
+        proposal -- or to a fractional stamp, which the
+        monotonic floor silently skips when computing the next
+        transition's earliest legal now -- lit the flag and
+        still booked further transitions (reproduced), on a
+        timeline whose attestation-freshness and refund-lead
+        gates may have been evaluated against a backdated now.
+        Ledger-level entries (oracle pin, insurance seeding)
+        carry no per-vault timeline, so only their stamp shape
+        is held; interleaved vaults may legitimately go
+        backwards against each other, so order is per vault,
+        never global. Defensive by design -- malformed entries
+        flag instead of crashing.
+        """
+        log = self.state.get("log")
+        if not isinstance(log, list):
+            return ["<log>"]
+        mismatches = set()
+        latest_by_vault = {}
+        for entry in log:
+            if not isinstance(entry, dict):
+                mismatches.add("<log>")
+                continue
+            vid, at = entry.get("vault_id"), entry.get("at_unix")
+            if not isinstance(at, int) or isinstance(at, bool) \
+                    or at < 0:
+                mismatches.add(
+                    str(vid) if vid is not None else "<log>")
+                continue
+            if vid is None:
+                continue
+            latest = latest_by_vault.get(vid)
+            if latest is not None and at < latest:
+                mismatches.add(str(vid))
+            if latest is None or at > latest:
+                latest_by_vault[vid] = at
+        return sorted(mismatches)
 
     def _liquidation_record_mismatches(self):
         """Vault keys whose liquidation record does not re-derive.
@@ -3725,6 +3786,18 @@ class Ledger:
                 "MINTED would draw the insurance fund a second "
                 "time for one position -- fix the state file "
                 "visibly first)")
+        chronology = self._log_chronology_mismatches()
+        if chronology:
+            raise LedgerError(
+                f"log chronology record(s) {chronology} do not "
+                "re-derive as a timeline this ledger writes "
+                "(non-negative integer stamps, each vault's "
+                f"entries never running backwards); refusing to "
+                f"{action} while a backdated or fractional log "
+                "stamp could hide that the freshness and "
+                "refund-lead gates were evaluated against a "
+                "now the caller chose in the past (fix the "
+                "state file visibly first)")
         liquidation = self._liquidation_record_mismatches()
         if liquidation:
             raise LedgerError(
@@ -6501,6 +6574,13 @@ class Ledger:
                 or entry["at_unix"] < 0],
             "out_of_order_log_vaults": sorted(
                 out_of_order_log_vaults),
+            # Chronology audit (see
+            # _log_chronology_mismatches): the union the booking
+            # gate enforces -- out-of-order vaults plus any
+            # entry whose stamp is not a non-negative integer.
+            # Booking transitions refuse while any exist.
+            "log_chronology_mismatch_vaults":
+                self._log_chronology_mismatches(),
             # Dust-lock audit: vaults whose required (or booked)
             # lock is below the dust floor -- pre-guard or
             # hand-edited state, since propose now refuses them.
