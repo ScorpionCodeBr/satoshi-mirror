@@ -2614,5 +2614,51 @@ class TestDustFloor(unittest.TestCase):
                          [vault["vault_id"]])
 
 
+class TestMaxMoneyCeiling(unittest.TestCase):
+    """Vault locks above Bitcoin's MAX_MONEY (2026-12-13).
+
+    The dust floor had no mirror image: propose accepted a lock
+    of 85x the total BTC supply (unfundable as recorded), the
+    plain lock booked any amount above the requirement, and the
+    Rust lock_sats truncated u128 into u64 so the two
+    implementations could disagree on the lock itself.
+    """
+
+    # At BTC US$ 1,800,000 (180,000,000 cents) and 180% CR, each
+    # minted cent locks exactly 1 sat, so the boundary is exact.
+    PRICE = 180_000_000
+
+    def test_propose_refuses_over_max_money_boundary_proposes(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", L.MAX_VAULT_LOCK_SATS,
+                            self.PRICE, NOW, USER_PUBKEY,
+                            nonce_hex=GOLDEN_NONCE)
+        self.assertEqual(vault["required_lock_sats"],
+                         L.MAX_VAULT_LOCK_SATS)
+        with self.assertRaises(L.LedgerError):  # MAX_MONEY + 1 sat
+            led.propose("mSPY", L.MAX_VAULT_LOCK_SATS + 1,
+                        self.PRICE, NOW, USER_PUBKEY,
+                        nonce_hex="ff" * 16)
+        self.assertEqual(len(led.state["vaults"]), 1)
+
+    def test_lock_refuses_over_max_money(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        with self.assertRaises(L.LedgerError):
+            led.lock(vault["vault_id"], "ab" * 32,
+                     L.MAX_VAULT_LOCK_SATS + 1, 1, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+
+    def test_status_flags_over_max_money_lock_vaults(self):
+        led, vault = minted_ledger()
+        self.assertEqual(
+            led.status(NOW)["over_max_money_lock_vaults"], [])
+        vault["locked_sats"] = L.MAX_VAULT_LOCK_SATS + 1
+        self.assertEqual(
+            led.status(NOW)["over_max_money_lock_vaults"],
+            [vault["vault_id"]])
+
+
 if __name__ == "__main__":
     unittest.main()

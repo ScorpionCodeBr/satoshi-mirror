@@ -36,6 +36,14 @@ pub const LIQUIDATION_CR_BPS: u32 = 15_000;
 /// Relay-standardness floor, not an economic minimum. Mirrors
 /// `ledger.py::MIN_VAULT_LOCK_SATS`.
 pub const MIN_VAULT_LOCK_SATS: u64 = 330;
+/// Ceiling for a vault lock, sats: Bitcoin's MAX_MONEY (21M BTC).
+/// The dust floor's mirror image -- until 2026-12-13 there was no
+/// ceiling, so a large mint at a low BTC price built terms locking
+/// many times the total supply, and `lock_sats` truncated its u128
+/// result into u64, so the Rust terms could name a different lock
+/// amount than the Python ledger for the same inputs. Mirrors
+/// `ledger.py::MAX_VAULT_LOCK_SATS`.
+pub const MAX_VAULT_LOCK_SATS: u64 = 21_000_000 * SATS_PER_BTC;
 
 /// BTC to lock, in satoshis, for a mint of `minted_value_usd_cents`
 /// at collateral ratio `cr_bps` when BTC trades at
@@ -45,12 +53,25 @@ pub const MIN_VAULT_LOCK_SATS: u64 = 330;
 /// value_usd * cr / BTC_USD`, rounded to the nearest satoshi
 /// (ties round up). All intermediate math is `u128`, so no
 /// overflow for any realistic mint size.
-pub fn lock_sats(minted_value_usd_cents: u64, cr_bps: u32, btc_price_usd_cents: u64) -> u64 {
+fn lock_sats_u128(minted_value_usd_cents: u64, cr_bps: u32, btc_price_usd_cents: u64) -> u128 {
     assert!(btc_price_usd_cents > 0, "BTC price must be positive");
     let num = minted_value_usd_cents as u128 * cr_bps as u128 * SATS_PER_BTC as u128;
     let den = BPS_DENOM as u128 * btc_price_usd_cents as u128;
     // Round half up: (num + den/2) / den.
-    ((num + den / 2) / den) as u64
+    (num + den / 2) / den
+}
+
+pub fn lock_sats(minted_value_usd_cents: u64, cr_bps: u32, btc_price_usd_cents: u64) -> u64 {
+    let lock = lock_sats_u128(minted_value_usd_cents, cr_bps, btc_price_usd_cents);
+    // Never truncate: a lock above MAX_MONEY cannot exist as an
+    // output, and wrapping it into u64 would silently name a
+    // different (fundable-looking) amount. VaultTerms::new turns
+    // the same condition into an Err instead of panicking.
+    assert!(
+        lock <= MAX_VAULT_LOCK_SATS as u128,
+        "required lock {lock} sats exceeds MAX_MONEY ({MAX_VAULT_LOCK_SATS} sats)"
+    );
+    lock as u64
 }
 
 /// BTC released on burn, in satoshis: the lock minus the redeem fee
@@ -228,11 +249,17 @@ impl VaultTerms {
         }
         let mut nonce = [0u8; VAULT_NONCE_BYTES];
         nonce.copy_from_slice(&nonce_bytes);
-        let lock = lock_sats(
+        let lock_u128 = lock_sats_u128(
             minted_value_usd_cents,
             collateral_ratio_bps,
             btc_price_usd_cents,
         );
+        if lock_u128 > MAX_VAULT_LOCK_SATS as u128 {
+            return Err(format!(
+                "required lock {lock_u128} sats exceeds Bitcoin's MAX_MONEY ({MAX_VAULT_LOCK_SATS} sats, 21M BTC); no output can ever fund this vault (mint a smaller value)"
+            ));
+        }
+        let lock = lock_u128 as u64;
         if lock < MIN_VAULT_LOCK_SATS {
             return Err(format!(
                 "required lock {lock} sats is below the {MIN_VAULT_LOCK_SATS}-sat P2TR/P2WSH dust floor; a dust vault output is non-standard to relay, so this vault could never be funded (mint a larger value)"
@@ -547,6 +574,32 @@ mod tests {
         )
         .expect_err("dust lock must be refused");
         assert!(err.contains("dust floor"), "{err}");
+        // MAX_MONEY ceiling, the dust floor's mirror image: at
+        // BTC US$ 1,800,000 and 180% CR each minted cent locks
+        // exactly 1 sat, so MAX_MONEY builds and MAX_MONEY + 1
+        // refuses instead of truncating into u64.
+        let at_ceiling = VaultTerms::new(
+            "mSPY",
+            MAX_VAULT_LOCK_SATS,
+            18_000,
+            180_000_000,
+            0,
+            TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX,
+        )
+        .expect("MAX_MONEY lock is the boundary");
+        assert_eq!(at_ceiling.lock_sats, MAX_VAULT_LOCK_SATS);
+        let err = VaultTerms::new(
+            "mSPY",
+            MAX_VAULT_LOCK_SATS + 1,
+            18_000,
+            180_000_000,
+            0,
+            TEST_PUBKEY_HEX,
+            TEST_NONCE_HEX,
+        )
+        .expect_err("over-MAX_MONEY lock must be refused");
+        assert!(err.contains("MAX_MONEY"), "{err}");
         // Uncompressed (65-byte) key rejected.
         let uncompressed = "04".to_string()
             + &"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".repeat(2);

@@ -313,6 +313,15 @@ REFUND_MIN_LEAD_SECS = 6 * 3_600
 # fee and leave a non-dust output, which the spend builders
 # refuse at signing time. Mirrors terms.rs::MIN_VAULT_LOCK_SATS.
 MIN_VAULT_LOCK_SATS = 330
+# The dust floor's mirror image: no output can exceed Bitcoin's
+# MAX_MONEY (21M BTC), and signet.py's raw-tx parser already
+# refuses one that claims to. Until 2026-12-13 propose had no
+# ceiling, so a large mint at a low BTC price proposed a lock of
+# 85x the total supply -- as unfundable as a dust lock, at the
+# other end -- and the Rust lock_sats truncated its u128 result
+# into u64, so the two implementations could disagree on the
+# lock amount itself. Mirrors terms.rs::MAX_VAULT_LOCK_SATS.
+MAX_VAULT_LOCK_SATS = 21_000_000 * SATS_PER_BTC
 
 STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
           "REFUNDED", "LIQUIDATED", "DEFAULTED")
@@ -1463,6 +1472,12 @@ class Ledger:
                 "a dust vault output is non-standard to relay, so "
                 "this vault could never be funded (mint a larger "
                 "value)")
+        if required_lock > MAX_VAULT_LOCK_SATS:
+            raise LedgerError(
+                f"required lock {required_lock} sats exceeds "
+                f"Bitcoin's MAX_MONEY ({MAX_VAULT_LOCK_SATS} sats, "
+                "21M BTC); no output can ever fund this vault "
+                "(mint a smaller value)")
         if nonce_hex is None:
             nonce_hex = secrets.token_hex(VAULT_NONCE_BYTES)
         vault_id = derive_vault_id(
@@ -1574,6 +1589,11 @@ class Ledger:
             raise LedgerError(
                 f"locked {locked_sats} sats is below the required "
                 f"{vault['required_lock_sats']} sats")
+        if locked_sats > MAX_VAULT_LOCK_SATS:
+            raise LedgerError(
+                f"locked {locked_sats} sats exceeds Bitcoin's "
+                f"MAX_MONEY ({MAX_VAULT_LOCK_SATS} sats, 21M BTC); "
+                "no such output exists to book")
         broadcast = vault.get("lock_broadcast")
         if broadcast and broadcast.get("txid") != txid.lower():
             raise LedgerError(
@@ -3469,6 +3489,17 @@ class Ledger:
                     and not isinstance(v.get("locked_sats"), bool)
                     and 0 < v["locked_sats"]
                     < MIN_VAULT_LOCK_SATS)),
+            # MAX_MONEY audit, the dust audit's mirror image:
+            # required/booked locks above 21M BTC are pre-guard
+            # or hand-edited state; no such output can exist.
+            "over_max_money_lock_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if any(
+                    isinstance(v.get(key), int)
+                    and not isinstance(v.get(key), bool)
+                    and v[key] > MAX_VAULT_LOCK_SATS
+                    for key in ("required_lock_sats",
+                                "locked_sats"))),
             "synthetic_supply_cents": supply,
             "fees_collected_cents": self.state["fees_collected_cents"],
             "insurance_fees_cents": self.state["insurance_fees_cents"],

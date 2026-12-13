@@ -985,6 +985,20 @@
   confirmed, recording what the chain did. 4 new Python tests
   (320 total), 2 new Rust tests (62 total), clippy/fmt clean,
   `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+  MAX_MONEY ceiling DONE 13 Dec 2026: premise check -- the dust
+  floor had no mirror image, so propose accepted a required lock
+  of 85x the total BTC supply (reproduced: US$ 10M mint at a
+  1-cent BTC price locking 1.8e17 sats), as unfundable as a dust
+  lock at the other end, and the Rust `lock_sats` truncated its
+  u128 result into u64 so the two implementations could disagree
+  on the lock amount itself. `MAX_VAULT_LOCK_SATS` (21M BTC) now
+  refuses over-ceiling locks at `Ledger.propose`, the plain
+  `lock`, and Rust `VaultTerms::new` (boundary exactly MAX_MONEY
+  builds/proposes, +1 sat refuses); `lock_sats` asserts instead
+  of truncating; `status()` flags `over_max_money_lock_vaults`.
+  3 new Python tests (323 total), Rust assertions extended (62
+  total), clippy/fmt clean, `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

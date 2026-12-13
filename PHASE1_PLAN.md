@@ -1062,6 +1062,18 @@ relay-standardness floor, not an economic minimum. 320 Python
 tests (+4), 62 Rust (+2), clippy/fmt clean, `simulate.py`
 exit 0. WP5 remains blocked only on faucet coins.
 
+**MAX_MONEY ceiling DONE 2026-12-13**: the dust floor's mirror
+image. Propose accepted a required lock of 85x the total BTC
+supply (reproduced), and Rust `lock_sats` truncated u128 into
+u64, so the implementations could disagree on the lock amount.
+`MAX_VAULT_LOCK_SATS` (21M BTC) now refuses over-ceiling locks
+at propose, the plain `lock`, and `VaultTerms::new` (exactly
+MAX_MONEY builds, +1 sat refuses); `lock_sats` asserts instead
+of truncating; `status()` flags `over_max_money_lock_vaults`.
+323 Python tests (+3), 62 Rust (assertions extended),
+clippy/fmt clean, `simulate.py` exit 0. WP5 remains blocked
+only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5
