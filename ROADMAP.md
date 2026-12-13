@@ -1110,6 +1110,26 @@
   `fund_insurance` while any conflict exists, state unchanged.
   2 new Python tests (345 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+  State/log consistency gate DONE 13 Dec 2026: premise check --
+  every audit derived from the stored `state` field, which was
+  never checked against the transition log, so editing a
+  LIQUIDATED vault back to MINTED (supply restored to match)
+  passed conservation and identity clean and a second
+  liquidation drew another 99,992 cents from the insurance
+  fund for the same position (reproduced; the same
+  resurrection re-burns or re-mints a closed vault).
+  `_state_log_mismatches` replays each vault's log through
+  `LEGAL_TRANSITIONS` (self-loops for non-transition records)
+  and requires landing exactly on the recorded state -- missing
+  creation, wrong `from`, illegal jump, unknown-vault entry
+  and rewound state all flag `state_log_mismatch_vaults`;
+  `_require_sane_books` refuses mint/burn/liquidate/
+  `fund_insurance` while any exist, state unchanged. Honest
+  limit: an editor who rewrites state and log consistently
+  still passes -- the log is evidence, not a signature; Phase 2
+  needs the log anchored (hash chain / rollup). 2 new Python
+  tests (347 total), `simulate.py` exit 0. WP5 still blocked
+  only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

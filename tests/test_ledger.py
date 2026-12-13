@@ -1667,6 +1667,12 @@ class TestUtxoUniqueness(unittest.TestCase):
         b = led.propose("mAAPL", 1_000, BTC_CENTS, NOW, USER_PUBKEY)
         led.lock(a["vault_id"], TXID, a["required_lock_sats"], 1, NOW)
         b["state"] = "LOCKED"
+        # Pre-guard record: its log replays to LOCKED, only the
+        # duplicated claim is corrupt (state/log gate is separate).
+        led.state["log"].append({
+            "at_unix": NOW, "vault_id": b["vault_id"],
+            "from": "PROPOSED", "to": "LOCKED",
+            "detail": "pre-guard lock"})
         b["lock_txid"] = TXID
         b["locked_sats"] = b["required_lock_sats"]
         for vault, asset, price in ((a, "mSPY", SPY_CENTS),
@@ -3133,6 +3139,93 @@ class TestAccountingConservation(unittest.TestCase):
         self.assertEqual(
             L.Ledger(old).status(NOW)["accounting_mismatch_fields"],
             [])
+
+
+class TestStateLogConsistency(unittest.TestCase):
+    """Stored state must be where the transition log replays to.
+
+    Regression: every audit derived from the stored ``state``
+    field, so editing a LIQUIDATED vault back to MINTED (supply
+    restored to match) passed conservation and identity clean
+    and a second liquidation drew the insurance fund twice for
+    one position (99,992 cents each time, reproduced). The log
+    is the evidence record; booking transitions now refuse
+    while any vault's state disagrees with its replay.
+    """
+
+    def _liquidated(self):
+        led, vault = minted_ledger(1_000_000, 20_000)
+        led.fund_insurance(200_000, NOW)
+        led.liquidate(
+            vault["vault_id"],
+            signed_attestation("BTCUSD", BTC_CENTS // 2,
+                               observed=NOW),
+            signed_attestation("mSPY", SPY_CENTS * 110 // 100,
+                               observed=NOW),
+            ORACLE_PUBKEY, NOW)
+        self.assertEqual(vault["state"], "LIQUIDATED")
+        self.assertEqual(
+            led.status(NOW)["state_log_mismatch_vaults"], [])
+        return led, vault
+
+    def test_resurrected_vault_cannot_draw_twice(self):
+        led, vault = self._liquidated()
+        draws = led.state["insurance_draws_cents"]
+        vault["state"] = "MINTED"  # hand-edited resurrection
+        led.state["synthetic_supply_cents"] += (
+            vault["minted_value_usd_cents"]
+            - vault["mint_fee_cents"])
+        # The older audits still pass; only the log disagrees.
+        self.assertEqual(
+            led.status(NOW)["accounting_mismatch_fields"], [])
+        self.assertEqual(
+            led.status(NOW)["state_log_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.liquidate(
+                vault["vault_id"],
+                signed_attestation("BTCUSD", BTC_CENTS // 2,
+                                   observed=NOW),
+                signed_attestation("mSPY", SPY_CENTS * 110 // 100,
+                                   observed=NOW),
+                ORACLE_PUBKEY, NOW)
+        self.assertEqual(led.state["insurance_draws_cents"], draws)
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        # Restoring the recorded state re-opens the gate.
+        vault["state"] = "LIQUIDATED"
+        led.state["synthetic_supply_cents"] -= (
+            vault["minted_value_usd_cents"]
+            - vault["mint_fee_cents"])
+        led.fund_insurance(100, NOW)
+
+    def test_rewound_and_invented_history_flag(self):
+        led, vault = minted_ledger()
+        self.assertEqual(
+            led.status(NOW)["state_log_mismatch_vaults"], [])
+        vault["state"] = "LOCKED"  # rewind: log ends at MINTED
+        self.assertEqual(
+            led.status(NOW)["state_log_mismatch_vaults"],
+            [vault["vault_id"]])
+        vault["state"] = "MINTED"
+        # An invented jump (MINTED -> RELEASED) in the log flags
+        # even though the final state is edited to match it.
+        led.state["log"].append({
+            "at_unix": NOW, "vault_id": vault["vault_id"],
+            "from": "MINTED", "to": "RELEASED",
+            "detail": "invented"})
+        vault["state"] = "RELEASED"
+        self.assertEqual(
+            led.status(NOW)["state_log_mismatch_vaults"],
+            [vault["vault_id"]])
+        # A log entry naming a vault the ledger does not hold.
+        led2, _ = minted_ledger()
+        led2.state["log"].append({
+            "at_unix": NOW, "vault_id": "ff" * 32,
+            "from": None, "to": "PROPOSED", "detail": "ghost"})
+        self.assertEqual(
+            led2.status(NOW)["state_log_mismatch_vaults"],
+            ["ff" * 32])
 
 
 if __name__ == "__main__":

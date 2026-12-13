@@ -1210,6 +1210,24 @@ liquidate and `fund_insurance` while any conflict exists,
 state unchanged. 345 Python tests (+2), `simulate.py`
 exit 0. WP5 remains blocked only on faucet coins.
 
+**State/log consistency gate DONE 2026-12-13**: premise check
+-- every audit derived from the stored `state` field, which
+was never checked against the transition log, so editing a
+LIQUIDATED vault back to MINTED (supply restored to match)
+passed the conservation and identity audits clean and a
+second liquidation drew another 99,992 cents from the
+insurance fund for the same position (reproduced).
+`_state_log_mismatches` replays each vault's log through
+`LEGAL_TRANSITIONS` (self-loops for non-transition records)
+and requires landing exactly on the recorded state;
+`status()` flags `state_log_mismatch_vaults` and
+`_require_sane_books` refuses mint, burn, liquidate and
+`fund_insurance` while any exist, state unchanged. Honest
+limit: rewriting state and log consistently still passes --
+the log is evidence, not a signature; Phase 2 needs it
+anchored. 347 Python tests (+2), `simulate.py` exit 0. WP5
+remains blocked only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

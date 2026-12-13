@@ -196,6 +196,16 @@ What is verified here, and what is not (stated plainly):
   only ``release-chain`` confirmation closes the vault, and it must
   confirm the same txid that was broadcast. A real broadcast still
   waits on faucet coins for a funded vault.
+- The stored state is held to the transition log: replaying each
+  vault's log entries through the legal transition graph must
+  land exactly on its recorded ``state``, or mint/burn/
+  liquidate/fund refuse and ``status()`` flags
+  ``state_log_mismatch_vaults``. Until 2026-12-13 the field was
+  never checked against the log, so editing a LIQUIDATED vault
+  back to MINTED (supply restored to match) passed the
+  conservation and identity audits -- both derive from the
+  edited field -- and a second liquidation drew the insurance
+  fund twice for one position (reproduced).
 
 Insurance fund: target 5% of synthetic supply (WHITEPAPER.md
 section 3.5 / simulate.py INSURANCE_TARGET). ``fund`` seeds it
@@ -353,6 +363,22 @@ ACCOUNTING_FIELDS = (
 
 STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
           "REFUNDED", "LIQUIDATED", "DEFAULTED")
+# The only state changes _transition may book (None = creation).
+# Non-transition records (refund/broadcast/seizure bookkeeping)
+# log a self-loop from == to == the state at record time. The
+# replay audit (_state_log_mismatches) holds the stored state
+# field to exactly this graph.
+LEGAL_TRANSITIONS = {
+    None: ("PROPOSED",),
+    "PROPOSED": ("LOCKED",),
+    "LOCKED": ("MINTED", "REFUNDED"),
+    "MINTED": ("BURNED", "LIQUIDATED", "DEFAULTED"),
+    "BURNED": ("RELEASED",),
+    "RELEASED": (),
+    "REFUNDED": (),
+    "LIQUIDATED": (),
+    "DEFAULTED": (),
+}
 
 
 class LedgerError(Exception):
@@ -1486,6 +1512,69 @@ class Ledger:
                 mismatches.append(vid)
         return sorted(mismatches, key=str)
 
+    def _state_log_mismatches(self):
+        """Vault keys whose stored state is not where its log ends.
+
+        Every transition is checked against the stored ``state``
+        field and appends to the log, but until 2026-12-13
+        nothing checked the field against the log: editing a
+        LIQUIDATED vault back to MINTED (and restoring the
+        supply figure to match) passed the conservation and
+        identity audits clean -- both derive from the edited
+        field -- and a second liquidation drew another 99,992
+        cents from the insurance fund for the same position
+        (reproduced; the same resurrection re-burns or re-mints
+        a closed vault). The log is the evidence record, so a
+        vault counts as being in a state only when replaying
+        its log entries through LEGAL_TRANSITIONS (self-loops
+        for non-transition records) lands exactly there: a
+        missing creation entry, a ``from`` that is not the
+        replayed state, an illegal jump, an entry naming an
+        unknown vault, or a final state the log never reached
+        all flag. Defensive by design -- malformed log entries
+        flag instead of crashing.
+        """
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        log = self.state.get("log")
+        if not isinstance(log, list):
+            return sorted(vaults, key=str) or ["<log>"]
+        replayed = {vid: None for vid in vaults}
+        mismatches = set()
+        for entry in log:
+            if not isinstance(entry, dict):
+                mismatches.add("<log>")
+                continue
+            vid = entry.get("vault_id")
+            if vid is None:
+                # Ledger-level records (oracle pin, insurance
+                # seeding) name no vault; anything else with no
+                # vault is not a record this ledger writes.
+                if entry.get("to") not in ("ORACLE_PINNED",
+                                           "INSURANCE_FUNDED"):
+                    mismatches.add("<log>")
+                continue
+            if vid not in replayed:
+                mismatches.add(str(vid))
+                continue
+            current = replayed[vid]
+            frm, to = entry.get("from"), entry.get("to")
+            if frm != current or not (
+                    (to == current and current is not None)
+                    or to in LEGAL_TRANSITIONS.get(current, ())):
+                mismatches.add(vid)
+            # Keep replaying from the recorded destination so
+            # one bad entry flags its vault once, not every
+            # honest entry after it.
+            if to in STATES:
+                replayed[vid] = to
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict) \
+                    or replayed[vid] != vault.get("state"):
+                mismatches.add(vid)
+        return sorted(mismatches, key=str)
+
     def _require_sane_books(self, action):
         """Refuse to book ``action`` on corrupt accounting state.
 
@@ -1535,6 +1624,16 @@ class Ledger:
                 f"to {action} on a record that is not the vault "
                 "it claims to be (edited terms must not book "
                 "supply, fees or draws -- fix the state file "
+                "visibly first)")
+        state_log = self._state_log_mismatches()
+        if state_log:
+            raise LedgerError(
+                f"vault record(s) {state_log} are not in the "
+                f"state their transition log replays to; "
+                f"refusing to {action} on a resurrected or "
+                "rewound vault (editing LIQUIDATED back to "
+                "MINTED would draw the insurance fund a second "
+                "time for one position -- fix the state file "
                 "visibly first)")
         conflicts = self._claim_conflicts()
         if conflicts:
@@ -4007,6 +4106,14 @@ class Ledger:
             # vault is not WP5 evidence.
             "vault_identity_mismatch_vaults":
                 self._vault_identity_mismatches(),
+            # State/log audit (see _state_log_mismatches):
+            # records whose stored state is not where replaying
+            # their transition log lands -- a LIQUIDATED vault
+            # edited back to MINTED, a rewound or invented
+            # history. Booking transitions refuse while any
+            # exist; a flagged vault is not WP5 evidence.
+            "state_log_mismatch_vaults":
+                self._state_log_mismatches(),
             # Same audit for the transition log itself: indexes of
             # entries whose at_unix is not a non-negative integer
             # (a fractional mint time booked before the now_unix
