@@ -2519,5 +2519,69 @@ class TestLedgerFileLock(unittest.TestCase):
                 L.Ledger.load(path).state["insurance_fund_cents"], 500)
 
 
+class TestIntegerDomain(unittest.TestCase):
+    """Cents/sats/timestamps are integer-domain (2026-12-13).
+
+    The Rust side gets this from u64 types; Python did not:
+    fund_insurance(10.5) booked fractional cents, propose with a
+    float/string amount crashed instead of refusing, and an
+    attestation price typed as the string "72436" crashed the
+    verifier (its canonical JSON formats identically to the
+    integer). All now refuse as LedgerError, state unchanged.
+    """
+
+    def test_fractional_and_bool_funding_refused(self):
+        led = L.Ledger()
+        for bad in (10.5, True, "500", 0, -1):
+            with self.assertRaises(L.LedgerError):
+                led.fund_insurance(bad, NOW)
+        self.assertEqual(led.state["insurance_fund_cents"], 0)
+        self.assertEqual(led.fund_insurance(500, NOW), 500)
+
+    def test_propose_refuses_non_integer_terms(self):
+        led = L.Ledger()
+        for minted, price, now in ((1000.5, BTC_CENTS, NOW),
+                                   (True, BTC_CENTS, NOW),
+                                   ("1000", BTC_CENTS, NOW),
+                                   (1000, 4750000.0, NOW),
+                                   (1000, BTC_CENTS, NOW + 0.5)):
+            with self.assertRaises(L.LedgerError):
+                led.propose("mSPY", minted, price, now,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        self.assertEqual(led.state["vaults"], {})
+
+    def test_lock_refuses_fractional_sats(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1000, BTC_CENTS, NOW,
+                            USER_PUBKEY, nonce_hex=GOLDEN_NONCE)
+        with self.assertRaises(L.LedgerError):
+            led.lock(vault["vault_id"], TXID,
+                     vault["required_lock_sats"] + 0.5, 1, NOW)
+        self.assertEqual(
+            led.state["vaults"][vault["vault_id"]]["state"],
+            "PROPOSED")
+
+    def test_attestation_string_price_refused_not_crash(self):
+        signed = signed_attestation("mSPY", SPY_CENTS)
+        signed["attestation"]["price_usd_cents"] = str(SPY_CENTS)
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(signed, ORACLE_PUBKEY, NOW)
+        signed = signed_attestation("mSPY", SPY_CENTS)
+        signed["attestation"]["confidence_bps"] = True
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(signed, ORACLE_PUBKEY, NOW)
+
+    def test_status_flags_fractional_accounting(self):
+        led = L.Ledger()
+        led.state["insurance_fund_cents"] = 10.5  # pre-guard state
+        self.assertEqual(
+            led.status(NOW)["non_integer_accounting_fields"],
+            ["insurance_fund_cents"])
+        led.state["insurance_fund_cents"] = 10
+        self.assertEqual(
+            led.status(NOW)["non_integer_accounting_fields"], [])
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -944,6 +944,25 @@
   the API's exact shape, incl. a legacy P2PKH raw tx.
   6 new Python tests (311 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+  Integer-domain guard DONE 13 Dec 2026: premise check -- the
+  Rust side gets integer cents/sats from its u64 types, Python
+  did not: `fund_insurance(10.5)` booked fractional cents into
+  the insurance fund (and from there into liquidation draws and
+  haircuts), `propose` with a float or string amount crashed
+  with AttributeError/TypeError instead of refusing, and an
+  attestation price typed as the string "72436" crashed the
+  verifier -- its canonical JSON formats identically to the
+  integer, so only the type check separates the payload the
+  Rust signer can produce from one it cannot (all reproduced).
+  `_require_int` now guards every public money/sats/timestamp
+  entry point (`propose`, `lock`, `fund_insurance`, the math
+  helpers, `derive_vault_id`'s fixed-width packing, and every
+  numeric attestation field; `bool` refused -- `True` is not
+  one cent), refusals are `LedgerError` with state unchanged,
+  and `status()` flags `non_integer_accounting_fields` for
+  pre-guard or hand-edited books. 5 new Python tests (316
+  total), `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

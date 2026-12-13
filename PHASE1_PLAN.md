@@ -1038,6 +1038,17 @@ API's exact shape cover it, incl. legacy P2PKH. 311 Python
 tests (+6), `simulate.py` exit 0. WP5 remains blocked only
 on faucet coins.
 
+**Integer-domain guard DONE 2026-12-13**: fractional cents
+booked through `fund_insurance(10.5)`, float/string propose
+amounts crashed instead of refusing, and a string-typed
+attestation price crashed the verifier (canonical JSON formats
+it identically to the integer) -- all reproduced. `_require_int`
+now guards the public money/sats/timestamp entry points and
+every numeric attestation field (`bool` refused), and
+`status()` flags `non_integer_accounting_fields` for pre-guard
+or hand-edited books. 316 Python tests (+5), `simulate.py`
+exit 0. WP5 remains blocked only on faucet coins.
+
 ### WP7 — Runbook, handover, and Phase 2 notes
 
 Write down everything an independent builder needs to repeat WP5

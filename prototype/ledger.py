@@ -310,6 +310,37 @@ class LedgerError(Exception):
     """Any refused transition or invalid input. State is unchanged."""
 
 
+def _require_int(value, label, minimum=None, maximum=None):
+    """Integer-domain guard for cents / sats / bps / unix times.
+
+    The Rust side gets this from its types (u64 cents, u64 sats);
+    Python does not: until 2026-12-13 ``fund_insurance(10.5)``
+    booked fractional cents into the insurance fund (and from
+    there into liquidation draws and haircuts), ``propose`` with a
+    float or string amount crashed with AttributeError/TypeError
+    instead of refusing, and an attestation whose price was the
+    string ``"72436"`` crashed the verifier the same way -- the
+    canonical JSON would have formatted it identically to the
+    integer, so only the type check separates the payload the
+    Rust signer can produce from one it cannot. ``bool`` is
+    refused too: it is an ``int`` subclass, and ``True`` is not
+    one cent. Every public entry point that takes money, sats or
+    a timestamp routes through here; refusals are LedgerError,
+    state unchanged.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise LedgerError(
+            f"{label} {value!r} must be an integer, not "
+            f"{type(value).__name__} (cents, sats and timestamps "
+            "are integer-domain; fractional or string amounts "
+            "corrupt the accounting)")
+    if minimum is not None and value < minimum:
+        raise LedgerError(f"{label} {value} is below {minimum}")
+    if maximum is not None and value > maximum:
+        raise LedgerError(f"{label} {value} exceeds {maximum}")
+    return value
+
+
 # ---------------------------------------------------------------- math
 
 def _round_half_up(num, den):
@@ -318,6 +349,9 @@ def _round_half_up(num, den):
 
 def lock_sats(minted_value_usd_cents, cr_bps, btc_price_usd_cents):
     """Sats to lock; mirrors terms.rs::lock_sats exactly."""
+    _require_int(minted_value_usd_cents, "minted value (cents)", 1)
+    _require_int(cr_bps, "collateral ratio (bps)", 1)
+    _require_int(btc_price_usd_cents, "BTC price (cents)", 1)
     if btc_price_usd_cents <= 0:
         raise LedgerError("BTC price must be positive")
     num = minted_value_usd_cents * cr_bps * SATS_PER_BTC
@@ -327,6 +361,8 @@ def lock_sats(minted_value_usd_cents, cr_bps, btc_price_usd_cents):
 
 def release_sats(locked_sats, redeem_fee_bps=REDEEM_FEE_BPS):
     """Sats released on burn; mirrors terms.rs::release_sats."""
+    _require_int(locked_sats, "locked sats", 0)
+    _require_int(redeem_fee_bps, "redeem fee (bps)")
     if not 0 <= redeem_fee_bps < BPS_DENOM:
         raise LedgerError("redeem fee must be below 100%")
     return _round_half_up(locked_sats * (BPS_DENOM - redeem_fee_bps),
@@ -407,9 +443,22 @@ def derive_vault_id(user_pubkey_hex, asset, minted_value_usd_cents,
         raise LedgerError(
             f"vault nonce must be {VAULT_NONCE_BYTES} bytes, "
             f"got {len(nonce)}")
+    if not isinstance(asset, str):
+        raise LedgerError("asset must be a string")
     asset_bytes = asset.encode()
     if not 1 <= len(asset_bytes) <= 255:
         raise LedgerError("asset must be 1..=255 bytes")
+    # The preimage packs fixed-width integers (u64/u32, as in
+    # terms.rs); refuse out-of-domain values as LedgerError
+    # instead of crashing in to_bytes.
+    _require_int(minted_value_usd_cents, "minted value (cents)",
+                 0, 2**64 - 1)
+    _require_int(collateral_ratio_bps, "collateral ratio (bps)",
+                 0, 2**32 - 1)
+    _require_int(btc_price_usd_cents, "BTC price (cents)",
+                 0, 2**64 - 1)
+    _require_int(lock_sats_amount, "lock sats", 0, 2**64 - 1)
+    _require_int(created_at_unix, "creation time", 0, 2**64 - 1)
     preimage = (
         VAULT_ID_DOMAIN + pubkey + bytes([len(asset_bytes)]) + asset_bytes
         + minted_value_usd_cents.to_bytes(8, "big")
@@ -826,7 +875,11 @@ def verify_attestation(signed, pinned_oracle_pubkey_hex, now_unix,
     Python verifier accepts exactly the payloads the Rust signer
     can produce.
     """
+    if not isinstance(signed, dict):
+        raise LedgerError("signed attestation must be an object")
     att = signed.get("attestation") or {}
+    if not isinstance(att, dict):
+        raise LedgerError("attestation must be an object")
     if signed.get("oracle_pubkey") != pinned_oracle_pubkey_hex:
         raise LedgerError("attestation signer is not the pinned oracle key")
     required = ("asset", "price_usd_cents", "confidence_bps", "kind",
@@ -834,6 +887,10 @@ def verify_attestation(signed, pinned_oracle_pubkey_hex, now_unix,
                 "expires_at_unix")
     if any(k not in att for k in required):
         raise LedgerError("attestation is missing required fields")
+    for field in ("price_usd_cents", "confidence_bps",
+                  "window_secs", "observed_at_unix",
+                  "expires_at_unix"):
+        _require_int(att[field], f"attestation {field}")
     if att["asset"] not in PHASE1_ASSETS + ("BTCUSD",):
         raise LedgerError(f"asset {att['asset']!r} is not a Phase 1 asset")
     if att["price_usd_cents"] <= 0:
@@ -1361,8 +1418,10 @@ class Ledger:
             raise LedgerError(
                 f"asset {asset!r} is not a Phase 1 launch asset "
                 f"{PHASE1_ASSETS} (listing is a separate decision)")
-        if minted_value_usd_cents <= 0:
-            raise LedgerError("minted value must be positive")
+        _require_int(minted_value_usd_cents,
+                     "minted value (cents)", 1)
+        _require_int(btc_price_usd_cents, "BTC price (cents)", 1)
+        _require_int(now_unix, "creation time", 0)
         # The Class A target is a floor, not a suggestion: both
         # Phase 1 assets are Class A (WHITEPAPER.md section 3.4,
         # 180% target / 150% line, a 30-point buffer). Until
@@ -1383,8 +1442,6 @@ class Ledger:
                 "(WHITEPAPER.md section 3.4); Phase 1 assets are "
                 "Class A and the buffer is not negotiable at "
                 "propose time")
-        if now_unix < 0:
-            raise LedgerError("creation time must not be negative")
         required_lock = lock_sats(
             minted_value_usd_cents, cr_bps_target, btc_price_usd_cents)
         if nonce_hex is None:
@@ -1486,7 +1543,10 @@ class Ledger:
         path names no vout, so its txid cannot back any other
         vault either (``_require_unclaimed_lock``)."""
         vault = self._vault(vault_id)
-        if len(txid) != 64 or any(c not in "0123456789abcdef"
+        _require_int(locked_sats, "locked sats", 0)
+        _require_int(confirmations, "confirmations")
+        _require_int(now_unix, "lock time", 0)
+        if not isinstance(txid, str) or len(txid) != 64 or any(c not in "0123456789abcdef"
                                   for c in txid.lower()):
             raise LedgerError("lock txid must be 64 hex characters")
         if confirmations < 1:
@@ -2962,8 +3022,8 @@ class Ledger:
         return vault
 
     def fund_insurance(self, cents, now_unix):
-        if cents <= 0:
-            raise LedgerError("funding must be positive")
+        _require_int(cents, "insurance funding (cents)", 1)
+        _require_int(now_unix, "funding time", 0)
         self.state["insurance_fund_cents"] += cents
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": None, "from": None,
@@ -3357,6 +3417,23 @@ class Ledger:
                     != v["mldsa_pubkey_sha256"]
                     for key in ("mint_authorisation",
                                 "burn_authorisation"))),
+            # Integer-domain audit: accounting fields that are
+            # not integers (fractional cents booked before the
+            # _require_int guard, or hand-edited state). Every
+            # transition now refuses to create these; a non-empty
+            # list means the books themselves are corrupt and no
+            # figure derived from them is WP5 evidence.
+            "non_integer_accounting_fields": sorted(
+                field for field in (
+                    "synthetic_supply_cents",
+                    "fees_collected_cents",
+                    "insurance_fees_cents",
+                    "treasury_fees_cents",
+                    "insurance_fund_cents",
+                    "insurance_draws_cents",
+                    "haircuts_cents")
+                if isinstance(self.state.get(field), bool)
+                or not isinstance(self.state.get(field), int)),
             "synthetic_supply_cents": supply,
             "fees_collected_cents": self.state["fees_collected_cents"],
             "insurance_fees_cents": self.state["insurance_fees_cents"],
