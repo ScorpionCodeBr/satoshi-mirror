@@ -144,6 +144,43 @@ class OracleError(Exception):
     """Any refused fetch/sign. Nothing is emitted."""
 
 
+def _strict_json_loads(text, label):
+    """Parse a venue payload the way a signed price must be read.
+
+    Python's default parser keeps the last of duplicate keys, so
+    a Nasdaq row carrying ``"close": "$1.00", "close": "$705.29"``
+    attested the second print while a first-wins reader sees the
+    first (reproduced 2026-12-13), and ``NaN``/``Infinity``
+    constants parse into floats no strict JSON reader accepts --
+    a NaN close could poison a TWAP mean instead of refusing.
+    Every venue answer (Nasdaq, Yahoo, Kraken, Coinbase)
+    therefore parses strictly: duplicate keys at any depth and
+    non-JSON constants refuse, and nothing is attested.
+    """
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise OracleError(
+                    f"{label}: duplicate JSON key {key!r}; refusing "
+                    "to guess which value the venue means")
+            obj[key] = value
+        return obj
+
+    def no_constants(name):
+        raise OracleError(
+            f"{label}: {name} is not JSON; refusing a value no "
+            "strict JSON reader can read back")
+
+    try:
+        return json.loads(text, object_pairs_hook=no_duplicates,
+                          parse_constant=no_constants)
+    except OracleError:
+        raise
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise OracleError(f"{label} is not JSON: {exc}")
+
+
 # ------------------------------------------------------- BIP 340 signing
 # Signing half of BIP 340, reusing the ledger's curve arithmetic.
 # Pinned against BIP 340 test vector 0 in tests/test_oracle_fetch.py
@@ -234,10 +271,9 @@ def parse_nasdaq_json(text, asset, now_unix):
         raise OracleError(
             f"asset {asset!r} is not a Phase 1 attested asset "
             f"{sorted(SYMBOLS)}")
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        raise OracleError(f"Nasdaq response is not JSON: {exc}")
+    payload = _strict_json_loads(text, "Nasdaq response")
+    if not isinstance(payload, dict):
+        raise OracleError("Nasdaq response is not a JSON object")
     data = payload.get("data") or {}
     symbol, _assetclass = SYMBOLS[asset]
     if data.get("symbol") != symbol:
@@ -314,10 +350,9 @@ def parse_yahoo_json(text, asset, session):
         raise OracleError(
             f"asset {asset!r} is not a Phase 1 attested asset "
             f"{sorted(SYMBOLS)}")
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        raise OracleError(f"Yahoo response is not JSON: {exc}")
+    payload = _strict_json_loads(text, "Yahoo response")
+    if not isinstance(payload, dict):
+        raise OracleError("Yahoo response is not a JSON object")
     chart = payload.get("chart") or {}
     if chart.get("error"):
         raise OracleError(f"Yahoo chart error: {chart['error']}")
@@ -434,10 +469,9 @@ def parse_btc_ohlc_json(text, now_unix):
     freshness gate would refuse it anyway; failing here keeps
     the producer honest about what it emits).
     """
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        raise OracleError(f"BTC OHLC response is not JSON: {exc}")
+    payload = _strict_json_loads(text, "BTC OHLC response")
+    if not isinstance(payload, dict):
+        raise OracleError("BTC OHLC response is not a JSON object")
     if payload.get("error"):
         raise OracleError(
             f"BTC OHLC venue error: {payload['error']}")
@@ -491,10 +525,7 @@ def parse_coinbase_candles_json(text, now_unix):
     leg, so both venues price the identical window. Returns
     price cents.
     """
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        raise OracleError(f"Coinbase candles response is not JSON: {exc}")
+    payload = _strict_json_loads(text, "Coinbase candles response")
     if not isinstance(payload, list):
         raise OracleError("Coinbase candles response is not a list")
     closes = {}

@@ -1422,6 +1422,32 @@ class TestLockUnspentRecheck(unittest.TestCase):
                 api_base="https://mempool.space/api")
         self.assertEqual(calls, [])
 
+    def test_duplicate_key_payloads_refused(self):
+        # Regression (2026-12-13): the default JSON parser keeps
+        # the last duplicate key, so {"spent": true, "spent":
+        # false} read as an unspent lock and {"confirmed": false,
+        # "confirmed": true, ...} as confirmed -- minting against
+        # a spent/reorg-erased lock on ambiguous endpoint bytes.
+        status = json.dumps(self.STATUS)
+        cases = (
+            ('{"spent": true, "spent": false}', status),
+            ('{"spent": false}',
+             '{"confirmed": false, "confirmed": true, '
+             f'"block_height": {TIP - 2}, '
+             f'"block_hash": "{self.BLOCK}"}}'),
+            ('{"spent": false, "vin": NaN}', status),
+        )
+        for outspend_body, status_body in cases:
+            def opener(request, timeout=None,
+                       outspend_body=outspend_body,
+                       status_body=status_body):
+                if "/outspend/" in request.full_url:
+                    return io.BytesIO(outspend_body.encode())
+                return io.BytesIO(status_body.encode())
+
+            with self.assertRaises(S.SignetError):
+                S.fetch_lock_unspent_evidence(TXID, 1, opener=opener)
+
 
 class TestRawContentBinding(unittest.TestCase):
     """JSON contents bound to raw bytes (2026-12-13).

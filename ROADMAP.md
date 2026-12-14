@@ -1687,6 +1687,25 @@
   the writer shapes. 2 new Python tests (400 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Strict network-JSON gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The strict-JSON gate covered
+  the state file and operator-supplied evidence, but every
+  payload fetched over the network still parsed last-wins:
+  an outspend answer ``{"spent": true, "spent": false}`` read
+  as an unspent lock and a status ``{"confirmed": false,
+  "confirmed": true, ...}`` as confirmed, so the mint-time
+  recheck would issue supply against a spent or reorg-erased
+  lock on one endpoint's ambiguous bytes; a Nasdaq row with
+  two closes attested the second print (all reproduced).
+  Every fetched JSON answer now parses strictly -- Signet tx,
+  Merkle proof, outspend and status in ``signet.py``; Nasdaq,
+  Yahoo, Kraken and Coinbase in ``oracle_fetch.py`` --
+  duplicate keys at any depth and ``NaN``/``Infinity``
+  constants refuse, and a non-object venue payload refuses
+  instead of crashing. 2 new Python tests (402 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

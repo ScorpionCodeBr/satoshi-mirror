@@ -180,6 +180,45 @@ class SignetError(Exception):
     """Any refused lock verification. Nothing is recorded."""
 
 
+def _strict_json_loads(raw, label):
+    """Parse an API payload the way evidence must be read.
+
+    Python's default parser keeps the last of duplicate keys, so
+    an outspend answer ``{"spent": true, "spent": false}`` read
+    as an unspent lock and a status ``{"confirmed": false,
+    "confirmed": true, ...}`` as confirmed -- minting against a
+    spent or reorg-erased lock on one endpoint's ambiguous bytes
+    (reproduced 2026-12-13; a first-wins or duplicate-rejecting
+    reader sees the opposite record). The non-JSON constants
+    ``NaN``/``Infinity`` likewise parse into floats no strict
+    reader accepts. Every JSON answer this module fetches (tx,
+    Merkle proof, outspend, status) therefore parses strictly:
+    duplicate keys at any depth and non-JSON constants refuse.
+    """
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise SignetError(
+                    f"{label}: duplicate JSON key {key!r}; refusing "
+                    "to guess which value the endpoint means")
+            obj[key] = value
+        return obj
+
+    def no_constants(name):
+        raise SignetError(
+            f"{label}: {name} is not JSON; refusing a value no "
+            "strict JSON reader can read back")
+
+    try:
+        return json.loads(raw, object_pairs_hook=no_duplicates,
+                          parse_constant=no_constants)
+    except SignetError:
+        raise
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise SignetError(f"{label} is not valid JSON: {exc}")
+
+
 def _is_txid(value):
     return (isinstance(value, str) and len(value) == 64
             and all(c in "0123456789abcdef" for c in value.lower()))
@@ -778,8 +817,9 @@ def fetch_merkle_proof_evidence(txid, expected_block_hash=None,
     _check_signet_api_base(api_base)
     base = api_base.rstrip("/")
     try:
-        proof = json.loads(
-            _fetch(f"{base}/tx/{txid.lower()}/merkle-proof", opener))
+        proof = _strict_json_loads(
+            _fetch(f"{base}/tx/{txid.lower()}/merkle-proof", opener),
+            "merkle proof payload")
         if not isinstance(proof, dict) or \
                 not _is_int(proof.get("block_height")):
             raise SignetError("merkle proof payload is malformed")
@@ -830,7 +870,9 @@ def _fetch_tx_tip_raw(txid, opener, api_base, require_raw_tx):
     _check_signet_api_base(api_base)
     base = api_base.rstrip("/")
     try:
-        tx = json.loads(_fetch(f"{base}/tx/{txid.lower()}", opener))
+        tx = _strict_json_loads(
+            _fetch(f"{base}/tx/{txid.lower()}", opener),
+            "tx payload")
         tip_height = int(_fetch(f"{base}/blocks/tip/height", opener))
         raw_hex = (_fetch(f"{base}/tx/{txid.lower()}/hex", opener)
                    .decode().strip() if require_raw_tx else None)
@@ -1044,11 +1086,12 @@ def fetch_lock_unspent_evidence(lock_txid, vout_index,
     _check_signet_api_base(api_base)
     base = api_base.rstrip("/")
     try:
-        outspend = json.loads(_fetch(
+        outspend = _strict_json_loads(_fetch(
             f"{base}/tx/{lock_txid.lower()}/outspend/{vout_index}",
-            opener))
-        tx_status = json.loads(_fetch(
-            f"{base}/tx/{lock_txid.lower()}/status", opener))
+            opener), "outspend payload")
+        tx_status = _strict_json_loads(_fetch(
+            f"{base}/tx/{lock_txid.lower()}/status", opener),
+            "tx status payload")
     except SignetError:
         raise
     except Exception as exc:  # network, HTTP, malformed JSON

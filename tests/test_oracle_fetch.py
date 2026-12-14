@@ -111,6 +111,36 @@ class TestParse(unittest.TestCase):
             nasdaq_json([("12/08/2026", "$724.365")]), "mSPY", NOW)
         self.assertEqual(cents, 72_437)
 
+    def test_duplicate_key_and_nan_payloads_refused(self):
+        # Regression (2026-12-13): the default JSON parser keeps
+        # the last duplicate key, so a row carrying two closes
+        # attested the second while a first-wins reader sees the
+        # first; NaN constants parsed into floats. Every venue
+        # parser now refuses both, and nothing is attested.
+        dup_close = (
+            '{"data": {"symbol": "SPY", "tradesTable": {"rows": '
+            '[{"date": "12/08/2026", "close": "$1.00", '
+            '"close": "$724.36"}]}}}')
+        with self.assertRaises(O.OracleError):
+            O.parse_nasdaq_json(dup_close, "mSPY", NOW)
+        with self.assertRaises(O.OracleError):  # not an object
+            O.parse_nasdaq_json("[]", "mSPY", NOW)
+        dup_symbol = YAHOO_FIXTURE.replace(
+            '"symbol": "SPY"', '"symbol": "QQQ", "symbol": "SPY"')
+        with self.assertRaises(O.OracleError):
+            O.parse_yahoo_json(dup_symbol, "mSPY", date(2026, 12, 8))
+        nan_close = YAHOO_FIXTURE.replace("724.3599853515625", "NaN")
+        with self.assertRaises(O.OracleError):
+            O.parse_yahoo_json(nan_close, "mSPY", date(2026, 12, 8))
+        dup_last = btc_ohlc_json(["47500.00"] * 5).replace(
+            '"last":', '"last": 1, "last":')
+        with self.assertRaises(O.OracleError):
+            O.parse_btc_ohlc_json(dup_last, BTC_NOW)
+        with self.assertRaises(O.OracleError):  # NaN candle close
+            O.parse_coinbase_candles_json(
+                coinbase_json(["47500.00"] * 5).replace(
+                    "47500.0", "NaN", 1), BTC_NOW)
+
 
 class TestSignedAttestation(unittest.TestCase):
     def fetch(self, fixture=FIXTURE, yahoo=YAHOO_FIXTURE, now=NOW):
