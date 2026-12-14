@@ -528,6 +528,35 @@ class TestKeyFile(unittest.TestCase):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
             self.assertEqual(O.load_or_create_key(path), secret)
 
+    def test_non_regular_and_oversized_key_refused(self):
+        # Until 2026-12-14 a FIFO at the key path blocked the
+        # open forever, a 0700 directory escaped as an
+        # IsADirectoryError traceback, and an oversized key
+        # file was buffered whole before the length check.
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = os.path.join(tmp, "key.hex")
+            os.mkfifo(fifo)
+            os.chmod(fifo, 0o600)
+            with self.assertRaises(O.OracleError):
+                O.load_or_create_key(fifo)
+            keydir = os.path.join(tmp, "keydir")
+            os.mkdir(keydir)
+            os.chmod(keydir, 0o700)
+            with self.assertRaises(O.OracleError):
+                O.load_or_create_key(keydir)
+            big = os.path.join(tmp, "big.hex")
+            with open(big, "w") as fh:
+                fh.write("ab" * (O.MAX_KEY_FILE_BYTES + 1))
+            os.chmod(big, 0o600)
+            with self.assertRaises(O.OracleError):
+                O.load_or_create_key(big)
+            binary = os.path.join(tmp, "binary.hex")
+            with open(binary, "wb") as fh:
+                fh.write(b"\xff" * 64)
+            os.chmod(binary, 0o600)
+            with self.assertRaises(O.OracleError):
+                O.load_or_create_key(binary)
+
     def test_world_readable_key_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "key.hex")

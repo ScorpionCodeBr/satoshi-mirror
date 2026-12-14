@@ -1904,6 +1904,29 @@
   stranded in a file the next command refuses to open.
   3 new Python tests (436 total), `simulate.py` exit 0.
   WP5 still blocked only on faucet coins.
+- Operator-file regular gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The state-file gate covered
+  the books, but the remaining operator opens still trusted
+  the path: a FIFO at a CLI argument path blocked the plain
+  `open()` forever while the command held the ledger lock,
+  the lock file itself followed a pre-planted symlink --
+  point it at the state file and `save()`'s atomic replace
+  swaps the inode under the held flock, so a second command
+  locks the new inode and both run at once, re-opening the
+  lost-update race -- and the oracle key file buffered
+  whole before its length check, blocked forever on a FIFO,
+  escaped as an `IsADirectoryError` traceback on a 0700
+  directory, and judged permissions on a `stat()` that could
+  name a different inode than the `open()` read (all
+  reproduced). CLI argument files and the oracle key now
+  open non-blocking and must be regular files, the key is
+  read under a 4 KiB cap with its mode judged on the opened
+  descriptor, a creation race loads the winner's key instead
+  of crashing, and the lock file is created `O_NOFOLLOW`
+  0600 and must be regular or the command refuses by name.
+  3 new Python tests (439 total), `simulate.py` exit 0.
+  WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

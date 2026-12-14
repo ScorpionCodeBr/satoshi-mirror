@@ -83,6 +83,7 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import sys
 import time
 import urllib.request
@@ -319,32 +320,103 @@ def bip340_sign(secret, message, aux_rand=None):
 
 # ------------------------------------------------------------- key file
 
+# A legitimate key file is 64 hex chars and a newline. The
+# cap leaves room for whitespace and nothing else: until
+# 2026-12-14 the file was buffered whole before the length
+# check refused it, a FIFO at the key path blocked the open
+# forever, and a 0700 directory escaped as an
+# IsADirectoryError traceback (all reproduced).
+MAX_KEY_FILE_BYTES = 4096
+
+
+def _load_key_file(path):
+    """The secret in an existing key file, or None if absent.
+
+    The mode is judged on the opened descriptor, so the file
+    whose permissions were checked is the file read -- the
+    old exists()/stat()/open() sequence checked one inode
+    and could read another swapped in between.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise OracleError(
+            f"cannot read oracle key file {path}: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OracleError(
+                f"oracle key file {path} is not a regular "
+                "file; refusing to read a secret from it")
+        mode = st.st_mode & 0o777
+        if mode & 0o077:
+            raise OracleError(
+                f"oracle key file {path} has mode {mode:04o}; "
+                "refusing a group/other-readable secret")
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            raw = fh.read(MAX_KEY_FILE_BYTES + 1)
+    except OSError as exc:
+        raise OracleError(
+            f"cannot read oracle key file {path}: {exc}")
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(raw) > MAX_KEY_FILE_BYTES:
+        raise OracleError(
+            f"oracle key file {path} is over the "
+            f"{MAX_KEY_FILE_BYTES}-byte cap; refusing to "
+            "buffer it whole")
+    try:
+        hex_text = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise OracleError(
+            f"oracle key file {path} is not ASCII hex; "
+            "refusing it")
+    try:
+        secret = bytes.fromhex(hex_text)
+    except ValueError as exc:
+        raise OracleError(f"oracle key file is not hex: {exc}")
+    if len(secret) != 32:
+        raise OracleError("oracle secret must be 32 bytes")
+    return secret
+
+
 def load_or_create_key(path=DEFAULT_KEY_PATH):
     """Load the oracle test secret, creating it (0600) if absent.
 
     Refuses a key file readable by group/other: testnet keys are
     valueless, but the habit is the point (PHASE1_PLAN.md WP7).
     """
-    if os.path.exists(path):
-        mode = os.stat(path).st_mode & 0o777
-        if mode & 0o077:
-            raise OracleError(
-                f"oracle key file {path} has mode {mode:04o}; "
-                "refusing a group/other-readable secret")
-        with open(path) as fh:
-            hex_secret = fh.read().strip()
-        try:
-            secret = bytes.fromhex(hex_secret)
-        except ValueError as exc:
-            raise OracleError(f"oracle key file is not hex: {exc}")
-        if len(secret) != 32:
-            raise OracleError("oracle secret must be 32 bytes")
-        return secret
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    existing = _load_key_file(path)
+    if existing is not None:
+        return existing
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     secret = secrets.token_bytes(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     0o600)
+    except FileExistsError:
+        # Another invocation created it first; load theirs --
+        # two signers with different keys would pin one pubkey
+        # and sign with the other.
+        created = _load_key_file(path)
+        if created is None:
+            raise OracleError(
+                f"oracle key file {path} vanished while "
+                "being created; refusing to guess a key")
+        return created
+    except OSError as exc:
+        raise OracleError(
+            f"cannot create oracle key file {path}: {exc}")
     with os.fdopen(fd, "w") as fh:
         fh.write(secret.hex() + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
     return secret
 
 

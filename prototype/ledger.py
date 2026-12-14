@@ -7546,8 +7546,29 @@ MAX_RAW_TX_HEX_CHARS = 200_000
 
 
 def _read_bounded_cli_file(path, label, max_bytes):
+    # O_NONBLOCK + regular-file check, the state file's
+    # discipline: a FIFO at an argument path blocked the plain
+    # open() forever and a device was read as if it were the
+    # operator's file (reproduced 2026-12-14). Argument files
+    # are regular files the runbook writers emit; anything
+    # else refuses by name instead of hanging the command
+    # while it holds the ledger lock.
     try:
-        with open(path, "rb") as fh:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        raise LedgerError(f"cannot read {label} {path}: {exc}")
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError as exc:
+        os.close(fd)
+        raise LedgerError(f"cannot read {label} {path}: {exc}")
+    if not stat.S_ISREG(mode):
+        os.close(fd)
+        raise LedgerError(
+            f"{label} {path} is not a regular file; "
+            "refusing to read an argument from it")
+    try:
+        with os.fdopen(fd, "rb") as fh:
             raw = fh.read(max_bytes + 1)
     except OSError as exc:
         raise LedgerError(f"cannot read {label} {path}: {exc}")
@@ -8213,11 +8234,34 @@ def _ledger_file_lock(ledger_path, blocking=True):
     what the status() audit flags exist for.
     """
     lock_path = ledger_path + ".lock"
+    # O_NOFOLLOW + regular-file check: the plain open("a+")
+    # followed a pre-planted symlink, so the flock landed on
+    # whatever inode the link named -- point it at the state
+    # file itself and save()'s atomic replace swaps the inode
+    # under the held lock, so the next command locks the new
+    # inode and both run at once, re-opening the lost-update
+    # race this lock exists to close (reproduced
+    # 2026-12-14). The lock is a regular file beside the
+    # state or it is refused by name.
     try:
-        fh = open(lock_path, "a+")
+        fd = os.open(lock_path,
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                     | os.O_NONBLOCK, 0o600)
     except OSError as exc:
         raise LedgerError(
             f"cannot open ledger lock file {lock_path}: {exc}")
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError as exc:
+        os.close(fd)
+        raise LedgerError(
+            f"cannot open ledger lock file {lock_path}: {exc}")
+    if not stat.S_ISREG(mode):
+        os.close(fd)
+        raise LedgerError(
+            f"ledger lock file {lock_path} is not a regular "
+            "file; refusing to lock through it")
+    fh = os.fdopen(fd, "r+b")
     try:
         flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
         try:
@@ -8226,6 +8270,10 @@ def _ledger_file_lock(ledger_path, blocking=True):
             raise LedgerError(
                 f"ledger {ledger_path} is locked by another "
                 "command; refusing to run against stale state")
+        except OSError as exc:
+            raise LedgerError(
+                f"cannot lock ledger lock file {lock_path}: "
+                f"{exc}")
         yield
     finally:
         fh.close()  # closing releases the flock

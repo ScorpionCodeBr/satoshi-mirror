@@ -5260,5 +5260,57 @@ class TestStateFileBoundsGate(unittest.TestCase):
                 L.MAX_LEDGER_STATE_BYTES + 1)
 
 
+class TestOperatorFileRegularGate(unittest.TestCase):
+    """Every operator file refuses bounded, regular and clean.
+
+    The state-file gate covered the books, but the remaining
+    opens still trusted the path: a FIFO at a CLI argument
+    path blocked the plain open() forever (while holding the
+    ledger lock), and the lock file itself followed a
+    pre-planted symlink -- point it at the state file and
+    save()'s atomic replace swaps the inode under the held
+    flock, so a second command locks the new inode and both
+    run at once (all reproduced 2026-12-14).
+    """
+
+    def test_cli_argument_fifo_and_device_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = os.path.join(tmp, "sig.hex")
+            os.mkfifo(fifo)
+            with self.assertRaises(L.LedgerError):
+                L._read_hex_cli_file(fifo, "signature", 100)
+            with self.assertRaises(L.LedgerError):
+                L._load_json_arg(fifo)
+            with self.assertRaises(L.LedgerError):
+                L._read_bounded_cli_file("/dev/null", "x", 100)
+            # A regular argument file still reads.
+            path = os.path.join(tmp, "ok.hex")
+            with open(path, "w") as fh:
+                fh.write("ab" * 32 + "\n")
+            self.assertEqual(
+                L._read_hex_cli_file(path, "signature", 100),
+                "ab" * 32)
+
+    def test_lock_symlink_and_fifo_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "state.json")
+            with open(state, "w") as fh:
+                fh.write("{}")
+            os.symlink(state, state + ".lock")
+            with self.assertRaises(L.LedgerError):
+                with L._ledger_file_lock(state):
+                    pass
+            os.unlink(state + ".lock")
+            os.mkfifo(state + ".lock")
+            with self.assertRaises(L.LedgerError):
+                with L._ledger_file_lock(state):
+                    pass
+            os.unlink(state + ".lock")
+            with L._ledger_file_lock(state):
+                self.assertEqual(
+                    os.stat(state + ".lock").st_mode & 0o777,
+                    0o600)
+
+
 if __name__ == "__main__":
     unittest.main()
