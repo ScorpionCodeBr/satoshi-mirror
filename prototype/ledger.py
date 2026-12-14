@@ -364,6 +364,20 @@ What is verified here, and what is not (stated plainly):
   field), and hand-writing a broadcast record with no log
   entry reserved or blocked a UTXO on fabricated evidence,
   with no status flag firing.
+- A broadcast attempt is written ahead, before the POST: the
+  CLI records ``broadcast_attempt`` (kind + txid) and saves
+  the books durably before sending, so a POST that times out,
+  a process killed mid-POST, or a save failure after an
+  accepted POST leaves the attempted txid on disk -- not only
+  in a terminal message. While an attempt is unresolved, a
+  different broadcast (any kind: the spends share one UTXO)
+  and chain-booking a different txid refuse, and mint refuses
+  over a pending refund attempt; re-broadcasting the same
+  transaction, recording its broadcast, or chain-confirming
+  it resolves the attempt. Until 2026-12-14 the unknown-
+  outcome report named the txid only on stderr, so losing
+  that message (or the process) left the books silent about
+  a spend that may already have moved the sats.
 - The oracle pin is held to its log entry the same way: the
   ``pinned_oracle_pubkey`` field must be exactly the key the
   single ``ORACLE_PINNED`` log entry named (no entry, a second
@@ -587,7 +601,7 @@ VAULT_RECORD_FIELDS = frozenset({
     "redeem_fee_cents", "released_sats", "release_evidence",
     "release_broadcast", "liquidation", "seizure_broadcast",
     "seizure_txid", "seized_sats", "seizure_chain_verified",
-    "seizure_evidence",
+    "seizure_evidence", "broadcast_attempt",
 })
 # Nested record shapes, for the records this module itself
 # defines. The exact-shape gate above stopped at the vault
@@ -633,6 +647,8 @@ RAW_TX_BINDING_FIELDS = frozenset({
     "txid", "size_bytes", "sha256", "contents_verified",
 })
 SEIZURE_OUTPUT_FIELDS = frozenset({"address", "sats"})
+BROADCAST_ATTEMPT_FIELDS = frozenset({"kind", "txid", "at_unix"})
+BROADCAST_KINDS = ("lock", "release", "refund", "seizure")
 # Chain evidence: signet.verify_*_tx plus the raw-tx binding
 # and Merkle proof the fetch path attaches.
 LOCK_EVIDENCE_FIELDS = frozenset({
@@ -699,6 +715,7 @@ NESTED_RECORD_FIELDS = {
     "release_broadcast": VAULT_SPEND_RAW_FIELDS,
     "seizure_evidence": SEIZURE_EVIDENCE_FIELDS,
     "seizure_broadcast": SEIZURE_BROADCAST_FIELDS,
+    "broadcast_attempt": BROADCAST_ATTEMPT_FIELDS,
 }
 
 STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
@@ -4364,6 +4381,213 @@ class Ledger:
                 "second, different spend reach the network "
                 "(fix the state file visibly first)")
 
+    # Broadcast-attempt (write-ahead intent) records: the CLI
+    # records kind + txid and saves BEFORE the POST, so the
+    # attempted spend survives a timeout, a kill mid-POST and
+    # a post-POST save failure. Resolved by recording the
+    # broadcast or chain-confirming the same txid, which
+    # clears the field; the log entry stays as history.
+    _ATTEMPT_RESOLVERS = {
+        "lock": ("lock_broadcast", "lock_txid"),
+        "release": ("release_broadcast", "release_txid"),
+        "refund": ("refund_broadcast", "refund_txid"),
+        "seizure": ("seizure_broadcast", "seizure_txid"),
+    }
+
+    @staticmethod
+    def _broadcast_attempt_detail(kind, txid):
+        return (f"broadcast attempt {kind} {txid}; outcome "
+                "unknown until the broadcast is recorded or "
+                "the tx is chain-confirmed")
+
+    def _attempt_resolved(self, vault, kind, txid):
+        record_field, settled_field = \
+            self._ATTEMPT_RESOLVERS[kind]
+        record = vault.get(record_field)
+        if isinstance(record, dict) and isinstance(
+                record.get("txid"), str) and \
+                record["txid"].lower() == txid:
+            return True
+        settled = vault.get(settled_field)
+        return isinstance(settled, str) and \
+            settled.lower() == txid
+
+    def _broadcast_attempt_mismatches(self):
+        """Vault keys whose broadcast attempt does not re-derive.
+
+        The pending attempt is what refuses a second, different
+        spend after an unknown-outcome POST, so it is held to
+        its log entry like every other record: deleting the
+        field after a timed-out POST would re-open exactly the
+        double-spend the write-ahead record exists to close,
+        and hand-writing one would block a vault on fabricated
+        intent. Every attempt entry but the pending one must
+        be resolved by a broadcast/settled record naming the
+        same kind and txid; the pending field must match the
+        last entry and still be unresolved. Defensive by
+        design -- malformed records flag instead of crashing.
+        """
+        def hex64(value):
+            return (isinstance(value, str) and len(value) == 64
+                    and all(c in "0123456789abcdef"
+                            for c in value.lower()))
+
+        vaults = self.state.get("vaults")
+        if not isinstance(vaults, dict):
+            return ["<vaults>"]
+        entries = {}
+        log = self.state.get("log")
+        if isinstance(log, list):
+            for entry in log:
+                if isinstance(entry, dict) and isinstance(
+                        entry.get("detail"), str) and \
+                        entry["detail"].startswith(
+                            "broadcast attempt "):
+                    entries.setdefault(
+                        entry.get("vault_id"), []).append(entry)
+        mismatches = []
+        for vid, vault in vaults.items():
+            if not isinstance(vault, dict):
+                mismatches.append(vid)
+                continue
+            try:
+                parsed = []
+                ok = True
+                for entry in entries.get(vid, []):
+                    parts = entry["detail"].split(" ")
+                    kind = parts[2] if len(parts) > 3 else None
+                    txid = parts[3].rstrip(";") \
+                        if len(parts) > 3 else None
+                    if kind not in BROADCAST_KINDS \
+                            or not hex64(txid) \
+                            or entry["detail"] != \
+                            self._broadcast_attempt_detail(
+                                kind, txid.lower()) \
+                            or entry.get("from") not in STATES \
+                            or entry.get("from") != entry.get("to") \
+                            or not isinstance(
+                                entry.get("at_unix"), int) \
+                            or isinstance(
+                                entry.get("at_unix"), bool) \
+                            or entry["at_unix"] < 0:
+                        ok = False
+                        break
+                    parsed.append(
+                        (kind, txid.lower(), entry["at_unix"]))
+                attempt = vault.get("broadcast_attempt")
+                if ok and attempt is None:
+                    ok = all(self._attempt_resolved(
+                        vault, kind, txid)
+                        for kind, txid, _at in parsed)
+                elif ok:
+                    ok = (
+                        isinstance(attempt, dict)
+                        and set(attempt) ==
+                        set(BROADCAST_ATTEMPT_FIELDS)
+                        and bool(parsed)
+                        and attempt.get("kind") == parsed[-1][0]
+                        and isinstance(attempt.get("txid"), str)
+                        and attempt["txid"].lower()
+                        == parsed[-1][1]
+                        and attempt.get("at_unix") == parsed[-1][2]
+                        and not self._attempt_resolved(
+                            vault, parsed[-1][0], parsed[-1][1])
+                        and all(self._attempt_resolved(
+                            vault, kind, txid)
+                            for kind, txid, _at in parsed[:-1]))
+                if not ok:
+                    mismatches.append(vid)
+            except (KeyError, TypeError, ValueError, LedgerError,
+                    AttributeError):
+                mismatches.append(vid)
+        return sorted(mismatches, key=str)
+
+    def _require_broadcast_attempt_record(self, vault, action):
+        if vault.get("vault_id") in \
+                self._broadcast_attempt_mismatches():
+            raise LedgerError(
+                f"vault {vault.get('vault_id')} broadcast "
+                "attempt does not re-derive from its log entry; "
+                f"refusing to {action} while a deleted or "
+                "fabricated attempt could let a second, "
+                "different spend reach the network (fix the "
+                "state file visibly first)")
+
+    def _require_attempt_matches(self, vault, kind, txid, action):
+        """An unresolved attempt pins the vault to that one tx.
+
+        The attempted POST may have been accepted, so until
+        that txid is recorded or chain-confirmed, broadcasting
+        or booking a different one -- any kind, the spends
+        share one UTXO -- is refused.
+        """
+        self._require_broadcast_attempt_record(vault, action)
+        attempt = vault.get("broadcast_attempt")
+        if attempt and (attempt.get("kind") != kind or
+                        attempt.get("txid", "").lower()
+                        != str(txid).lower()):
+            raise LedgerError(
+                f"a {attempt.get('kind')} broadcast of "
+                f"{attempt.get('txid')} was attempted for this "
+                "vault and its outcome is unresolved; refusing "
+                f"to {action} a different transaction -- check "
+                "that txid, re-broadcast only that same "
+                "transaction, or book it with its *-chain "
+                "command once it confirms")
+
+    def _clear_broadcast_attempt(self, vault, kind, txid):
+        attempt = vault.get("broadcast_attempt")
+        if attempt and attempt.get("kind") == kind and \
+                attempt.get("txid", "").lower() == \
+                str(txid).lower():
+            del vault["broadcast_attempt"]
+
+    def record_broadcast_attempt(self, vault_id, kind, txid,
+                                 now_unix):
+        """Write-ahead intent: record kind + txid before a POST.
+
+        Idempotent for the same kind + txid (the safe retry
+        after an unknown outcome); a different unresolved
+        attempt refuses. If the broadcast is already recorded
+        the intent is already durable and nothing is written.
+        The caller must save the books before POSTing -- this
+        record only protects anyone once it is on disk.
+        """
+        _require_int(now_unix, "broadcast attempt time", 0)
+        if kind not in BROADCAST_KINDS:
+            raise LedgerError(
+                f"broadcast kind {kind!r} is not one of "
+                f"{BROADCAST_KINDS}")
+        if not isinstance(txid, str) or len(txid) != 64 or \
+                any(c not in "0123456789abcdef"
+                    for c in txid.lower()):
+            raise LedgerError("broadcast attempt txid is not "
+                              "64 hex")
+        txid = txid.lower()
+        vault = self._vault(vault_id)
+        self._require_attempt_matches(
+            vault, kind, txid, "attempt a broadcast of")
+        if vault.get("broadcast_attempt"):
+            return vault
+        record_field, _settled = self._ATTEMPT_RESOLVERS[kind]
+        existing = vault.get(record_field)
+        if existing:
+            if isinstance(existing, dict) and \
+                    existing.get("txid", "").lower() == txid:
+                return vault
+            raise LedgerError(
+                f"a different {kind} tx was already broadcast "
+                f"for this vault; refusing to attempt {txid}")
+        self._require_monotonic_vault_time(
+            vault, now_unix, "broadcast attempt record")
+        vault["broadcast_attempt"] = {
+            "kind": kind, "txid": txid, "at_unix": now_unix}
+        self.state["log"].append({
+            "at_unix": now_unix, "vault_id": vault["vault_id"],
+            "from": vault["state"], "to": vault["state"],
+            "detail": self._broadcast_attempt_detail(kind, txid)})
+        return vault
+
     def _require_seizure_record(self, vault, action):
         """Refuse ``action`` on a vault whose seizure record
         does not re-derive (see ``_seizure_record_mismatches``).
@@ -4637,6 +4861,17 @@ class Ledger:
                 "fabricated or deleted broadcast could let a "
                 "second, different spend reach the network "
                 "(fix the state file visibly first)")
+        broadcast_attempt = \
+            self._broadcast_attempt_mismatches()
+        if broadcast_attempt:
+            raise LedgerError(
+                f"broadcast attempt record(s) "
+                f"{broadcast_attempt} do not re-derive from "
+                f"their log entries; refusing to {action} "
+                "while a deleted attempt could let a second, "
+                "different spend reach the network after an "
+                "unknown-outcome POST (fix the state file "
+                "visibly first)")
         binding_record = self._binding_record_mismatches()
         if binding_record:
             raise LedgerError(
@@ -5450,6 +5685,7 @@ class Ledger:
                 "floor; a dust vault output is non-standard to "
                 "relay, so this lock could never have funded "
                 "the vault as recorded")
+        self._require_attempt_matches(vault, "lock", txid, "book")
         broadcast = vault.get("lock_broadcast")
         if broadcast and broadcast.get("txid") != txid.lower():
             raise LedgerError(
@@ -5466,6 +5702,7 @@ class Ledger:
         vault["locked_sats"] = locked_sats
         vault["lock_txid"] = txid
         vault["lock_chain_verified"] = bool(chain_verified)
+        self._clear_broadcast_attempt(vault, "lock", txid)
         return vault
 
     @staticmethod
@@ -5873,6 +6110,8 @@ class Ledger:
         if not isinstance(txid, str) or len(txid) != 64 or \
                 any(c not in "0123456789abcdef" for c in txid.lower()):
             raise LedgerError("broadcast evidence txid is not 64 hex")
+        self._require_attempt_matches(
+            vault, "lock", txid, "broadcast")
         # The funding gate: no recorded refund spending exactly
         # this UTXO, no broadcast booking. The CLI checks the
         # same gate before the POST, so the coins never move
@@ -5916,6 +6155,7 @@ class Ledger:
         self._require_monotonic_vault_time(
             vault, now_unix, "lock broadcast record")
         vault["lock_broadcast"] = evidence
+        self._clear_broadcast_attempt(vault, "lock", txid)
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": vault["vault_id"],
             "from": "PROPOSED", "to": "PROPOSED",
@@ -6080,6 +6320,17 @@ class Ledger:
         vault = self._vault(vault_id)
         if vault["state"] != "LOCKED":
             raise LedgerError(f"vault is {vault['state']}, need LOCKED to mint")
+        self._require_broadcast_attempt_record(vault, "mint")
+        attempt = vault.get("broadcast_attempt")
+        if attempt:
+            # A pending refund attempt may already have moved
+            # the collateral back to the user; minting supply
+            # against it would issue unbacked synthetics.
+            raise LedgerError(
+                f"a {attempt.get('kind')} broadcast of "
+                f"{attempt.get('txid')} is unresolved for this "
+                "vault; refusing to mint until it is recorded "
+                "or chain-confirmed")
         self._require_sane_books("mint")
         oracle_pubkey = self._require_pinned_oracle(
             pinned_oracle_pubkey_hex, "mint")
@@ -6278,6 +6529,8 @@ class Ledger:
         if len(txid) != 64 or any(c not in "0123456789abcdef"
                                   for c in txid.lower()):
             raise LedgerError("release txid must be 64 hex characters")
+        self._require_attempt_matches(
+            vault, "release", txid, "book")
         self._require_unclaimed_release(vault, txid)
         self._transition(
             vault, "BURNED", "RELEASED", now_unix,
@@ -6286,6 +6539,7 @@ class Ledger:
         vault["release_txid"] = txid
         vault["released_sats"] = release_sats(vault["locked_sats"])
         vault["release_chain_verified"] = False
+        self._clear_broadcast_attempt(vault, "release", txid)
         return vault
 
     def _require_release_broadcastable(self, vault, evidence):
@@ -6361,6 +6615,8 @@ class Ledger:
         if not isinstance(txid, str) or len(txid) != 64 or \
                 any(c not in "0123456789abcdef" for c in txid.lower()):
             raise LedgerError("broadcast evidence txid is not 64 hex")
+        self._require_attempt_matches(
+            vault, "release", txid, "broadcast")
         existing = vault.get("release_broadcast")
         if existing and existing.get("txid") != txid:
             raise LedgerError(
@@ -6395,6 +6651,7 @@ class Ledger:
         self._require_monotonic_vault_time(
             vault, now_unix, "release broadcast record")
         vault["release_broadcast"] = evidence
+        self._clear_broadcast_attempt(vault, "release", txid)
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": vault["vault_id"],
             "from": "BURNED", "to": "BURNED",
@@ -6469,6 +6726,8 @@ class Ledger:
         if not isinstance(txid, str) or len(txid) != 64 or \
                 any(c not in "0123456789abcdef" for c in txid.lower()):
             raise LedgerError("release evidence txid is not 64 hex")
+        self._require_attempt_matches(
+            vault, "release", txid, "book")
         broadcast = vault.get("release_broadcast")
         if broadcast and broadcast.get("txid") != txid:
             raise LedgerError(
@@ -6486,6 +6745,7 @@ class Ledger:
         vault["released_sats"] = paid
         vault["release_chain_verified"] = True
         vault["release_evidence"] = evidence
+        self._clear_broadcast_attempt(vault, "release", txid)
         return vault
 
     def _require_recorded_refund_settlement(self, vault, evidence,
@@ -6551,6 +6811,8 @@ class Ledger:
                 "refund charges no redeem fee)")
         self._require_bound_payout_address(
             vault, evidence.get("user_address"), label)
+        self._require_attempt_matches(
+            vault, "refund", evidence.get("txid"), label)
         # Decidable locally, so decided here: a refund txid some
         # other vault already claims must be refused before the
         # broadcast POST, not after it (record_refund_broadcast
@@ -6614,6 +6876,8 @@ class Ledger:
         self._require_monotonic_vault_time(
             vault, now_unix, "refund broadcast record")
         vault["refund_broadcast"] = evidence
+        self._clear_broadcast_attempt(
+            vault, "refund", evidence["txid"])
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": vault["vault_id"],
             "from": "LOCKED", "to": "LOCKED",
@@ -6666,6 +6930,8 @@ class Ledger:
         vault["refunded_sats"] = paid
         vault["refund_chain_verified"] = True
         vault["refund_settlement_evidence"] = evidence
+        self._clear_broadcast_attempt(
+            vault, "refund", evidence["txid"])
         return vault
 
     def _require_seizure_broadcastable(self, vault, evidence):
@@ -6751,6 +7017,8 @@ class Ledger:
                 "returns the full lock on top of the written-off "
                 "synthetic (double recovery) and will not be "
                 "broadcast as a seizure -- treat it as an incident")
+        self._require_attempt_matches(
+            vault, "seizure", txid, "broadcast")
         existing = vault.get("seizure_broadcast")
         if existing and existing.get("txid", "").lower() != txid.lower():
             raise LedgerError(
@@ -6792,6 +7060,7 @@ class Ledger:
         self._require_monotonic_vault_time(
             vault, now_unix, "seizure broadcast record")
         vault["seizure_broadcast"] = evidence
+        self._clear_broadcast_attempt(vault, "seizure", txid)
         destinations = ", ".join(
             f"{o['sats']} sats to {o['address']}"
             for o in evidence["outputs"])
@@ -6903,6 +7172,8 @@ class Ledger:
                 "returns the full lock on top of the written-off "
                 "synthetic (double recovery) and will not be "
                 "booked as a seizure -- treat it as an incident")
+        self._require_attempt_matches(
+            vault, "seizure", txid, "book")
         broadcast = vault.get("seizure_broadcast")
         if broadcast and broadcast.get("txid", "").lower() != \
                 txid.lower():
@@ -6925,6 +7196,7 @@ class Ledger:
         vault["seized_sats"] = seized
         vault["seizure_chain_verified"] = True
         vault["seizure_evidence"] = evidence
+        self._clear_broadcast_attempt(vault, "seizure", txid)
         if vault.get("liquidation") is not None:
             vault["liquidation"]["collateral_sats_unsettled"] = 0
         destinations = ", ".join(
@@ -7326,6 +7598,16 @@ class Ledger:
                 vid for vid, v in self.state["vaults"].items()
                 if v.get("seizure_broadcast")
                 and not v.get("seizure_txid")),
+            # Write-ahead broadcast attempts whose POST outcome
+            # is unresolved: the named tx may already have
+            # moved the sats. Only re-broadcasting that same
+            # tx, recording it, or chain-confirming it clears
+            # the flag; a different spend refuses meanwhile.
+            "broadcast_attempt_unresolved_vaults": sorted(
+                vid for vid, v in self.state["vaults"].items()
+                if v.get("broadcast_attempt")),
+            "broadcast_attempt_mismatch_vaults":
+                self._broadcast_attempt_mismatches(),
             # Oracle trust: the pinned key (None = never pinned),
             # vaults minted with no pin in state (library/demo
             # path, or pre-pinning state -- never WP5 evidence),
@@ -8017,6 +8299,26 @@ def _main(argv=None):
     # double-spend invitation one step earlier.
     landed_broadcast = None
     attempted_broadcast = None
+
+    def record_attempt_before_post(kind, txid, chain_command):
+        # Write-ahead: the attempt is on disk before the POST,
+        # so a timeout, a kill mid-POST or a later save failure
+        # still leaves the txid in the books, pinning the vault
+        # to that one transaction. If the attempt cannot be
+        # saved durably, nothing is POSTed at all.
+        nonlocal attempted_broadcast
+        ledger.record_broadcast_attempt(
+            args.vault_id, kind, txid, now)
+        try:
+            ledger.save(args.ledger)
+        except LedgerError as exc:
+            raise LedgerError(
+                f"broadcast not sent: could not durably record "
+                f"the {kind} attempt {txid} before the POST "
+                f"({exc}); fix the state file and re-run this "
+                "same command")
+        attempted_broadcast = (kind, txid, chain_command)
+
     try:
         if args.command == "propose":
             mldsa_pubkey_hex = _read_hex_cli_file(
@@ -8077,7 +8379,7 @@ def _main(argv=None):
                 if args.dry_run:
                     out = checked
                 else:
-                    attempted_broadcast = (
+                    record_attempt_before_post(
                         "lock", checked["txid"], "lock-chain")
                     evidence = _signet.broadcast_lock_tx(
                         raw_hex, args.vault_address,
@@ -8224,7 +8526,7 @@ def _main(argv=None):
                 if args.dry_run:
                     out = checked
                 else:
-                    attempted_broadcast = (
+                    record_attempt_before_post(
                         "release", checked["txid"], "release-chain")
                     evidence = _signet.broadcast_release_tx(
                         raw_hex, *common,
@@ -8272,7 +8574,7 @@ def _main(argv=None):
                         schnorr_verifier=bip340_verify)
                     ledger._require_recorded_refund_settlement(
                         vault, checked, "refund broadcast")
-                    attempted_broadcast = (
+                    record_attempt_before_post(
                         "refund", checked["txid"], "refund-chain")
                     evidence = _signet.broadcast_refund_tx(
                         raw_hex, *common, now,
@@ -8376,7 +8678,7 @@ def _main(argv=None):
                 if args.dry_run:
                     out = checked
                 else:
-                    attempted_broadcast = (
+                    record_attempt_before_post(
                         "seizure", checked["txid"], "seizure-chain")
                     evidence = _signet.broadcast_seizure_tx(
                         raw_hex, *common,
@@ -8413,17 +8715,17 @@ def _main(argv=None):
             print(f"broadcast landed: the {kind} transaction "
                   f"{txid} was POSTed and accepted, but recording "
                   f"it failed: {exc}; the sats have moved and "
-                  "this ledger does not record it -- do not sign "
-                  f"or broadcast a different {kind}; book this "
-                  f"txid with {chain_command} once it confirms",
-                  file=sys.stderr)
+                  "the attempt is recorded in this ledger -- do "
+                  f"not sign or broadcast a different {kind}; book "
+                  f"this txid with {chain_command} once it "
+                  "confirms", file=sys.stderr)
         elif isinstance(exc, LedgerBroadcastUnknownError) \
                 and attempted_broadcast is not None:
             kind, txid, chain_command = attempted_broadcast
             print(f"broadcast outcome unknown: the {kind} "
                   f"transaction {txid} may have been POSTed and "
-                  f"accepted ({exc}); this ledger does not "
-                  "record it -- do not sign or broadcast a "
+                  f"accepted ({exc}); the attempt is recorded "
+                  "in this ledger -- do not sign or broadcast a "
                   f"different {kind}; check this txid, book it "
                   f"with {chain_command} once it confirms, and "
                   "only ever re-broadcast this same transaction",
@@ -8445,7 +8747,7 @@ def _main(argv=None):
             print(f"broadcast landed: the {kind} transaction "
                   f"{txid} was POSTed and accepted, but saving "
                   f"its record failed: {exc}; the sats have "
-                  "moved and this ledger does not record it -- "
+                  "moved and only the attempt is recorded -- "
                   f"do not sign or broadcast a different {kind}; "
                   f"book this txid with {chain_command} once it "
                   "confirms", file=sys.stderr)

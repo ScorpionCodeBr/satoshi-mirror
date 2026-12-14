@@ -225,7 +225,15 @@ every command's JSON output; it is the acceptance evidence.
    exit.
 
 4. **Broadcast the lock** through the ledger so it is validated
-   locally first (dry-run sends and records nothing):
+   locally first (dry-run sends and records nothing). Every
+   `*-broadcast` command first records a write-ahead
+   `broadcast_attempt` (kind + txid) and saves the books before
+   the POST: if the POST times out or the process dies mid-POST,
+   `status` flags `broadcast_attempt_unresolved_vaults` and the
+   vault refuses any different spend until that same txid is
+   re-broadcast, recorded, or chain-confirmed with its
+   `*-chain` command. Never sign a replacement while an attempt
+   is unresolved:
 
    ```bash
    python3 prototype/ledger.py lock-broadcast "$VAULT_ID" "$VAULT_ADDR" lock-tx.hex --dry-run

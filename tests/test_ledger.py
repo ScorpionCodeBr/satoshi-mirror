@@ -5672,42 +5672,51 @@ class TestLandedBroadcastReportGate(unittest.TestCase):
         finally:
             for patch in patches:
                 patch.stop()
-        booked = L.Ledger.load(path).state["vaults"][
-            vault["vault_id"]].get("lock_broadcast")
-        return rc, len(posts), err.getvalue(), booked
+        loaded = L.Ledger.load(path).state["vaults"][
+            vault["vault_id"]]
+        return (rc, len(posts), err.getvalue(),
+                loaded.get("lock_broadcast"),
+                loaded.get("broadcast_attempt"))
 
-    def test_save_failure_after_post_names_landed_txid(self):
+    def test_save_failure_before_post_sends_nothing(self):
+        # Write-ahead: if the attempt cannot be saved, the
+        # POST never happens -- there is no landed-but-
+        # unrecorded window left to report.
         with tempfile.TemporaryDirectory() as tmp:
-            rc, posts, err, booked = self._run_lock_broadcast(
-                tmp, "save")
+            rc, posts, err, booked, attempt = \
+                self._run_lock_broadcast(tmp, "save")
         self.assertEqual(rc, 1)
-        self.assertEqual(posts, 1)
-        self.assertIn("broadcast landed", err)
+        self.assertEqual(posts, 0)
+        self.assertIn("broadcast not sent", err)
         self.assertIn(TXID, err)
-        self.assertIn("lock-chain", err)
-        self.assertIn("do not sign", err)
         self.assertIsNone(booked)
+        self.assertIsNone(attempt)
 
     def test_record_failure_after_post_names_landed_txid(self):
         with tempfile.TemporaryDirectory() as tmp:
-            rc, posts, err, booked = self._run_lock_broadcast(
-                tmp, "record")
+            rc, posts, err, booked, attempt = \
+                self._run_lock_broadcast(tmp, "record")
         self.assertEqual(rc, 1)
         self.assertEqual(posts, 1)
         self.assertIn("broadcast landed", err)
         self.assertIn(TXID, err)
         self.assertIsNone(booked)
+        # The write-ahead attempt survives on disk.
+        self.assertEqual(attempt["kind"], "lock")
+        self.assertEqual(attempt["txid"], TXID)
 
-    def test_durability_failure_reports_saved_not_unrecorded(self):
+    def test_durability_failure_stops_before_post(self):
+        # The attempt save landed but its rename durability is
+        # unconfirmed: not durable enough to POST against, so
+        # nothing is sent and the same command can be re-run.
         with tempfile.TemporaryDirectory() as tmp:
-            rc, posts, err, booked = self._run_lock_broadcast(
-                tmp, "durability")
+            rc, posts, err, booked, attempt = \
+                self._run_lock_broadcast(tmp, "durability")
         self.assertEqual(rc, 1)
-        self.assertEqual(posts, 1)
-        self.assertIn("was saved", err)
-        self.assertIn("do not re-run", err)
-        self.assertNotIn("does not record it", err)
-        self.assertEqual(booked["txid"], TXID)
+        self.assertEqual(posts, 0)
+        self.assertIn("broadcast not sent", err)
+        self.assertIsNone(booked)
+        self.assertEqual(attempt["txid"], TXID)
 
     def test_unknown_post_failure_never_reports_as_refusal(self):
         # A POST that times out may have been accepted; until
@@ -5715,8 +5724,8 @@ class TestLandedBroadcastReportGate(unittest.TestCase):
         # outcome unknown" with no chain command and no
         # do-not-sign warning (reproduced).
         with tempfile.TemporaryDirectory() as tmp:
-            rc, posts, err, booked = self._run_lock_broadcast(
-                tmp, "unknown")
+            rc, posts, err, booked, attempt = \
+                self._run_lock_broadcast(tmp, "unknown")
         self.assertEqual(rc, 1)
         self.assertEqual(posts, 1)
         self.assertIn("broadcast outcome unknown", err)
@@ -5725,6 +5734,83 @@ class TestLandedBroadcastReportGate(unittest.TestCase):
         self.assertIn("do not sign", err)
         self.assertNotIn("refused:", err)
         self.assertIsNone(booked)
+        self.assertEqual(attempt["kind"], "lock")
+        self.assertEqual(attempt["txid"], TXID)
+
+
+class TestBroadcastAttemptWriteAhead(unittest.TestCase):
+    """The attempted txid is in the books before the POST.
+
+    Until 2026-12-14 an unknown-outcome POST named its txid
+    only on stderr; losing that message (or the process,
+    killed mid-POST) left the books silent about a spend that
+    may already have moved the sats, and a different signed
+    spend passed the pre-POST gate. The CLI now records and
+    saves the attempt first; while it is unresolved a
+    different broadcast or booking refuses, and recording or
+    chain-confirming the same txid resolves it.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    OTHER_TXID = "cd" * 32
+
+    def _vault_with_attempt(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        record_refund_for(led, vault)
+        led.record_broadcast_attempt(
+            vault["vault_id"], "lock", TXID, NOW)
+        return led, vault
+
+    def _lock_evidence(self, vault, txid):
+        return {"txid": txid, "vout_index": 1,
+                "vault_address": vault["vault_address"],
+                "locked_sats": vault["required_lock_sats"],
+                "required_sats": vault["required_lock_sats"],
+                "rbf_signaling": False, "broadcast": True}
+
+    def test_attempt_pins_vault_until_resolved(self):
+        led, vault = self._vault_with_attempt()
+        self.assertEqual(
+            led.status()["broadcast_attempt_unresolved_vaults"],
+            [vault["vault_id"]])
+        self.assertEqual(
+            led.status()["broadcast_attempt_mismatch_vaults"], [])
+        # Idempotent for the same tx (the safe retry).
+        led.record_broadcast_attempt(
+            vault["vault_id"], "lock", TXID, NOW)
+        # A different lock, and a different kind, both refuse.
+        with self.assertRaises(L.LedgerError):
+            led.record_broadcast_attempt(
+                vault["vault_id"], "lock", self.OTHER_TXID, NOW)
+        with self.assertRaises(L.LedgerError):
+            led._require_lock_broadcastable(
+                vault, self._lock_evidence(vault, self.OTHER_TXID))
+        with self.assertRaises(L.LedgerError):
+            led.lock(vault["vault_id"], self.OTHER_TXID,
+                     vault["required_lock_sats"], 1, NOW)
+        # Recording the same broadcast resolves the attempt.
+        led.record_lock_broadcast(
+            vault["vault_id"],
+            self._lock_evidence(vault, TXID), NOW)
+        self.assertNotIn("broadcast_attempt", vault)
+        self.assertEqual(
+            led.status()["broadcast_attempt_unresolved_vaults"],
+            [])
+        self.assertEqual(
+            led.status()["broadcast_attempt_mismatch_vaults"], [])
+
+    def test_deleted_attempt_flags_and_refuses(self):
+        led, vault = self._vault_with_attempt()
+        del vault["broadcast_attempt"]
+        self.assertEqual(
+            led.status()["broadcast_attempt_mismatch_vaults"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led._require_lock_broadcastable(
+                vault, self._lock_evidence(vault, TXID))
 
 
 if __name__ == "__main__":

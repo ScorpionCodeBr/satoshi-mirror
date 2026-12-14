@@ -2028,6 +2028,25 @@
   only-ever-re-broadcast-this-same-transaction. 2 new Python
   tests (456 total), `simulate.py` exit 0. WP5 still blocked
   only on faucet coins.
+- Write-ahead broadcast attempt gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The landed and
+  unknown-outcome gates named the txid only on stderr, so a
+  process killed mid-POST -- or a lost terminal message --
+  left the books silent about a spend that may already have
+  moved the sats, and a different signed spend passed the
+  pre-POST gate. Each broadcast branch now records
+  `broadcast_attempt` (kind + txid) and saves durably BEFORE
+  the POST (a failed attempt save sends nothing); while the
+  attempt is unresolved a different broadcast of any kind,
+  chain-booking a different txid, and mint over a pending
+  refund attempt all refuse, and recording or
+  chain-confirming the same txid resolves it. The attempt is
+  held to its log entry like every other record
+  (`broadcast_attempt_mismatch_vaults`), and `status()` flags
+  `broadcast_attempt_unresolved_vaults`. 2 new Python tests
+  (458 total), `simulate.py` exit 0. WP5 still blocked only
+  on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
