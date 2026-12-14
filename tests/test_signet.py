@@ -200,6 +200,37 @@ class TestVerifyLockTx(unittest.TestCase):
             S.verify_lock_tx(lock_tx(block_height=TIP), TIP, VAULT,
                              REQUIRED, min_confirmations=3)
 
+    def test_absurd_tip_height_refused(self):
+        # Until 2026-12-14 _confirmed had no ceiling: a
+        # caller-supplied --tip-height of 10^18 derived ~10^18
+        # confirmations and booked them verbatim into the
+        # evidence (reproduced).
+        with self.assertRaises(S.SignetError):
+            S.verify_lock_tx(lock_tx(), S.MAX_TIP_HEIGHT + 1,
+                             VAULT, REQUIRED)
+        with self.assertRaises(S.SignetError):
+            S.verify_lock_tx(
+                lock_tx(block_height=S.MAX_TIP_HEIGHT + 1),
+                S.MAX_TIP_HEIGHT + 1, VAULT, REQUIRED)
+
+    def test_fee_cap_judged_before_fetch(self):
+        # A negative/huge fee cap must refuse before the
+        # network is touched, not after live evidence arrives.
+        calls = []
+        def opener(request, timeout=None):
+            calls.append(request)
+            raise AssertionError("fetch must not happen")
+        for cap in (-1, S.MAX_FEE_CAP_SATS + 1):
+            with self.assertRaises(S.SignetError):
+                S.fetch_release_evidence(
+                    TXID, TXID, 1, VAULT, REQUIRED, OTHER,
+                    REQUIRED - 1_110, cap, opener=opener)
+            with self.assertRaises(S.SignetError):
+                S.fetch_seizure_evidence(
+                    TXID, TXID, 1, VAULT, REQUIRED, cap,
+                    opener=opener)
+        self.assertEqual(calls, [])
+
     def test_tip_below_block_refused(self):
         # Inconsistent chain views (or a reorg in flight): trust neither.
         with self.assertRaises(S.SignetError):

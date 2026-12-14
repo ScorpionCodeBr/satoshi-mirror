@@ -204,6 +204,19 @@ REFUND_SEQUENCE = 0xFFFFFFFE
 #: still booked by the chain verifiers, which record what the
 #: chain did rather than what relay policy allows.
 MIN_VAULT_OUTPUT_SATS = 330
+#: Highest chain height evidence may claim. At the 10-minute
+#: target spacing 10,000,000 blocks is roughly the year 2200 --
+#: generous headroom, while still refusing the absurd: until
+#: 2026-12-14 ``_confirmed`` had no ceiling, so a caller-supplied
+#: ``--tip-height 1000000000000000000`` (the offline --tx-json
+#: path) derived ~10^18 confirmations and booked them verbatim
+#: into the WP5 evidence (reproduced). A compromised API
+#: reporting such a tip is refused the same way.
+MAX_TIP_HEIGHT = 10_000_000
+#: Highest on-chain fee cap a caller may name: all the sats
+#: there will ever be. A cap above that caps nothing; it is a
+#: typo (extra zeros) that silently disarms the fee gate.
+MAX_FEE_CAP_SATS = 21_000_000 * 100_000_000
 
 
 class SignetError(Exception):
@@ -283,6 +296,30 @@ def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _require_fee_cap(max_onchain_fee_sats, allow_none=False):
+    """The caller's on-chain fee cap, judged before any fetch.
+
+    Until 2026-12-14 the fetch_* paths fetched live chain
+    evidence first and only the verify_* step judged the cap,
+    so a negative (or typo-huge) cap still touched the network
+    before refusing; the CLI judged it later still, after the
+    ledger lock. Every path now judges it first, with a
+    ceiling: a cap above MAX_FEE_CAP_SATS caps nothing.
+    """
+    if max_onchain_fee_sats is None and allow_none:
+        return None
+    if not _is_int(max_onchain_fee_sats) \
+            or max_onchain_fee_sats < 0:
+        raise SignetError("max on-chain fee must not be negative")
+    if max_onchain_fee_sats > MAX_FEE_CAP_SATS:
+        raise SignetError(
+            f"max on-chain fee {max_onchain_fee_sats} sats exceeds "
+            f"{MAX_FEE_CAP_SATS} (all the sats there will ever "
+            "be); a cap that large caps nothing -- check for "
+            "extra zeros")
+    return max_onchain_fee_sats
+
+
 def _confirmed(tx, tip_height, min_confirmations, label):
     """(block_height, confirmations) derived from the tip, or raise."""
     txid = tx.get("txid")
@@ -292,9 +329,15 @@ def _confirmed(tx, tip_height, min_confirmations, label):
     if not status.get("confirmed"):
         raise SignetError(f"{label} tx {txid} is not confirmed yet")
     block_height = status.get("block_height")
-    if not _is_int(block_height) or block_height < 0:
+    if not _is_int(block_height) \
+            or not 0 <= block_height <= MAX_TIP_HEIGHT:
         raise SignetError("confirmed tx has no valid block_height")
-    if not _is_int(tip_height) or tip_height < block_height:
+    if not _is_int(tip_height) or not 0 <= tip_height <= MAX_TIP_HEIGHT:
+        raise SignetError(
+            f"tip height {tip_height!r} is outside "
+            f"0..{MAX_TIP_HEIGHT}; no real chain is that tall, "
+            "refusing to derive confirmations from it")
+    if tip_height < block_height:
         raise SignetError(
             f"tip height {tip_height!r} is below the {label}'s block "
             f"{block_height}; inconsistent chain views, refusing")
@@ -402,8 +445,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
             0 < expected_release_sats <= locked_sats):
         raise SignetError(
             "expected release must be positive and no more than the lock")
-    if not _is_int(max_onchain_fee_sats) or max_onchain_fee_sats < 0:
-        raise SignetError("max on-chain fee must not be negative")
+    _require_fee_cap(max_onchain_fee_sats)
     if min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     if not isinstance(tx, dict):
@@ -526,8 +568,7 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
             "refund locktime must be a Unix timestamp "
             f"(>= {MIN_TIMESTAMP_LOCKTIME}), not "
             f"{expected_locktime_unix!r}")
-    if not _is_int(max_onchain_fee_sats) or max_onchain_fee_sats < 0:
-        raise SignetError("max on-chain fee must not be negative")
+    _require_fee_cap(max_onchain_fee_sats)
     if min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     if not isinstance(tx, dict):
@@ -656,8 +697,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
         raise SignetError("lock vout index must be a non-negative int")
     if not _is_int(locked_sats) or locked_sats <= 0:
         raise SignetError("locked amount must be positive")
-    if not _is_int(max_onchain_fee_sats) or max_onchain_fee_sats < 0:
-        raise SignetError("max on-chain fee must not be negative")
+    _require_fee_cap(max_onchain_fee_sats)
     if min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     if not isinstance(tx, dict):
@@ -1073,6 +1113,7 @@ def fetch_release_evidence(txid, lock_txid, lock_vout_index,
     """
     if not _is_txid(txid):
         raise SignetError("release txid must be 64 hex characters")
+    _require_fee_cap(max_onchain_fee_sats)
     tx, tip_height, raw_hex = _fetch_tx_tip_raw(
         txid, opener, api_base, require_raw_tx)
     evidence = verify_release_tx(
@@ -1101,6 +1142,7 @@ def fetch_refund_evidence(txid, lock_txid, lock_vout_index,
     """
     if not _is_txid(txid):
         raise SignetError("refund txid must be 64 hex characters")
+    _require_fee_cap(max_onchain_fee_sats)
     tx, tip_height, raw_hex = _fetch_tx_tip_raw(
         txid, opener, api_base, require_raw_tx)
     evidence = verify_refund_tx(
@@ -1127,6 +1169,7 @@ def fetch_seizure_evidence(txid, lock_txid, lock_vout_index,
     raw-content binding as the lock fetch, by default."""
     if not _is_txid(txid):
         raise SignetError("seizure txid must be 64 hex characters")
+    _require_fee_cap(max_onchain_fee_sats)
     tx, tip_height, raw_hex = _fetch_tx_tip_raw(
         txid, opener, api_base, require_raw_tx)
     evidence = verify_seizure_tx(
@@ -1700,8 +1743,7 @@ def _validate_raw_vault_spend(raw_hex, lock_txid, lock_vout_index,
             0 < expected_release_sats <= locked_sats):
         raise SignetError(
             f"expected {kind} must be positive and no more than the lock")
-    if not _is_int(max_onchain_fee_sats) or max_onchain_fee_sats < 0:
-        raise SignetError("max on-chain fee must not be negative")
+    _require_fee_cap(max_onchain_fee_sats)
     vault_version, vault_program = decode_signet_address(vault_address)
     if vault_version != 1:
         raise SignetError(
@@ -1966,10 +2008,7 @@ def validate_raw_seizure_tx(raw_hex, lock_txid, lock_vout_index,
         raise SignetError("lock vout index must be a non-negative int")
     if not _is_int(locked_sats) or locked_sats <= 0:
         raise SignetError("locked amount must be positive")
-    if max_onchain_fee_sats is not None and (
-            not _is_int(max_onchain_fee_sats)
-            or max_onchain_fee_sats < 0):
-        raise SignetError("max on-chain fee must not be negative")
+    _require_fee_cap(max_onchain_fee_sats, allow_none=True)
     vault_version, vault_program = decode_signet_address(vault_address)
     if vault_version != 1:
         raise SignetError(

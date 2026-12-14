@@ -6222,5 +6222,69 @@ class TestLedgerClockGate(unittest.TestCase):
         self.assertEqual(rc, 0, err)
 
 
+class TestChainCliArgsGate(unittest.TestCase):
+    """Refused chain-evidence arguments create nothing.
+
+    Until 2026-12-14 --tx-json/--tip-height pairing and the
+    --max-onchain-fee-sats range were judged only deep in
+    dispatch, after the ledger lock and the books load (and,
+    with a real vault, after a live chain fetch); worse,
+    --tip-height without --tx-json was silently ignored while
+    the command fetched the live tip the operator believed
+    they had pinned offline (reproduced). They are now judged
+    before the lock, like --now.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def _refused_creates_nothing(self, tail, needle):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(["--ledger", path] + tail)
+            created = os.listdir(tmp)
+        self.assertEqual(rc, 1)
+        self.assertIn(needle, err)
+        self.assertEqual(created, [])
+
+    def test_tip_height_without_tx_json_refused(self):
+        self._refused_creates_nothing(
+            ["lock-chain", "v1", TXID, "tb1qxyz",
+             "--tip-height", "123"],
+            "--tip-height needs --tx-json")
+
+    def test_tx_json_without_tip_height_refused(self):
+        self._refused_creates_nothing(
+            ["lock-chain", "v1", TXID, "tb1qxyz",
+             "--tx-json", "{}"],
+            "--tx-json needs --tip-height")
+
+    def test_huge_tip_height_refused(self):
+        self._refused_creates_nothing(
+            ["lock-chain", "v1", TXID, "tb1qxyz",
+             "--tx-json", "{}", "--tip-height",
+             str(L._signet.MAX_TIP_HEIGHT + 1)],
+            "--tip-height")
+
+    def test_negative_fee_cap_refused(self):
+        self._refused_creates_nothing(
+            ["release-chain", "v1", TXID, "tb1qxyz",
+             "--max-onchain-fee-sats", "-5"],
+            "--max-onchain-fee-sats")
+
+    def test_huge_fee_cap_refused(self):
+        self._refused_creates_nothing(
+            ["release-broadcast", "v1", "tb1qxyz", "raw.hex",
+             "--max-onchain-fee-sats",
+             str(L._signet.MAX_FEE_CAP_SATS + 1), "--dry-run"],
+            "--max-onchain-fee-sats")
+
+
 if __name__ == "__main__":
     unittest.main()

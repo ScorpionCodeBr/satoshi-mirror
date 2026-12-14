@@ -2183,6 +2183,28 @@
   books nothing. 3 new Python tests (474 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Chain-evidence argument gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The `--now` gate
+  left its siblings open: `--tx-json`/`--tip-height` pairing
+  and the `--max-onchain-fee-sats` range were judged only
+  deep in dispatch -- after `<ledger>.lock`, the books load
+  and, with a real vault, a live chain fetch -- and
+  `--tip-height` without `--tx-json` was silently ignored
+  while the command fetched the live tip the operator
+  believed they had pinned offline (all reproduced). Worse,
+  `_confirmed` had no height ceiling, so an offline
+  `--tip-height 1000000000000000000` derived ~10^18
+  confirmations and booked them verbatim into the WP5
+  evidence. Pairing and ranges are now judged first
+  (`_require_chain_cli_args`, before the lock and any
+  network call), tip/block heights are capped at
+  MAX_TIP_HEIGHT (10,000,000, ~year 2200 at target spacing),
+  and the fee cap is judged before every fetch with a
+  ceiling of all the sats there will ever be (a larger cap
+  caps nothing -- a typo disarming the gate). 7 new Python
+  tests (481 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

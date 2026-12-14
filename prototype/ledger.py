@@ -880,6 +880,48 @@ def _require_now_unix(now_unix):
     return now_unix
 
 
+def _require_chain_cli_args(args):
+    """Chain-evidence CLI arguments, judged before anything.
+
+    Until 2026-12-14 these were judged only deep in dispatch
+    (or, for ``--tip-height`` without ``--tx-json``, never):
+    a mistyped invocation still created ``<ledger>.lock``,
+    loaded the books and -- with a real vault -- fetched live
+    chain evidence before refusing a negative fee cap, and
+    ``--tip-height`` alone was silently ignored while the
+    command fetched the live tip the operator believed they
+    had pinned offline (all reproduced). Pairing and ranges
+    are decidable locally, so they are decided first, before
+    the lock file and before any network call, like --now.
+    """
+    tx_json = getattr(args, "tx_json", None)
+    tip_height = getattr(args, "tip_height", None)
+    if tx_json and tip_height is None:
+        raise LedgerError(
+            "--tx-json needs --tip-height (confirmations are "
+            "derived from the tip, never taken from the JSON)")
+    if tip_height is not None and not tx_json:
+        raise LedgerError(
+            "--tip-height needs --tx-json; without it the tip "
+            "is fetched live and the height you named would "
+            "be silently ignored")
+    if tip_height is not None and not (
+            0 <= tip_height <= _signet.MAX_TIP_HEIGHT):
+        raise LedgerError(
+            f"--tip-height {tip_height} is outside "
+            f"0..{_signet.MAX_TIP_HEIGHT}; no real chain is "
+            "that tall")
+    fee_cap = getattr(args, "max_onchain_fee_sats", None)
+    if fee_cap is not None and not (
+            0 <= fee_cap <= _signet.MAX_FEE_CAP_SATS):
+        raise LedgerError(
+            f"--max-onchain-fee-sats {fee_cap} is outside "
+            f"0..{_signet.MAX_FEE_CAP_SATS}; a negative cap "
+            "refuses everything and a cap above all the sats "
+            "there will ever be caps nothing (check for "
+            "extra zeros)")
+
+
 # ---------------------------------------------------------------- math
 
 def _round_half_up(num, den):
@@ -8378,6 +8420,7 @@ def _main(argv=None, args=None):
         # touches nothing (see MAX_NOW_UNIX). main() judges
         # even earlier, before the lock file is created.
         _require_now_unix(now)
+        _require_chain_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
@@ -8991,6 +9034,14 @@ def main(argv=None):
         except LedgerError as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 1
+    try:
+        # Same gate, before the lock: a refused chain-evidence
+        # argument creates no <ledger>.lock (see
+        # _require_chain_cli_args).
+        _require_chain_cli_args(args)
+    except LedgerError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
     read_only = args.command == "status" \
         or getattr(args, "dry_run", False)
     if read_only and not os.path.lexists(args.ledger):
