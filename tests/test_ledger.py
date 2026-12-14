@@ -5461,5 +5461,51 @@ class TestStateHardLinkGate(unittest.TestCase):
                 L.main(["--ledger", real, "status"]), 0)
 
 
+class TestStateSaveTargetGate(unittest.TestCase):
+    """Save replaces a regular file or nothing.
+
+    Load refused a FIFO/directory at the state path, but a
+    ledger never loaded from that path reached save()'s
+    atomic replace directly: a FIFO was silently destroyed
+    (another process's pipe became the books), a directory
+    escaped as an IsADirectoryError traceback, and a missing
+    parent directory as a FileNotFoundError traceback (all
+    reproduced 2026-12-14). Save now refuses by name, the
+    existing object and the generation untouched.
+    """
+
+    def test_save_onto_fifo_refuses_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = os.path.join(tmp, "state.json")
+            os.mkfifo(fifo)
+            led = L.Ledger()
+            led.state["insurance_fund_cents"] = 700
+            with self.assertRaises(L.LedgerError):
+                led.save(fifo)
+            self.assertEqual(led.state["seq"], 0)
+            self.assertFalse(os.path.isfile(fifo))
+
+    def test_save_onto_directory_refuses_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "state.json")
+            os.mkdir(target)
+            led = L.Ledger()
+            with self.assertRaises(L.LedgerError):
+                led.save(target)
+            self.assertEqual(led.state["seq"], 0)
+            self.assertTrue(os.path.isdir(target))
+            self.assertEqual(os.listdir(target), [])
+
+    def test_save_into_missing_parent_refuses_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "absent", "state.json")
+            led = L.Ledger()
+            with self.assertRaises(L.LedgerError):
+                led.save(target)
+            self.assertEqual(led.state["seq"], 0)
+            self.assertFalse(os.path.exists(
+                os.path.join(tmp, "absent")))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1962,6 +1962,21 @@
   not hard-link it. 3 new Python tests (445 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- State save-target gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). Load refused a
+  FIFO/directory at the state path, but a ledger never
+  loaded from that path reached `save()`'s atomic replace
+  directly -- a FIFO was silently destroyed (another
+  process's pipe became the books), a directory escaped
+  as an `IsADirectoryError` traceback, and a missing
+  parent directory as a `FileNotFoundError` traceback
+  (all reproduced). `save()` now refuses a non-regular
+  existing target before the generation bumps, object
+  untouched, and write-side OS errors refuse by name as
+  `LedgerError` with the previous file untouched. 3 new
+  Python tests (448 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

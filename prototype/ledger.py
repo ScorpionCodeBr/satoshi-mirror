@@ -4755,7 +4755,24 @@ class Ledger:
             raise LedgerError(
                 f"cannot save ledger state {path}: {exc}")
         if existing is not None \
-                and stat.S_ISREG(existing.st_mode) \
+                and not stat.S_ISREG(existing.st_mode):
+            # Regular-file gate, the write half of
+            # _open_state_file's check: load() refuses a
+            # FIFO/directory/device at the state path, but a
+            # ledger never loaded from ``path`` reached the
+            # atomic replace directly -- which silently
+            # destroyed a FIFO (another process's pipe became
+            # the books) and escaped as an IsADirectoryError
+            # traceback on a directory (both reproduced
+            # 2026-12-14). The books replace a regular file
+            # or nothing; refuse before the generation bumps,
+            # the existing object untouched.
+            raise LedgerError(
+                f"ledger state {path} is not a regular file; "
+                "refusing to save the books over it (the "
+                "atomic replace would destroy whatever that "
+                "path is -- name a regular state file)")
+        if existing is not None \
                 and existing.st_nlink > 1:
             raise LedgerError(
                 f"ledger state {path} has "
@@ -4843,13 +4860,25 @@ class Ledger:
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
             tmp = None
-        except BaseException:
+        except BaseException as exc:
             self.state["seq"] = seq
             if tmp is not None:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
+            if isinstance(exc, OSError):
+                # A missing parent directory, a full disk or
+                # a permission refusal escaped as a raw
+                # traceback (reproduced 2026-12-14: save()
+                # into a nonexistent directory). The previous
+                # file is untouched and the generation did
+                # not bump, so this is a named refusal like
+                # every other save() gate.
+                raise LedgerError(
+                    f"cannot save ledger state {path}: {exc} "
+                    "(the previous file is untouched)") \
+                    from exc
             raise
         dir_fd = os.open(os.path.dirname(key), os.O_RDONLY)
         try:
