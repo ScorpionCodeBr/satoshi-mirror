@@ -2373,6 +2373,21 @@
   mempool.space timed out). 2 new Python tests
   (506 total), `simulate.py` exit 0. WP5 still blocked
   only on faucet coins.
+- Rust stdin-order gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Every Python
+  CLI argument was judged before its side effect, but
+  both Rust binaries read stdin -- the secret channel --
+  before judging argv: `mirror-vault --help`, a mistyped
+  mode, a short `lock-sign` and `mirror-mldsa bogus` all
+  blocked on stdin (all reproduced) and consumed a piped
+  secret/seed before refusing. Mode and arity are now
+  judged before the read in both binaries
+  (`require_argv_shape` in mirror-vault, same usage
+  strings; per-branch checks stay as second judge), so a
+  refused invocation never touches stdin. 2 new Python
+  tests (508 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

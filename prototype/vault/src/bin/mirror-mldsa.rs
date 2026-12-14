@@ -76,6 +76,15 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let mode = &args[0];
+    // Judge the mode before reading stdin, as mirror-vault
+    // does: until 2026-12-14 a mistyped mode (or --help)
+    // blocked on the secret channel first (reproduced: hung
+    // until the pipe closed) and consumed a piped seed
+    // before refusing.
+    if !matches!(mode.as_str(), "verify" | "pubkey" | "sign") {
+        eprintln!("usage: mirror-mldsa verify|pubkey|sign (hex lines on stdin)");
+        return ExitCode::from(2);
+    }
     let lines = match stdin_lines() {
         Ok(lines) => lines,
         Err(message) => {

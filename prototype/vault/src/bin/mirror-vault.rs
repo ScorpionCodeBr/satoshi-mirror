@@ -188,6 +188,67 @@ fn funding_address_of(pk: &PublicKey) -> Result<Address, String> {
     Ok(Address::p2wpkh(&compressed, Network::Signet))
 }
 
+/// Judge mode and arity before reading stdin. Until
+/// 2026-12-14 `run` read the secret channel first and judged
+/// argv only inside each branch, so a refused invocation --
+/// `--help`, a mistyped mode, a short `lock-sign` -- blocked
+/// on stdin (reproduced: all three hung until the pipe
+/// closed) and, with a secret piped in, consumed it before
+/// refusing. The per-branch checks stay as the second judge;
+/// this gate only moves the same refusals ahead of the read.
+fn require_argv_shape(args: &[String]) -> Result<(), String> {
+    let mode = args.first().map(String::as_str).unwrap_or("");
+    let arity_ok = match mode {
+        "pubkey" | "address" => args.len() == 1,
+        "lock-sign" | "refund-sign" => args.len() == 7,
+        "mint-sign" | "burn-sign" => args.len() == 5,
+        "release-sign" => args.len() == 6,
+        "seizure-sign" => args.len() >= 6,
+        _ => {
+            return Err(
+                "usage: mirror-vault pubkey|address|lock-sign|mint-sign|burn-sign|release-sign|refund-sign|seizure-sign \
+                 (secrets as hex lines on stdin; see module docs)"
+                    .into(),
+            )
+        }
+    };
+    if arity_ok {
+        return Ok(());
+    }
+    Err(match mode {
+        "pubkey" => "usage: mirror-vault pubkey (secret key hex on stdin)".into(),
+        "address" => {
+            "usage: mirror-vault address (two pubkey hex lines on stdin)".into()
+        }
+        "lock-sign" => "usage: mirror-vault lock-sign <utxo_txid> <vout> \
+             <utxo_sats> <vault_signet_address> <lock_sats> \
+             <fee_rate_sat_vb> (funding secret key hex on stdin)"
+            .into(),
+        "mint-sign" | "burn-sign" => format!(
+            "usage: mirror-vault {mode} <vault_id_hex> <asset> \
+             <value_cents> <{}> (secret key hex on stdin)",
+            if mode == "mint-sign" {
+                "required_lock_sats"
+            } else {
+                "locked_sats"
+            }
+        ),
+        _ => format!(
+            "usage: mirror-vault {mode} <lock_txid> <vout> \
+             <locked_sats> {} \
+             (user and HP secret key hex on stdin)",
+            if mode == "seizure-sign" {
+                "<fee_rate_sat_vb> <residual_signet_address> \
+                 [<address>:<sats> ...]"
+            } else if mode == "refund-sign" {
+                "<user_signet_address> <fee_rate_sat_vb> <locktime_unix>"
+            } else {
+                "<user_signet_address> <fee_rate_sat_vb>"
+            }
+        ),
+    })
+}
+
 fn run() -> Result<Vec<String>, String> {
     // args_os, not args: the latter panics on a non-Unicode
     // argument, and a crash is not a refusal.
@@ -199,6 +260,7 @@ fn run() -> Result<Vec<String>, String> {
         })
         .collect::<Result<_, _>>()?;
     let mode = args.first().map(String::as_str).unwrap_or("");
+    require_argv_shape(&args)?;
     let lines = stdin_lines()?;
     let secp = Secp256k1::new();
     match mode {

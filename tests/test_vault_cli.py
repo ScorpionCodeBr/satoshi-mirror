@@ -379,6 +379,31 @@ class TestMirrorVaultCli(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("not a Signet address", proc.stderr)
 
+    def test_refused_argv_never_reads_stdin(self):
+        # Mode/arity used to be judged only after stdin was
+        # read, so --help, a mistyped mode and a short
+        # lock-sign all blocked on the secret channel (and
+        # consumed a piped secret) before refusing. With the
+        # pipe held open, each must refuse at once.
+        for args in (["--help"], ["bogus"], ["lock-sign", "x"],
+                     ["pubkey", "extra"], ["seizure-sign", "x"]):
+            proc = subprocess.Popen(
+                [_binary_or_none()] + args, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            try:
+                # wait, not communicate: communicate closes
+                # stdin, which would mask the blocking read.
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.fail(f"{args} blocked reading stdin")
+            proc.stdin.close()
+            stderr = proc.stderr.read()
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertIn("usage: mirror-vault", stderr, args)
+
     def test_lock_sign_refuses_lock_to_self(self):
         proc = self.run_cli(
             ["lock-sign", UTXO_TXID, "0", "102000", FUNDING_ADDRESS,

@@ -250,6 +250,32 @@ class TestRustBinaryIntegration(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(proc.stdout, b"")
 
+    def test_refused_mode_never_reads_stdin(self):
+        # The mode used to be judged only after stdin was
+        # read, so --help / a mistyped mode blocked on the
+        # seed channel (and consumed a piped seed) before
+        # refusing. With the pipe held open, each must
+        # refuse at once.
+        import subprocess
+        binary = _binary_or_none()
+        for args in (["--help"], ["bogus"], ["sign", "extra"]):
+            proc = subprocess.Popen(
+                [binary] + args, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            try:
+                # wait, not communicate: communicate closes
+                # stdin, which would mask the blocking read.
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.fail(f"{args} blocked reading stdin")
+            proc.stdin.close()
+            stderr = proc.stderr.read()
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertIn("usage: mirror-mldsa", stderr, args)
+
     def test_garbage_signature_is_invalid_not_an_error(self):
         pubkey = mldsa.pubkey_from_seed(SEED)
         self.assertFalse(mldsa.verify(
