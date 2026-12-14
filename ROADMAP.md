@@ -1944,6 +1944,24 @@
   is unaffected. 3 new Python tests (442 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- State hard-link gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The symlink gate closed
+  the visible second name, but a hard link is the same
+  divergence with nothing to see: two names share one
+  inode until `save()`'s atomic replace gives the saved
+  name a fresh inode and strands the other name on the
+  old books -- two divergent individually valid ledgers,
+  and a link created between load and save passed the
+  stale-hash check because inode and bytes were unchanged
+  (all reproduced: fund 700 via one name, 500 via the
+  other). Load now refuses a state with `st_nlink > 1`
+  judged on the opened descriptor, and `save()` refuses
+  a multiply-named path before the generation bumps,
+  both names untouched; a backup must copy the state,
+  not hard-link it. 3 new Python tests (445 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

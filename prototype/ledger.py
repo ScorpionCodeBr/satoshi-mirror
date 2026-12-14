@@ -1607,16 +1607,33 @@ def _open_state_file(path):
         raise LedgerError(
             f"cannot read ledger state {path}: {exc}")
     try:
-        mode = os.fstat(fd).st_mode
+        st = os.fstat(fd)
     except OSError as exc:
         os.close(fd)
         raise LedgerError(
             f"cannot read ledger state {path}: {exc}")
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(st.st_mode):
         os.close(fd)
         raise LedgerError(
             f"ledger state {path} is not a regular file; "
             "refusing to read the books from it")
+    if st.st_nlink > 1:
+        # A hard link is the symlink divergence without the
+        # link to see: two names, one inode, until save()'s
+        # atomic replace gives the saved name a fresh inode
+        # and strands the other name on the old books -- two
+        # divergent, individually valid ledgers (reproduced
+        # 2026-12-14: fund 700 via one name, 500 via the
+        # other). The books have exactly one name or the
+        # command refuses; a backup that hard-links the state
+        # (rsync --link-dest and kin) must copy it instead.
+        os.close(fd)
+        raise LedgerError(
+            f"ledger state {path} has {st.st_nlink} hard "
+            "links; refusing to read books another name "
+            "also names (save() would replace this name and "
+            "strand the other on stale books -- remove the "
+            "extra link, or copy the file for a backup)")
     return os.fdopen(fd, "rb")
 
 
@@ -4721,6 +4738,32 @@ class Ledger:
                 "replace would swap the link, not its "
                 "target, and the two copies would diverge "
                 "-- name the real state file)")
+        # Hard-link gate, the write half of _open_state_file's
+        # st_nlink check: a ledger never loaded from ``path``
+        # reaches save() without load() refusing the second
+        # name, and a link created between load and save
+        # passes the stale-hash check below (same inode, same
+        # bytes) -- either way the atomic replace would give
+        # this name a fresh inode and strand the other name
+        # on the old books (reproduced 2026-12-14). Refuse
+        # before the generation bumps, both names untouched.
+        try:
+            existing = os.lstat(path)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise LedgerError(
+                f"cannot save ledger state {path}: {exc}")
+        if existing is not None \
+                and stat.S_ISREG(existing.st_mode) \
+                and existing.st_nlink > 1:
+            raise LedgerError(
+                f"ledger state {path} has "
+                f"{existing.st_nlink} hard links; refusing "
+                "to save books another name also names (the "
+                "atomic replace would strand the other name "
+                "on stale books -- remove the extra link, "
+                "or copy the file for a backup)")
         key = os.path.abspath(path)
         if key in self._loaded_hashes:
             current = _state_file_hash(path)

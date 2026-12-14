@@ -5387,5 +5387,79 @@ class TestStatePathSymlinkGate(unittest.TestCase):
                 L.main(["--ledger", real, "status"]), 0)
 
 
+class TestStateHardLinkGate(unittest.TestCase):
+    """The books have exactly one name.
+
+    A hard link is the symlink divergence without the link
+    to see: two names share one inode until save()'s atomic
+    replace gives the saved name a fresh inode and strands
+    the other name on the old books -- two divergent,
+    individually valid ledgers (reproduced 2026-12-14:
+    fund 700 via one name, 500 via the other, both loading
+    clean). Load and save refuse a multiply-named state.
+    """
+
+    def test_load_hard_linked_state_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real.json")
+            led = L.Ledger()
+            led.state["insurance_fund_cents"] = 500
+            led.save(real)
+            alias = os.path.join(tmp, "alias.json")
+            os.link(real, alias)
+            with self.assertRaises(L.LedgerError):
+                L.Ledger.load(real)
+            with self.assertRaises(L.LedgerError):
+                L.Ledger.load(alias)
+            # Removing the extra name restores the books.
+            os.unlink(alias)
+            self.assertEqual(
+                L.Ledger.load(real).state["insurance_fund_cents"],
+                500)
+
+    def test_save_hard_linked_state_refuses_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real.json")
+            led = L.Ledger()
+            led.state["insurance_fund_cents"] = 500
+            led.save(real)
+            with open(real, "rb") as fh:
+                before = fh.read()
+            alias = os.path.join(tmp, "alias.json")
+            os.link(real, alias)
+            # Fresh ledger, never loaded from either name.
+            fresh = L.Ledger()
+            fresh.state["insurance_fund_cents"] = 700
+            with self.assertRaises(L.LedgerError):
+                fresh.save(real)
+            self.assertEqual(fresh.state["seq"], 0)
+            # Link created between load and save: same inode,
+            # same bytes, so the stale-hash check alone passes.
+            os.unlink(alias)
+            loaded = L.Ledger.load(real)
+            loaded.state["insurance_fund_cents"] = 700
+            seq = loaded.state["seq"]
+            os.link(real, alias)
+            with self.assertRaises(L.LedgerError):
+                loaded.save(real)
+            self.assertEqual(loaded.state["seq"], seq)
+            with open(real, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+            self.assertEqual(
+                os.stat(real).st_ino, os.stat(alias).st_ino)
+
+    def test_cli_refuses_hard_linked_ledger_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real.json")
+            L.Ledger().save(real)
+            alias = os.path.join(tmp, "alias.json")
+            os.link(real, alias)
+            self.assertEqual(
+                L.main(["--ledger", real, "status"]), 1)
+            os.unlink(alias)
+            self.assertEqual(
+                L.main(["--ledger", real, "status"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
