@@ -2226,6 +2226,25 @@
   without raising. 4 new Python tests (485 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Positional-argument gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). `--now`, the chain-evidence
+  arguments and `fund` were judged before the lock, but the
+  positional numerics were not: a refused `propose`/`lock`/
+  `refund-record` still created `<ledger>.lock` (propose read
+  the ML-DSA key file first), and `lock()` booked a caller-
+  supplied 10^18 confirmations verbatim into the log detail
+  (both reproduced) -- the offline twin of the tip-height
+  hole closed earlier today. Positional amounts now live in
+  their record domains and are judged first
+  (`_require_positional_cli_args`): propose cents in u64,
+  locked sats within MAX_MONEY, confirmations capped at
+  `MAX_CONFIRMATIONS` (tallest derivable chain + 1, also
+  enforced in `lock()` for direct-API callers), refund vout
+  within u32 minus the coinbase sentinel and locktime within
+  u32 nLockTime. 3 new Python tests (488 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -570,6 +570,23 @@ MAX_VAULT_LOCK_SATS = 21_000_000 * SATS_PER_BTC
 # crashed status() with a ValueError instead of flagging
 # the books (both reproduced).
 MAX_INSURANCE_FUND_CENTS = 2**64 - 1
+# Positional numeric CLI arguments live in the same domains as
+# the records they book: propose amounts pack as u64 cents in
+# the vault-id preimage, a lock cannot exceed MAX_MONEY, and
+# confirmations cannot exceed the tallest chain signet.py will
+# derive them from (tip MAX_TIP_HEIGHT, block 0 -> tip + 1).
+# Until 2026-12-14 only --now/--tip-height/--max-onchain-fee-sats
+# and fund were judged before the lock: a refused propose/lock/
+# refund-record still created <ledger>.lock (and propose read
+# the ML-DSA key file first), while lock() booked a caller-
+# supplied 10**18 confirmations verbatim into the log detail
+# (both reproduced). Refund fields are wire widths: the outpoint
+# vout is u32 (0xffffffff is the coinbase sentinel, never a real
+# output) and nLockTime is u32.
+MAX_U64_CENTS = 2**64 - 1
+MAX_CONFIRMATIONS = 10_000_001  # signet.MAX_TIP_HEIGHT + 1
+MAX_LOCK_VOUT_INDEX = 2**32 - 2
+MAX_LOCKTIME_UNIX = 2**32 - 1
 # The ledger's own books, in cents. Every transition that moves
 # supply, fees or the insurance fund assumes these are
 # non-negative integers and that they conserve against the vault
@@ -982,6 +999,43 @@ def _require_fund_cli_args(args):
             "fund is a u64 cent balance like every other "
             "cent amount in the vault terms (check for "
             "extra zeros)")
+
+
+
+def _require_positional_cli_args(args):
+    """Positional numeric arguments, judged before anything.
+
+    Like --now, the chain-evidence arguments and fund: a
+    refused amount creates no <ledger>.lock and reads no key
+    file. Only ranges decidable without the books are judged
+    here; propose/lock/record_refund re-judge for direct-API
+    callers.
+    """
+    cmd = getattr(args, "command", None)
+    checks = []
+    if cmd == "propose":
+        checks = [("value_cents", args.value_cents, 1,
+                   MAX_U64_CENTS),
+                  ("btc_price_cents", args.btc_price_cents, 1,
+                   MAX_U64_CENTS)]
+    elif cmd == "lock":
+        checks = [("locked_sats", args.locked_sats, 1,
+                   MAX_VAULT_LOCK_SATS),
+                  ("confirmations", args.confirmations, 1,
+                   MAX_CONFIRMATIONS)]
+    elif cmd == "refund-record":
+        checks = [("lock_vout", args.lock_vout, 0,
+                   MAX_LOCK_VOUT_INDEX),
+                  ("locked_sats", args.locked_sats, 1,
+                   MAX_VAULT_LOCK_SATS),
+                  ("locktime_unix", args.locktime_unix,
+                   MIN_TIMESTAMP_LOCKTIME, MAX_LOCKTIME_UNIX)]
+    for name, value, lo, hi in checks:
+        if not lo <= value <= hi:
+            raise LedgerError(
+                f"{name} {value} is outside {lo}..{hi}; "
+                "refusing before the books are touched "
+                "(check for extra zeros)")
 
 
 # ---------------------------------------------------------------- math
@@ -5679,8 +5733,9 @@ class Ledger:
                 f"asset {asset!r} is not a Phase 1 launch asset "
                 f"{PHASE1_ASSETS} (listing is a separate decision)")
         _require_int(minted_value_usd_cents,
-                     "minted value (cents)", 1)
-        _require_int(btc_price_usd_cents, "BTC price (cents)", 1)
+                     "minted value (cents)", 1, MAX_U64_CENTS)
+        _require_int(btc_price_usd_cents, "BTC price (cents)", 1,
+                     MAX_U64_CENTS)
         _require_int(now_unix, "creation time", 0)
         # The Class A target is a floor, not a suggestion: both
         # Phase 1 assets are Class A (WHITEPAPER.md section 3.4,
@@ -5824,7 +5879,8 @@ class Ledger:
         vault = self._vault(vault_id)
         self._require_broadcast_record(vault, "book a lock")
         _require_int(locked_sats, "locked sats", 0)
-        _require_int(confirmations, "confirmations")
+        _require_int(confirmations, "confirmations", None,
+                     MAX_CONFIRMATIONS)
         _require_int(now_unix, "lock time", 0)
         if not isinstance(txid, str) or len(txid) != 64 or any(c not in "0123456789abcdef"
                                   for c in txid.lower()):
@@ -8493,6 +8549,7 @@ def _main(argv=None, args=None):
         _require_now_unix(now)
         _require_chain_cli_args(args)
         _require_fund_cli_args(args)
+        _require_positional_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
@@ -9113,6 +9170,7 @@ def main(argv=None):
         # here too, for the same reason.
         _require_chain_cli_args(args)
         _require_fund_cli_args(args)
+        _require_positional_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1

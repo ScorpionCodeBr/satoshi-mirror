@@ -6365,5 +6365,76 @@ class TestInsuranceFundAmountGate(unittest.TestCase):
                           repr(detail)[:40])
 
 
+class TestPositionalCliArgsGate(unittest.TestCase):
+    """Positional numeric arguments are judged before the lock.
+
+    Until 2026-12-14 only --now, the chain-evidence arguments
+    and fund were: a refused propose/lock/refund-record still
+    created <ledger>.lock (propose read the ML-DSA key file
+    first), and lock() booked 10**18 caller-supplied
+    confirmations verbatim into the log (both reproduced).
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def test_refused_positional_amounts_create_nothing(self):
+        cases = [
+            ["propose", "mSPY", "0", str(BTC_CENTS),
+             USER_PUBKEY, USER_PUBKEY, "/nonexistent"],
+            ["propose", "mSPY", str(L.MAX_U64_CENTS + 1),
+             str(L.MAX_U64_CENTS + 1),
+             USER_PUBKEY, USER_PUBKEY, "/nonexistent"],
+            ["lock", "x", TXID, "-5", "1", "--unverified-offline"],
+            ["lock", "x", TXID, "37895", str(10**18),
+             "--unverified-offline"],
+            ["lock", "x", TXID,
+             str(L.MAX_VAULT_LOCK_SATS + 1), "1",
+             "--unverified-offline"],
+            ["refund-record", "x", TXID, "-1", "37895", "tb1q",
+             str(NOW + 86_400), "/nonexistent"],
+            ["refund-record", "x", TXID, "0", "37895", "tb1q",
+             str(L.MAX_LOCKTIME_UNIX + 1), "/nonexistent"],
+            ["refund-record", "x", TXID,
+             str(L.MAX_LOCK_VOUT_INDEX + 1), "37895", "tb1q",
+             str(NOW + 86_400), "/nonexistent"],
+        ]
+        for argv in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "books.json")
+                rc, err = self._run(["--ledger", path] + argv)
+                created = os.listdir(tmp)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("outside", err, argv)
+            self.assertEqual(created, [], argv)
+
+    def test_lock_confirmations_ceiling_direct_api(self):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        with self.assertRaises(L.LedgerError):
+            led.lock(vault["vault_id"], TXID,
+                     vault["required_lock_sats"],
+                     L.MAX_CONFIRMATIONS + 1, NOW)
+        self.assertEqual(vault["state"], "PROPOSED")
+        led.lock(vault["vault_id"], TXID,
+                 vault["required_lock_sats"],
+                 L.MAX_CONFIRMATIONS, NOW)
+        self.assertEqual(vault["state"], "LOCKED")
+
+    def test_propose_u64_ceiling_direct_api(self):
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().propose("mSPY", L.MAX_U64_CENTS + 1,
+                               L.MAX_U64_CENTS + 1, NOW,
+                               USER_PUBKEY)
+
+
+
 if __name__ == "__main__":
     unittest.main()
