@@ -362,6 +362,76 @@ class TestBtcTwap(unittest.TestCase):
                 "BTCUSD", SECRET, BTC_NOW, opener=opener)
 
 
+class _RedirectedResponse(io.BytesIO):
+    """BytesIO that reports a final URL, like a real response."""
+
+    def __init__(self, body, final_url):
+        super().__init__(body)
+        self._final_url = final_url
+
+    def geturl(self):
+        return self._final_url
+
+
+class TestVenueRedirectGate(unittest.TestCase):
+    """A redirected venue answer is never signed under its name.
+
+    The Signet API got this gate on 2026-12-13; the oracle legs
+    still used urllib's redirect-following default, so a 30x to
+    another host serving a plausible print attested as
+    ``nasdaq-yahoo`` / ``kraken-coinbase`` (reproduced). The 1%
+    spread cap bounds how far a redirected leg can move the
+    price, but the slug is a provenance claim and must be true.
+    """
+
+    def test_redirected_answer_refused_both_legs(self):
+        def equity_opener(request, timeout=None):
+            if "query1.finance.yahoo.com" in request.full_url:
+                return _RedirectedResponse(
+                    YAHOO_FIXTURE.encode(), request.full_url)
+            return _RedirectedResponse(
+                FIXTURE.encode(), "https://attacker.example/spy.json")
+        with self.assertRaises(O.OracleError):
+            O.fetch_signed_attestation(
+                "mSPY", SECRET, NOW, opener=equity_opener)
+
+        def btc_opener(request, timeout=None):
+            if "pair=XBTUSD" in request.full_url:
+                return _RedirectedResponse(
+                    btc_ohlc_json(["47500.00"] * 5).encode(),
+                    "http://api.kraken.com/0/public/OHLC"
+                    "?pair=XBTUSD&interval=1")
+            return _RedirectedResponse(
+                coinbase_json(["47500.00"] * 5).encode(),
+                request.full_url)
+        with self.assertRaises(O.OracleError):
+            O.fetch_signed_attestation(
+                "BTCUSD", SECRET, BTC_NOW, opener=btc_opener)
+
+    def test_matching_final_url_attests_and_default_no_redirect(self):
+        # A response whose final URL is the requested venue URL
+        # (the live shape, verified 13 Dec 2026: no venue
+        # redirects) attests exactly as before.
+        def opener(request, timeout=None):
+            body = (YAHOO_FIXTURE
+                    if "query1.finance.yahoo.com" in request.full_url
+                    else FIXTURE)
+            return _RedirectedResponse(body.encode(),
+                                       request.full_url)
+        signed = O.fetch_signed_attestation(
+            "mSPY", SECRET, NOW, opener=opener)
+        self.assertEqual(signed["attestation"]["source"],
+                         "nasdaq-yahoo")
+        # The default opener refuses redirects instead of
+        # following them, and an injected opener passes through.
+        handler = O._NoRedirectHandler()
+        self.assertIsNone(handler.redirect_request(
+            None, None, 302, "Found", {},
+            "https://attacker.example/"))
+        self.assertIs(O._resolve_opener(opener), opener)
+        self.assertIsNotNone(O._resolve_opener(None))
+
+
 class TestKeyFile(unittest.TestCase):
     def test_create_0600_and_reload(self):
         with tempfile.TemporaryDirectory() as tmp:

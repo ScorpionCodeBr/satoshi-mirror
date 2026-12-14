@@ -1724,6 +1724,22 @@
   URL is not the requested Signet URL is refused. 2 new
   Python tests (404 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- Venue-redirect gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The exact API-base gate closed
+  redirects on the Signet evidence path, but the oracle legs
+  still fetched through urllib's redirect-following default:
+  a 30x from (or injected in front of) Nasdaq/Kraken to another
+  host serving a plausible print attested as ``nasdaq-yahoo`` /
+  ``kraken-coinbase`` (reproduced) -- the 1% spread cap bounds
+  how far a redirected leg can move the price, but the source
+  slug is a provenance claim and it was false. Venue fetches
+  now use a no-redirect opener and refuse any answer whose
+  final URL is not the pinned venue URL; verified live the
+  same run that none of the four venue URLs redirects and the
+  Kraken leg still fetches through the new opener. 2 new
+  Python tests (406 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

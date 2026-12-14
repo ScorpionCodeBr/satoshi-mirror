@@ -447,11 +447,53 @@ def sign_attestation(att, secret):
     }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: a venue answer stays on the venue URL.
+
+    urllib's default opener follows redirects across scheme and
+    host, so a 30x from (or injected in front of) a venue could
+    bounce the fetch to plain HTTP or another host entirely --
+    and the signed payload would still claim ``nasdaq-yahoo`` /
+    ``kraken-coinbase`` for a print neither venue served. The
+    two-source spread cap bounds the damage (a redirected leg
+    must stay within 1% of the honest leg), but provenance is
+    the claim being signed, so the redirect itself refuses.
+    Returning None here makes urllib raise HTTPError instead of
+    following. Verified live 13 Dec 2026: none of the four venue
+    URLs redirects, so refusing costs nothing on the live path.
+    Same gate as ``signet.py`` (2026-12-13); the oracle leg was
+    the symmetric hole it left.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve_opener(opener):
+    """Injected opener (tests) or the no-redirect default opener."""
+    if opener is not None:
+        return opener
+    director = urllib.request.build_opener(_NoRedirectHandler)
+    return lambda request, timeout=None: director.open(
+        request, timeout=timeout)
+
+
 def _fetch(url, opener):
     request = urllib.request.Request(
         url, headers={"User-Agent": "satoshi-mirror-oracle/0.1",
                       "Accept": "application/json"})
-    with opener(request, timeout=30) as response:
+    with _resolve_opener(opener)(request, timeout=30) as response:
+        # Real urllib responses expose geturl(); offline fixtures
+        # (BytesIO) do not and are the caller's own test seam. A
+        # final URL other than the requested venue URL means a
+        # redirect moved the fetch off the pinned endpoint, and
+        # the answer must not be signed under that venue's name.
+        geturl = getattr(response, "geturl", None)
+        if callable(geturl) and geturl() != request.full_url:
+            raise OracleError(
+                f"venue request to {request.full_url} was "
+                f"redirected to {geturl()}; refusing to attest "
+                f"an answer from any other endpoint")
         return response.read().decode("utf-8", "replace")
 
 
@@ -597,7 +639,6 @@ def fetch_signed_attestation(asset, secret, now_unix, opener=None):
     wider gate for the producer than for the consumer.
     """
     if asset == BTCUSD_ASSET:
-        opener = opener or urllib.request.urlopen
         observed, kraken_cents = parse_btc_ohlc_json(
             _fetch(BTC_OHLC_URL, opener), now_unix)
         # The window must be explicit: without start/end the
@@ -634,7 +675,6 @@ def fetch_signed_attestation(asset, secret, now_unix, opener=None):
     # Ten days back always spans a weekend plus a holiday.
     fromdate = datetime.fromtimestamp(
         now_unix - 10 * 86_400, tz=CLOSE_TZ).strftime("%Y-%m-%d")
-    opener = opener or urllib.request.urlopen
     text = _fetch(NASDAQ_URL.format(symbol=symbol,
                                     assetclass=assetclass,
                                     fromdate=fromdate),
