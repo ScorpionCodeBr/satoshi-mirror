@@ -187,6 +187,58 @@ def _strict_json_loads(text, label):
         raise OracleError(f"{label} is not JSON: {exc}")
 
 
+def _require_dict(value, label):
+    if not isinstance(value, dict):
+        raise OracleError(f"{label} is not a JSON object")
+    return value
+
+
+def _require_list(value, label):
+    if not isinstance(value, list):
+        raise OracleError(f"{label} is not a JSON array")
+    return value
+
+
+def _finite_decimal(value, label, currency=False):
+    """A venue price field as a finite Decimal, or refusal.
+
+    Strings are accepted only where the venue documents string
+    prices (Nasdaq closes, Kraken VWAPs); callers pass the types
+    their venue actually serves. ``Decimal`` happily parses
+    ``"NaN"``/``"Infinity"`` strings that strict JSON refused as
+    constants, and quantizing either crashed the producer with
+    an uncaught ``InvalidOperation`` (reproduced 13 Dec 2026) --
+    a non-finite price is a refusal, never a crash and never a
+    silently skipped row.
+    """
+    if isinstance(value, bool) or not isinstance(
+            value, (str, int, float)):
+        raise OracleError(f"{label} {value!r} is not a price")
+    try:
+        text = str(value).strip()
+        if currency:  # Nasdaq prints "$1,234.56"; no other leg does
+            text = text.replace("$", "").replace(",", "")
+        number = Decimal(text)
+    except InvalidOperation:
+        raise OracleError(f"{label} {value!r} is not a price")
+    if not number.is_finite():
+        raise OracleError(f"{label} {value!r} is not finite")
+    return number
+
+
+def _require_epoch(value, label):
+    """A venue timestamp: a JSON integer, never bool/float/str.
+
+    ``int()`` coercion truncated fractional stamps and parsed
+    string stamps, so a malformed duplicate print could hide
+    behind a coercion the duplicate gate never saw.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OracleError(
+            f"{label} {value!r} is not an integer timestamp")
+    return value
+
+
 # ------------------------------------------------------- BIP 340 signing
 # Signing half of BIP 340, reusing the ledger's curve arithmetic.
 # Pinned against BIP 340 test vector 0 in tests/test_oracle_fetch.py
@@ -275,39 +327,65 @@ def parse_nasdaq_json(text, asset, now_unix):
     latest session attested 72436 or 100 cents depending on
     which row came first), and a session whose 16:00 ET close
     is still in the future (today's intraday print is not an
-    official close).
+    official close). No row is ever skipped as malformed: a
+    skipped row can be the newest session, and skipping it
+    attested the previous session's close as the latest
+    (reproduced 13 Dec 2026: newest row ``"N/A"`` attested the
+    day before, Yahoo corroborating that older day exactly) --
+    a stale equity leg inside the 96-hour freshness window,
+    pricing mint debt off a session that is no longer latest.
     """
     if asset not in SYMBOLS:
         raise OracleError(
             f"asset {asset!r} is not a Phase 1 attested asset "
             f"{sorted(SYMBOLS)}")
-    payload = _strict_json_loads(text, "Nasdaq response")
-    if not isinstance(payload, dict):
-        raise OracleError("Nasdaq response is not a JSON object")
-    data = payload.get("data") or {}
+    payload = _require_dict(
+        _strict_json_loads(text, "Nasdaq response"),
+        "Nasdaq response")
+    data = _require_dict(payload.get("data"), "Nasdaq data")
     symbol, _assetclass = SYMBOLS[asset]
     if data.get("symbol") != symbol:
         raise OracleError(
             f"Nasdaq returned symbol {data.get('symbol')!r}, "
             f"not {symbol!r}; refusing a price for the wrong asset")
-    rows = ((data.get("tradesTable") or {}).get("rows")) or []
+    table = _require_dict(data.get("tradesTable"),
+                          "Nasdaq tradesTable")
+    rows = _require_list(table.get("rows"), "Nasdaq rows")
+    if not rows:
+        raise OracleError("Nasdaq response has no daily bars")
     parsed = []
     for row in rows:
+        row = _require_dict(row, "Nasdaq row")
+        raw_date = row.get("date")
+        if not isinstance(raw_date, str):
+            raise OracleError(
+                f"Nasdaq row date {raw_date!r} is not a string; "
+                "refusing to skip a row that may be the newest "
+                "session")
         try:
             session = datetime.strptime(
-                (row.get("date") or "").strip(), "%m/%d/%Y").date()
-            close = Decimal(
-                (row.get("close") or "").replace("$", "")
-                .replace(",", "").strip())
-        except (ValueError, InvalidOperation, AttributeError):
-            continue  # malformed rows carry no price
+                raw_date.strip(), "%m/%d/%Y").date()
+        except ValueError:
+            raise OracleError(
+                f"Nasdaq row date {raw_date!r} is unparseable; "
+                "refusing to skip a row that may be the newest "
+                "session")
+        if not isinstance(row.get("close"), str):
+            raise OracleError(
+                f"Nasdaq close for {session} is not a string; "
+                "refusing to skip the row")
+        close = _finite_decimal(
+            row["close"], f"Nasdaq close for {session}",
+            currency=True)
+        if close <= 0:
+            raise OracleError(
+                f"Nasdaq close {close} for {session} is not "
+                "positive")
         if any(seen == session for seen, _ in parsed):
             raise OracleError(
                 f"Nasdaq printed session {session} twice; "
                 "refusing to let row order pick the close")
         parsed.append((session, close))
-    if not parsed:
-        raise OracleError("Nasdaq response has no parseable daily bars")
     session, close = max(parsed, key=lambda item: item[0])
     if close <= 0:
         raise OracleError(f"close {close} is not positive")
@@ -364,37 +442,62 @@ def parse_yahoo_json(text, asset, session):
         raise OracleError(
             f"asset {asset!r} is not a Phase 1 attested asset "
             f"{sorted(SYMBOLS)}")
-    payload = _strict_json_loads(text, "Yahoo response")
-    if not isinstance(payload, dict):
-        raise OracleError("Yahoo response is not a JSON object")
-    chart = payload.get("chart") or {}
+    payload = _require_dict(
+        _strict_json_loads(text, "Yahoo response"),
+        "Yahoo response")
+    chart = _require_dict(payload.get("chart"), "Yahoo chart")
     if chart.get("error"):
         raise OracleError(f"Yahoo chart error: {chart['error']}")
-    results = chart.get("result") or []
+    results = chart.get("result")
+    if results is None:
+        results = []
+    results = _require_list(results, "Yahoo chart result")
     if len(results) != 1:
         raise OracleError(
             f"Yahoo returned {len(results)} chart results, not 1")
-    result = results[0] or {}
-    meta = result.get("meta") or {}
+    result = _require_dict(results[0], "Yahoo chart result[0]")
+    meta = _require_dict(result.get("meta"), "Yahoo meta")
     symbol, _assetclass = SYMBOLS[asset]
     if meta.get("symbol") != symbol or meta.get("currency") != "USD":
         raise OracleError(
             f"Yahoo returned {meta.get('symbol')!r}/"
             f"{meta.get('currency')!r}, not {symbol!r}/'USD'; "
             "refusing a price for the wrong asset")
-    timestamps = result.get("timestamp") or []
-    quotes = ((result.get("indicators") or {}).get("quote")
-              or [{}])[0]
-    closes = quotes.get("close") or []
+    timestamps = _require_list(result.get("timestamp"),
+                               "Yahoo timestamps")
+    indicators = _require_dict(result.get("indicators"),
+                               "Yahoo indicators")
+    quote = _require_list(indicators.get("quote"),
+                          "Yahoo quote indicators")
+    if len(quote) != 1:
+        raise OracleError(
+            f"Yahoo returned {len(quote)} quote series, not 1")
+    closes = _require_list(
+        _require_dict(quote[0], "Yahoo quote series").get("close"),
+        "Yahoo closes")
     if len(timestamps) != len(closes) or not timestamps:
         raise OracleError(
             "Yahoo timestamps/closes are missing or misaligned")
     matches = []
     for stamp, close in zip(timestamps, closes):
+        # No skipped prints: a malformed stamp or close can be
+        # a second print of the attested session hiding behind
+        # the duplicate gate. Null closes are Yahoo's documented
+        # no-trade marker and stay legal off-session; the
+        # attested session's own null refuses below.
+        stamp = _require_epoch(stamp, "Yahoo timestamp")
+        if close is not None and (
+                isinstance(close, bool)
+                or not isinstance(close, (int, float))):
+            raise OracleError(
+                f"Yahoo close {close!r} is not a number; "
+                "refusing to skip the print")
         try:
             day = datetime.fromtimestamp(stamp, tz=CLOSE_TZ).date()
-        except (TypeError, ValueError, OverflowError, OSError):
-            continue
+        except (ValueError, OverflowError, OSError):
+            raise OracleError(
+                f"Yahoo timestamp {stamp} is out of range; "
+                "refusing to skip the print")
         if day == session:
             matches.append(close)
     if len(matches) > 1:
@@ -409,13 +512,9 @@ def parse_yahoo_json(text, asset, session):
             raise OracleError(
                 f"Yahoo close for {session} is null; refusing "
                 "to attest an uncorroborated close")
-        try:
-            cents = int((Decimal(str(close)) * 100).quantize(
+        cents = int((_finite_decimal(
+            close, f"Yahoo close for {session}") * 100).quantize(
                 Decimal("1"), rounding=ROUND_HALF_UP))
-        except InvalidOperation:
-            raise OracleError(
-                f"Yahoo close {close!r} for {session} is "
-                "unparseable")
         if cents <= 0:
             raise OracleError(
                 f"Yahoo close {close!r} for {session} is not "
@@ -535,13 +634,14 @@ def parse_btc_ohlc_json(text, now_unix):
     freshness gate would refuse it anyway; failing here keeps
     the producer honest about what it emits).
     """
-    payload = _strict_json_loads(text, "BTC OHLC response")
-    if not isinstance(payload, dict):
-        raise OracleError("BTC OHLC response is not a JSON object")
+    payload = _require_dict(
+        _strict_json_loads(text, "BTC OHLC response"),
+        "BTC OHLC response")
     if payload.get("error"):
         raise OracleError(
             f"BTC OHLC venue error: {payload['error']}")
-    result = payload.get("result") or {}
+    result = _require_dict(payload.get("result"),
+                           "BTC OHLC result")
     series = [v for k, v in result.items() if k != "last"]
     if len(series) != 1 or not isinstance(series[0], list):
         raise OracleError("BTC OHLC response has no candle series")
@@ -558,19 +658,33 @@ def parse_btc_ohlc_json(text, now_unix):
             "wrong asset")
     candles = {}
     for row in series[0]:
-        try:
-            start = int(row[0])
-            vwap = Decimal(str(row[5]))
-        except (TypeError, ValueError, IndexError,
-                InvalidOperation):
-            continue  # malformed rows carry no price
-        if vwap > 0:
-            if start in candles:
-                raise OracleError(
-                    f"BTC OHLC series prints minute {start} "
-                    "twice; refusing to let row order pick "
-                    "the VWAP")
-            candles[start] = vwap
+        # No skipped candles: a malformed second print of a
+        # window minute bypassed the duplicate gate and the
+        # surviving print attested alone (reproduced 13 Dec
+        # 2026). Kraken's documented row is 8 fields with
+        # string prices; anything else is not this venue's
+        # print and refuses the round.
+        if not isinstance(row, list) or len(row) != 8:
+            raise OracleError(
+                f"BTC OHLC candle {row!r} is not an 8-field "
+                "row; refusing to skip it")
+        start = _require_epoch(row[0], "BTC OHLC candle time")
+        if not isinstance(row[5], str):
+            raise OracleError(
+                f"BTC OHLC VWAP for minute {start} is not a "
+                "string; refusing to skip the candle")
+        vwap = _finite_decimal(
+            row[5], f"BTC OHLC VWAP for minute {start}")
+        if vwap <= 0:
+            raise OracleError(
+                f"BTC OHLC VWAP {vwap} for minute {start} is "
+                "not positive")
+        if start in candles:
+            raise OracleError(
+                f"BTC OHLC series prints minute {start} "
+                "twice; refusing to let row order pick "
+                "the VWAP")
+        candles[start] = vwap
     # Completed minutes only: a candle starting at S is complete
     # at S+60. The newest usable start is the last minute that
     # has fully elapsed.
@@ -612,19 +726,32 @@ def parse_coinbase_candles_json(text, now_unix):
         raise OracleError("Coinbase candles response is not a list")
     closes = {}
     for row in payload:
-        try:
-            start = int(row[0])
-            close = Decimal(str(row[4]))
-        except (TypeError, ValueError, IndexError,
-                InvalidOperation):
-            continue  # malformed rows carry no price
-        if close > 0:
-            if start in closes:
-                raise OracleError(
-                    f"Coinbase candles print minute {start} "
-                    "twice; refusing to let row order pick "
-                    "the close")
-            closes[start] = close
+        # Same no-skip rule as the Kraken leg: Coinbase's
+        # documented row is 6 numeric fields, and a malformed
+        # second print of a window minute must refuse, not
+        # vanish behind the duplicate gate.
+        if not isinstance(row, list) or len(row) != 6:
+            raise OracleError(
+                f"Coinbase candle {row!r} is not a 6-field "
+                "row; refusing to skip it")
+        start = _require_epoch(row[0], "Coinbase candle time")
+        if isinstance(row[4], bool) or not isinstance(
+                row[4], (int, float)):
+            raise OracleError(
+                f"Coinbase close for minute {start} is not a "
+                "number; refusing to skip the candle")
+        close = _finite_decimal(
+            row[4], f"Coinbase close for minute {start}")
+        if close <= 0:
+            raise OracleError(
+                f"Coinbase close {close} for minute {start} "
+                "is not positive")
+        if start in closes:
+            raise OracleError(
+                f"Coinbase candles print minute {start} "
+                "twice; refusing to let row order pick "
+                "the close")
+        closes[start] = close
     starts = _completed_minute_starts(now_unix)
     missing = [s for s in starts if s not in closes]
     if missing:

@@ -1758,6 +1758,26 @@
   Coinbase/Yahoo/Nasdaq answers carry no duplicates. 2 new
   Python tests (408 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- Venue payload-shape gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The print-identity gate pinned
+  *which* instrument and *how many* prints, but every venue
+  parser still skipped malformed rows -- so a Nasdaq answer
+  whose newest row carried close ``"N/A"`` attested the
+  previous session as the latest (Yahoo corroborating that
+  older day exactly, inside the 96-hour freshness window), a
+  malformed second Kraken/Coinbase/Yahoo print vanished behind
+  the duplicate gate, ``"NaN"``/``"Infinity"`` string prices
+  crashed the producer with an uncaught ``InvalidOperation``,
+  and wrong-typed containers crashed with ``AttributeError``
+  (all reproduced). No row is skipped now: every row a venue
+  serves must carry its documented shape (Nasdaq string
+  date/close, Yahoo integer stamps and numeric-or-null closes,
+  Kraken 8-field rows with string VWAPs, Coinbase 6-field
+  numeric rows, finite positive prices throughout) or the
+  round refuses with ``OracleError`` and nothing is attested.
+  3 new Python tests (411 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

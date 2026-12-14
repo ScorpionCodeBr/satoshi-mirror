@@ -528,5 +528,110 @@ class TestVenuePrintIdentityGate(unittest.TestCase):
             4_750_000)
 
 
+class TestVenuePayloadShapeGate(unittest.TestCase):
+    """No venue row is skipped as malformed (2026-12-13).
+
+    Reproduced before the gate: a Nasdaq answer whose newest
+    row carried close ``"N/A"`` attested the previous session
+    as the latest (Yahoo corroborating that older day exactly),
+    a malformed second Kraken print of a window minute vanished
+    behind the duplicate gate, ``"NaN"``/``"Infinity"`` string
+    prices crashed the producer with an uncaught
+    ``InvalidOperation``, and wrong-typed containers
+    (``"data": [1]``, a string Yahoo result) crashed with
+    ``AttributeError``. Every parser now requires the venue's
+    documented shape for every row it is served and refuses --
+    with ``OracleError``, never a crash -- anything else.
+    """
+
+    def test_malformed_newest_nasdaq_row_refused_not_skipped(self):
+        stale = nasdaq_json([("12/08/2026", "N/A"),
+                             ("12/07/2026", "723.00")])
+        with self.assertRaises(O.OracleError):
+            O.parse_nasdaq_json(stale, "mSPY", NOW)
+        for bad_close in ("NaN", "Infinity", "-724.36", "", None,
+                          724.36):
+            with self.assertRaises(O.OracleError):
+                O.parse_nasdaq_json(
+                    nasdaq_json([("12/08/2026", bad_close)]),
+                    "mSPY", NOW)
+        for bad in ('{"data": [1]}',
+                    '{"data": {"symbol": "SPY",'
+                    ' "tradesTable": [1]}}',
+                    '{"data": {"symbol": "SPY", "tradesTable":'
+                    ' {"rows": {}}}}',
+                    nasdaq_json([("not-a-date", "724.36")])):
+            with self.assertRaises(O.OracleError):
+                O.parse_nasdaq_json(bad, "mSPY", NOW)
+        # The honest fixture still parses.
+        self.assertEqual(
+            O.parse_nasdaq_json(FIXTURE, "mSPY", NOW),
+            (date(2026, 12, 8), 72_436))
+
+    def test_malformed_yahoo_print_refused_not_skipped(self):
+        # A second print of the attested session hiding behind
+        # a string timestamp / string close must refuse, not
+        # vanish behind the duplicate gate.
+        payload = json.loads(YAHOO_FIXTURE)
+        result = payload["chart"]["result"][0]
+        result["timestamp"].append(str(result["timestamp"][-1]))
+        result["indicators"]["quote"][0]["close"].append(1.0)
+        with self.assertRaises(O.OracleError):
+            O.parse_yahoo_json(json.dumps(payload), "mSPY",
+                               date(2026, 12, 8))
+        payload = json.loads(YAHOO_FIXTURE)
+        payload["chart"]["result"][0]["indicators"]["quote"][0][
+            "close"][-1] = "724.36"
+        with self.assertRaises(O.OracleError):
+            O.parse_yahoo_json(json.dumps(payload), "mSPY",
+                               date(2026, 12, 8))
+        for bad in ('{"chart": [1]}',
+                    '{"chart": {"error": null, "result": ["x"]}}',
+                    '{"chart": {"error": null, "result": [{'
+                    '"meta": {"symbol": "SPY", "currency": "USD"},'
+                    ' "timestamp": [1], "indicators":'
+                    ' {"quote": [{}, {}]}}]}}'):
+            with self.assertRaises(O.OracleError):
+                O.parse_yahoo_json(bad, "mSPY", date(2026, 12, 8))
+        self.assertEqual(
+            O.parse_yahoo_json(YAHOO_FIXTURE, "mSPY",
+                               date(2026, 12, 8)), 72_436)
+
+    def test_malformed_btc_candle_refused_not_skipped(self):
+        kraken = json.loads(btc_ohlc_json(["47500.00"] * 5))
+        rows = kraken["result"]["XXBTZUSD"]
+        rows.append([rows[-2][0], "1", "1", "1", "1", "garbage",
+                     "1", 1])
+        with self.assertRaises(O.OracleError):
+            O.parse_btc_ohlc_json(json.dumps(kraken), BTC_NOW)
+        kraken = json.loads(btc_ohlc_json(["Infinity"] * 5))
+        with self.assertRaises(O.OracleError):
+            O.parse_btc_ohlc_json(json.dumps(kraken), BTC_NOW)
+        kraken = json.loads(btc_ohlc_json(["47500.00"] * 5))
+        kraken["result"]["XXBTZUSD"][0] = kraken["result"][
+            "XXBTZUSD"][0][:7]
+        with self.assertRaises(O.OracleError):
+            O.parse_btc_ohlc_json(json.dumps(kraken), BTC_NOW)
+        coinbase = json.loads(coinbase_json(["47500.00"] * 5))
+        coinbase.append([coinbase[1][0], 1, 1, 1, "47500.00", 1])
+        with self.assertRaises(O.OracleError):
+            O.parse_coinbase_candles_json(
+                json.dumps(coinbase), BTC_NOW)
+        coinbase = json.loads(coinbase_json(["47500.00"] * 5))
+        coinbase[1][0] = float(coinbase[1][0]) + 0.5
+        with self.assertRaises(O.OracleError):
+            O.parse_coinbase_candles_json(
+                json.dumps(coinbase), BTC_NOW)
+        # The honest series still parse.
+        self.assertEqual(
+            O.parse_btc_ohlc_json(btc_ohlc_json(["47500.00"] * 5),
+                                  BTC_NOW),
+            (BTC_NOW, 4_750_000))
+        self.assertEqual(
+            O.parse_coinbase_candles_json(
+                coinbase_json(["47500.00"] * 5), BTC_NOW),
+            4_750_000)
+
+
 if __name__ == "__main__":
     unittest.main()
