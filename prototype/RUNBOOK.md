@@ -77,8 +77,12 @@ is an open decision, not an operator choice.
 
 ## 3. One mint/burn round trip (run for mSPY, then mAAPL)
 
-Set `LEDGER=prototype/ledger-state.json` (the default) and keep
-every command's JSON output; it is the acceptance evidence.
+The default ledger is `prototype/ledger-state.json`, anchored
+beside `ledger.py` whatever your working directory is (an
+explicit `--ledger` relative path still resolves against the
+working directory, so name the books only when you mean
+different ones). Keep every command's JSON output; it is the
+acceptance evidence.
 
 1. **Oracle attestation** (live official close, Nasdaq print
    corroborated against Yahoo for the same session, spread in

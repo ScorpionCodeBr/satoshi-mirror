@@ -449,6 +449,24 @@ ATTESTATION_SCHEMA = "satoshi-mirror/oracle-attestation/v1"
 VAULT_ID_DOMAIN = b"SATOSHI-MIRROR/VAULT-ID/v1"
 VAULT_NONCE_BYTES = 16
 PHASE1_ASSETS = ("mSPY", "mAAPL")
+# The default books live beside this file, never relative to
+# the operator's working directory. Until 2026-12-14 the
+# default was the relative ``prototype/ledger-state.json``,
+# so the same command opened different books from different
+# directories (reproduced: ``fund 500`` from one directory
+# holding a ``prototype/`` folder was invisible to ``status``
+# from another, and a writing command there would have
+# started a second, divergent ledger -- a second oracle pin,
+# a second supply -- while believing it continued the first).
+# The runbook's ``cd prototype`` build step makes a drifted
+# cwd an ordinary accident, not operator error. An explicit
+# ``--ledger`` path stays exactly as named (relative paths
+# resolve against the cwd, as the operator wrote them); only
+# the unnamed default is anchored, like the oracle key path
+# and the ML-DSA binary search already were.
+DEFAULT_LEDGER_PATH = os.path.join(
+    os.path.dirname(os.path.realpath(__file__)),
+    "ledger-state.json")
 MAX_CLOCK_SKEW_SECS = 60
 # The last CLI ``--now`` whose derived instants stay
 # representable (mirrors oracle_fetch.MAX_NOW_UNIX): an
@@ -8623,8 +8641,13 @@ def _build_parser():
     parser = argparse.ArgumentParser(
         description="Satoshi Mirror Phase 1 ledger (Signet prototype, "
                     "accounting only, no real value)")
-    parser.add_argument("--ledger", action=_OnceAction,
-                        default="prototype/ledger-state.json")
+    parser.add_argument(
+        "--ledger", action=_OnceAction,
+        default=DEFAULT_LEDGER_PATH,
+        help="ledger state file (default: ledger-state.json "
+             "beside ledger.py, whatever the working "
+             "directory; an explicit relative path resolves "
+             "against the working directory)")
     parser.add_argument("--now", action=_OnceAction, type=int, default=None,
                         help="override current Unix time (testing)")
     sub = parser.add_subparsers(dest="command", required=True)

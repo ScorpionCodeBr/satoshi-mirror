@@ -2425,6 +2425,25 @@
   file or network call; boolean flags stay repeatable.
   2 new Python tests (513 total), `simulate.py` exit 0.
   WP5 still blocked only on faucet coins.
+- Default-ledger anchor DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Every named
+  path was judged before its side effect, but the unnamed
+  default was cwd-relative: ``prototype/ledger-state.json``
+  opened different books from different directories
+  (reproduced: ``fund 500`` from one directory holding a
+  ``prototype/`` folder was invisible to ``status`` from
+  another, and a writing command there would have started
+  a second, divergent ledger -- a second oracle pin, a
+  second supply -- while believing it continued the
+  first; the runbook's own ``cd prototype`` build step
+  makes a drifted cwd ordinary). The default is now
+  anchored beside ``ledger.py``
+  (``DEFAULT_LEDGER_PATH``), like the oracle key path and
+  the ML-DSA binary search already were; an explicit
+  ``--ledger`` path stays exactly as named. 1 new Python
+  test (514 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

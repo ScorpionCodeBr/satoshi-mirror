@@ -6182,6 +6182,55 @@ class TestDryRunRecordsNothingGate(unittest.TestCase):
                               argv)
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_default_ledger_path_ignores_working_directory(self):
+        # The default was the relative
+        # ``prototype/ledger-state.json``: the same command
+        # opened different books from different directories
+        # (reproduced 2026-12-14: fund 500 from one directory
+        # holding a prototype/ folder was invisible to status
+        # from another, and a writing command there would
+        # have started a second, divergent ledger). The
+        # unnamed default is anchored beside ledger.py; an
+        # explicit --ledger path stays as named.
+        import contextlib
+        import io
+        anchored = os.path.join(
+            os.path.dirname(os.path.realpath(L.__file__)),
+            "ledger-state.json")
+        self.assertEqual(L.DEFAULT_LEDGER_PATH, anchored)
+        self.assertEqual(
+            L._build_parser().parse_args(["status"]).ledger,
+            anchored)
+        with tempfile.TemporaryDirectory() as tmp:
+            books = os.path.join(tmp, "books.json")
+            dirs = []
+            for name in ("a", "b"):
+                path = os.path.join(tmp, name)
+                os.makedirs(os.path.join(path, "prototype"))
+                dirs.append(path)
+            old_cwd = os.getcwd()
+            old_default = L.DEFAULT_LEDGER_PATH
+            L.DEFAULT_LEDGER_PATH = books
+            try:
+                os.chdir(dirs[0])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(L.main(["fund", "500"]), 0)
+                os.chdir(dirs[1])
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = L.main(["status"])
+            finally:
+                os.chdir(old_cwd)
+                L.DEFAULT_LEDGER_PATH = old_default
+            self.assertEqual(rc, 0)
+            self.assertIn('"insurance_fund_cents": 500',
+                          out.getvalue())
+            # Neither cwd grew its own prototype/ books.
+            for path in dirs:
+                self.assertEqual(
+                    os.listdir(os.path.join(path, "prototype")),
+                    [])
+
     def test_dry_run_missing_ledger_creates_nothing(self):
         # The broadcast dry-run promise is "sends and records
         # nothing"; against a mistyped --ledger path it
