@@ -129,15 +129,30 @@ def mint_digest(vault_id_hex, asset, minted_value_usd_cents,
 
 
 def find_binary(explicit=None):
-    """Locate mirror-mldsa: explicit, env, then cargo build outputs."""
-    if explicit:
-        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+    """Locate mirror-mldsa: explicit, env, then cargo build outputs.
+
+    A named binary is a pin, not a hint: an explicit path or a set
+    ``SATOSHI_MIRROR_MLDSA_BIN`` that is empty, missing, a directory
+    or not executable refuses by name instead of silently falling
+    through to a cargo build output the operator did not choose --
+    the fallback would verify the ML-DSA-65 authorisation with a
+    different (e.g. stale debug) binary than the one pinned. Only
+    an unset variable and no explicit path reach the build outputs.
+    """
+    if explicit is not None:
+        if isinstance(explicit, str) and os.path.isfile(explicit) \
+                and os.access(explicit, os.X_OK):
             return explicit
         raise MldsaError(f"mirror-mldsa binary not executable: {explicit}")
+    if "SATOSHI_MIRROR_MLDSA_BIN" in os.environ:
+        env = os.environ["SATOSHI_MIRROR_MLDSA_BIN"]
+        if os.path.isfile(env) and os.access(env, os.X_OK):
+            return env
+        raise MldsaError(
+            "SATOSHI_MIRROR_MLDSA_BIN is set but not an executable "
+            f"file: {env!r} -- refusing to fall back to a build "
+            "output the operator did not pin")
     candidates = []
-    env = os.environ.get("SATOSHI_MIRROR_MLDSA_BIN")
-    if env:
-        candidates.append(env)
     here = os.path.dirname(os.path.abspath(__file__))
     for profile in ("release", "debug"):
         candidates.append(os.path.join(

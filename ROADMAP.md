@@ -2388,6 +2388,24 @@
   refused invocation never touches stdin. 2 new Python
   tests (508 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- ML-DSA binary-pin gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Every CLI
+  argument was judged before its side effect, but the
+  one environment pin was not: a set
+  `SATOSHI_MIRROR_MLDSA_BIN` that was empty, missing, a
+  directory or not executable silently fell through to
+  the cargo debug build (all reproduced), so an operator
+  who pinned a specific verifier binary got ML-DSA-65
+  authorisations checked by a different binary than the
+  one named; an empty explicit path fell through the
+  same way. A named binary is now a pin, not a hint:
+  both refuse by name, only an unset variable with no
+  explicit path reaches the build outputs. Both Mirror
+  Signet wallets re-checked 0 sats (blockstream.info,
+  tip 335,170). 3 new Python tests (511 total),
+  `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

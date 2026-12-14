@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
 
@@ -103,6 +104,39 @@ class TestFailClosed(unittest.TestCase):
     def test_missing_binary_refuses(self):
         with self.assertRaises(mldsa.MldsaError):
             mldsa.find_binary("/nonexistent/mirror-mldsa")
+
+    def test_empty_explicit_binary_refuses(self):
+        # "" used to fall through to the build outputs, verifying
+        # with a binary nobody named.
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.find_binary("")
+
+    def test_env_pin_refuses_instead_of_falling_back(self):
+        # A set SATOSHI_MIRROR_MLDSA_BIN is a pin: empty, missing,
+        # a directory or a non-executable file must refuse by name,
+        # never silently verify with the cargo debug build instead.
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = os.path.join(tmp, "mirror-mldsa")
+            with open(plain, "w") as fh:
+                fh.write("not executable\n")
+            for value in ("", "/nonexistent/mirror-mldsa", tmp, plain):
+                with mock.patch.dict(
+                        os.environ,
+                        {"SATOSHI_MIRROR_MLDSA_BIN": value}):
+                    with self.assertRaises(mldsa.MldsaError) as ctx:
+                        mldsa.find_binary()
+                self.assertIn("SATOSHI_MIRROR_MLDSA_BIN",
+                              str(ctx.exception))
+
+    def test_env_pin_to_executable_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pinned = os.path.join(tmp, "mirror-mldsa")
+            with open(pinned, "w") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(pinned, 0o755)
+            with mock.patch.dict(
+                    os.environ, {"SATOSHI_MIRROR_MLDSA_BIN": pinned}):
+                self.assertEqual(mldsa.find_binary(), pinned)
 
     def test_wrong_sizes_refused_before_running(self):
         with self.assertRaises(mldsa.MldsaError):
