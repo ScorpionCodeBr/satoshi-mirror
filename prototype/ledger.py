@@ -557,6 +557,19 @@ MIN_VAULT_LOCK_SATS = 330
 # into u64, so the two implementations could disagree on the
 # lock amount itself. Mirrors terms.rs::MAX_VAULT_LOCK_SATS.
 MAX_VAULT_LOCK_SATS = 21_000_000 * SATS_PER_BTC
+# The insurance fund's ceiling, in cents: u64, the width every
+# other cent amount in the vault terms already lives in
+# (minted value and BTC price pack as u64 in the vault-id
+# preimage). Until 2026-12-14 fund_insurance had no ceiling
+# at all, so `fund 99999999999999999999999999999999999999`
+# booked a balance no liquidation gap could ever draw
+# against -- and the seeding detail it wrote ("+<cents>
+# cents") is re-parsed by the status audits with int(), so
+# a hand-edited detail with thousands of digits (or a
+# Unicode digit isdigit() accepts but int() refuses)
+# crashed status() with a ValueError instead of flagging
+# the books (both reproduced).
+MAX_INSURANCE_FUND_CENTS = 2**64 - 1
 # The ledger's own books, in cents. Every transition that moves
 # supply, fees or the insurance fund assumes these are
 # non-negative integers and that they conserve against the vault
@@ -919,6 +932,55 @@ def _require_chain_cli_args(args):
             f"0..{_signet.MAX_FEE_CAP_SATS}; a negative cap "
             "refuses everything and a cap above all the sats "
             "there will ever be caps nothing (check for "
+            "extra zeros)")
+
+
+def _insurance_seeding_cents(detail):
+    """Cents named by an INSURANCE_FUNDED log detail, or None.
+
+    The writer books exactly "+<cents> cents" with cents in
+    1..MAX_INSURANCE_FUND_CENTS (see fund_insurance), so
+    anything else is hand-edited state the audits must flag,
+    never crash on: until 2026-12-14 both audit sites fed
+    the digit run to int() behind isdigit(), which accepts
+    Unicode digits int() refuses ("\\u00b2") and says nothing
+    about Python's integer-string conversion limit, so a
+    5,000-digit detail crashed status() (reproduced).
+    ASCII digits only, at most the 20 digits a u64 needs,
+    value in range -- decided before int() ever sees it.
+    """
+    if not isinstance(detail, str) \
+            or not detail.startswith("+") \
+            or not detail.endswith(" cents"):
+        return None
+    amount = detail[1:-len(" cents")]
+    if not amount or len(amount) > 20 \
+            or any(c not in "0123456789" for c in amount):
+        return None
+    cents = int(amount)
+    if not 1 <= cents <= MAX_INSURANCE_FUND_CENTS:
+        return None
+    return cents
+
+
+def _require_fund_cli_args(args):
+    """The fund amount, judged before anything.
+
+    Like --now and the chain-evidence arguments: a refused
+    amount (zero, negative, above the u64 fund ceiling)
+    creates no <ledger>.lock beside books that may not
+    exist. fund_insurance re-judges for direct-API callers
+    and also caps the cumulative balance.
+    """
+    if getattr(args, "command", None) != "fund":
+        return
+    cents = args.cents
+    if not 1 <= cents <= MAX_INSURANCE_FUND_CENTS:
+        raise LedgerError(
+            f"fund {cents} cents is outside "
+            f"1..{MAX_INSURANCE_FUND_CENTS}; the insurance "
+            "fund is a u64 cent balance like every other "
+            "cent amount in the vault terms (check for "
             "extra zeros)")
 
 
@@ -2313,16 +2375,12 @@ class Ledger:
                             or entry.get("to") \
                             != "INSURANCE_FUNDED":
                         continue
-                    detail = entry.get("detail")
-                    amount = (detail[1:-len(" cents")]
-                              if isinstance(detail, str)
-                              and detail.startswith("+")
-                              and detail.endswith(" cents")
-                              else "")
-                    if not amount.isdigit():
+                    seeded_cents = _insurance_seeding_cents(
+                        entry.get("detail"))
+                    if seeded_cents is None:
                         mismatch.add("insurance_fund_cents")
                     else:
-                        seeded += int(amount)
+                        seeded += seeded_cents
             if self.state.get("insurance_fund_cents") != (
                     seeded + expected_insurance_fees
                     - expected_draws):
@@ -2603,14 +2661,10 @@ class Ledger:
                 to, frm = entry.get("to"), entry.get("from")
                 vid = entry.get("vault_id")
                 if to == "INSURANCE_FUNDED" and vid is None:
-                    detail = entry.get("detail")
-                    amount = (detail[1:-len(" cents")]
-                              if isinstance(detail, str)
-                              and detail.startswith("+")
-                              and detail.endswith(" cents")
-                              else "")
-                    fund = fund + int(amount) \
-                        if amount.isdigit() else None
+                    seeded_cents = _insurance_seeding_cents(
+                        entry.get("detail"))
+                    fund = fund + seeded_cents \
+                        if seeded_cents is not None else None
                 elif (frm, to) in (("LOCKED", "MINTED"),
                                    ("MINTED", "BURNED")):
                     vault = vaults.get(vid)
@@ -7446,12 +7500,29 @@ class Ledger:
         return vault
 
     def fund_insurance(self, cents, now_unix):
-        _require_int(cents, "insurance funding (cents)", 1)
+        _require_int(cents, "insurance funding (cents)", 1,
+                     MAX_INSURANCE_FUND_CENTS)
         _require_int(now_unix, "funding time", 0)
         # Seeding books onto the same fund liquidation draws
         # from: on corrupt books it used to deepen a negative
         # fund, book fractional cents, or crash on a string.
         self._require_sane_books("fund the insurance fund")
+        # Seeding alone must not take the balance outside
+        # the u64 cent domain: two maximal seedings would
+        # otherwise book a balance no u64 consumer can
+        # represent. (Fee shares can still add on top of a
+        # maximally seeded fund; that is earned income
+        # re-derived by the audits, not a seeding typo.)
+        if self.state["insurance_fund_cents"] + cents \
+                > MAX_INSURANCE_FUND_CENTS:
+            raise LedgerError(
+                f"funding {cents} cents would take the "
+                f"insurance fund to "
+                f"{self.state['insurance_fund_cents'] + cents} "
+                f"cents, above the "
+                f"{MAX_INSURANCE_FUND_CENTS}-cent u64 ceiling; "
+                "refusing to book a balance outside the cent "
+                "domain every other term lives in")
         self.state["insurance_fund_cents"] += cents
         self.state["log"].append({
             "at_unix": now_unix, "vault_id": None, "from": None,
@@ -8421,6 +8492,7 @@ def _main(argv=None, args=None):
         # even earlier, before the lock file is created.
         _require_now_unix(now)
         _require_chain_cli_args(args)
+        _require_fund_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
@@ -9037,8 +9109,10 @@ def main(argv=None):
     try:
         # Same gate, before the lock: a refused chain-evidence
         # argument creates no <ledger>.lock (see
-        # _require_chain_cli_args).
+        # _require_chain_cli_args). The fund amount is judged
+        # here too, for the same reason.
         _require_chain_cli_args(args)
+        _require_fund_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1

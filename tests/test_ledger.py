@@ -6286,5 +6286,84 @@ class TestChainCliArgsGate(unittest.TestCase):
             "--max-onchain-fee-sats")
 
 
+class TestInsuranceFundAmountGate(unittest.TestCase):
+    """The fund amount is bounded; its audit never crashes.
+
+    Until 2026-12-14 fund_insurance had no ceiling, so a
+    38-digit seeding booked a balance no liquidation gap
+    could ever draw against (reproduced), and a refused
+    amount still created <ledger>.lock. Worse, both status
+    audits re-parsed the seeding detail with int() behind
+    isdigit(): a hand-edited detail with 5,000 digits (or a
+    Unicode digit isdigit() accepts) crashed status() with
+    a ValueError instead of flagging the books (reproduced).
+    Seedings now live in the u64 cent domain every other
+    term uses, judged before the lock, and the audits flag
+    malformed details without raising.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def test_refused_fund_amounts_create_nothing(self):
+        for cents in ("0", "-5",
+                      str(L.MAX_INSURANCE_FUND_CENTS + 1),
+                      "9" * 38):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "books.json")
+                rc, err = self._run(
+                    ["--ledger", path, "fund", cents])
+                created = os.listdir(tmp)
+            self.assertEqual(rc, 1, cents)
+            self.assertIn("outside 1..", err)
+            self.assertEqual(created, [], cents)
+
+    def test_max_fund_amount_still_books(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(
+                ["--ledger", path, "fund",
+                 str(L.MAX_INSURANCE_FUND_CENTS)])
+            self.assertTrue(os.path.exists(path))
+        self.assertEqual(rc, 0, err)
+
+    def test_fund_insurance_bounds(self):
+        led = L.Ledger()
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(
+                L.MAX_INSURANCE_FUND_CENTS + 1, NOW)
+        self.assertEqual(
+            led.fund_insurance(L.MAX_INSURANCE_FUND_CENTS, NOW),
+            L.MAX_INSURANCE_FUND_CENTS)
+        # A second seeding cannot push the balance out of
+        # the u64 cent domain, and books nothing.
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(1, NOW)
+        self.assertEqual(led.state["insurance_fund_cents"],
+                         L.MAX_INSURANCE_FUND_CENTS)
+        self.assertEqual(len(led.state["log"]), 1)
+
+    def test_malformed_seeding_detail_flags_not_crashes(self):
+        for detail in ("+" + "9" * 5000 + " cents",
+                       "+\u00b2 cents",
+                       "+0 cents",
+                       "+" + str(L.MAX_INSURANCE_FUND_CENTS + 1)
+                       + " cents",
+                       "+100", "100 cents", None, 100):
+            led = L.Ledger()
+            led.fund_insurance(100, NOW)
+            led.state["log"][0]["detail"] = detail
+            st = led.status(now_unix=NOW)
+            self.assertIn("insurance_fund_cents",
+                          st["accounting_mismatch_fields"],
+                          repr(detail)[:40])
+
+
 if __name__ == "__main__":
     unittest.main()

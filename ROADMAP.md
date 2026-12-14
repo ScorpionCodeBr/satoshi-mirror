@@ -2205,6 +2205,27 @@
   caps nothing -- a typo disarming the gate). 7 new Python
   tests (481 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- Insurance-fund amount gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). `fund_insurance` was the
+  one cent amount with no ceiling: a 38-digit seeding
+  booked a balance no liquidation gap could ever draw
+  against, and a refused amount still created
+  `<ledger>.lock` (both reproduced). Worse, both status
+  audits re-parsed the seeding detail ("+<cents> cents")
+  with `int()` behind `isdigit()`, so a hand-edited detail
+  with 5,000 digits -- or a Unicode digit `isdigit()`
+  accepts but `int()` refuses -- crashed `status()` with
+  a ValueError instead of flagging the books (reproduced).
+  Seedings now live in the u64 cent domain every other
+  term uses (`MAX_INSURANCE_FUND_CENTS`, cumulative
+  balance included), the CLI judges the amount before the
+  lock like `--now`, and one shared parser
+  (`_insurance_seeding_cents`: ASCII digits, at most 20,
+  in range) makes both audits flag malformed details
+  without raising. 4 new Python tests (485 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
