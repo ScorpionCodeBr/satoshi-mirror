@@ -6705,5 +6705,67 @@ class TestFileCliArgsGate(unittest.TestCase):
             self.assertTrue(os.path.exists(path))
 
 
+class TestAcknowledgementCliArgsGate(unittest.TestCase):
+    """--unverified-offline is judged before the lock.
+
+    Until 2026-12-14 a plain lock/release without the flag
+    was refused only deep in dispatch: it still created
+    <ledger>.lock beside books that may not exist and
+    loaded the books before refusing (both reproduced).
+    The acknowledgement needs no books, so it is decided
+    first, after the amount/id gates.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def test_missing_acknowledgement_creates_nothing(self):
+        vid = "cd" * 32
+        cases = [
+            (["lock", vid, TXID, "37895", "1"], "lock-chain"),
+            (["release", vid, TXID], "release-chain"),
+        ]
+        for argv, needle in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "books.json")
+                rc, err = self._run(["--ledger", path] + argv)
+                created = os.listdir(tmp)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("--unverified-offline", err, argv)
+            self.assertIn(needle, err, argv)
+            self.assertEqual(created, [], argv)
+        # A malformed argument still names itself first.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(
+                ["--ledger", path, "lock", "not-a-vault",
+                 TXID, "37895", "1"])
+            created = os.listdir(tmp)
+        self.assertEqual(rc, 1)
+        self.assertIn("vault_id", err)
+        self.assertEqual(created, [])
+
+    def test_acknowledged_still_reaches_dispatch(self):
+        # With the flag the gate passes: an unknown vault
+        # refuses in dispatch, as before.
+        vid = "cd" * 32
+        for argv in (
+                ["lock", vid, TXID, "37895", "1",
+                 "--unverified-offline"],
+                ["release", vid, TXID,
+                 "--unverified-offline"]):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "books.json")
+                rc, err = self._run(["--ledger", path] + argv)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("unknown vault", err, argv)
+
+
 if __name__ == "__main__":
     unittest.main()

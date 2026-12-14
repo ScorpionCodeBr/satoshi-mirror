@@ -2304,6 +2304,24 @@
   gated cases; valid files still reach dispatch. 4 new Python tests
   (496 total), `simulate.py` exit 0. WP5 still blocked
   only on faucet coins.
+- Acknowledgement-argument gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Every scalar
+  and file argument was judged before the lock, but the
+  `--unverified-offline` acknowledgement was not: a plain
+  lock/release without the flag was refused only deep in
+  dispatch, still creating `<ledger>.lock` beside books
+  that may not exist and loading the books first (both
+  reproduced) -- the one invocation that must never book
+  caller-supplied numbers left a lock file behind as if
+  it had started work. The acknowledgement is now judged
+  before the lock (`_require_acknowledgement_cli_args`,
+  after the amount/hex/id gates so malformed arguments
+  still name themselves first; dispatch re-judges). A
+  missing flag creates nothing; the acknowledged path
+  still reaches dispatch. 2 new Python tests (498
+  total), `simulate.py` exit 0. WP5 still blocked only
+  on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

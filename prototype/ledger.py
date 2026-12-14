@@ -1121,6 +1121,40 @@ def _require_id_cli_args(args):
                     "are touched")
 
 
+def _require_acknowledgement_cli_args(args):
+    """The --unverified-offline acknowledgement, judged first.
+
+    The last locally decidable refusal: until 2026-12-14 a
+    plain lock/release without the flag was refused only
+    deep in dispatch, so it still created <ledger>.lock
+    beside books that may not exist and loaded the books
+    before refusing (reproduced for both commands) -- the
+    one invocation that must never book caller-supplied
+    numbers left a lock file behind as if it had started
+    work. Whether the operator acknowledged the unverified
+    path needs no books, so it is decided before the lock,
+    after the amount/hex/id gates so their refusals keep
+    naming the malformed argument first. Dispatch re-judges
+    for direct _main callers.
+    """
+    cmd = getattr(args, "command", None)
+    if cmd not in ("lock", "release") \
+            or getattr(args, "unverified_offline", False):
+        return
+    if cmd == "lock":
+        raise LedgerError(
+            "plain lock books caller-supplied numbers with no "
+            "chain check; use lock-chain for a Signet lock, or "
+            "pass --unverified-offline for an offline demo "
+            "(recorded UNVERIFIED, never WP5 evidence)")
+    raise LedgerError(
+        "plain release books a caller-supplied txid with "
+        "no chain check; use release-chain for a Signet "
+        "release, or pass --unverified-offline for an "
+        "offline demo (recorded UNVERIFIED, never WP5 "
+        "evidence)")
+
+
 # ---------------------------------------------------------------- math
 
 def _round_half_up(num, den):
@@ -8729,6 +8763,7 @@ def _main(argv=None, args=None):
         _require_positional_cli_args(args)
         _require_hex_cli_args(args)
         _require_id_cli_args(args)
+        _require_acknowledgement_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
@@ -9375,6 +9410,7 @@ def main(argv=None):
         _require_positional_cli_args(args)
         _require_hex_cli_args(args)
         _require_id_cli_args(args)
+        _require_acknowledgement_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
