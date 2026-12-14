@@ -4880,13 +4880,36 @@ class Ledger:
                     "(the previous file is untouched)") \
                     from exc
             raise
-        dir_fd = os.open(os.path.dirname(key), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        # The replace has landed: from here the new books are
+        # what load() reads, whatever the directory fsync
+        # below does. Record the landed hash first, and report
+        # a directory-fsync failure as what it is -- saved,
+        # durability unconfirmed -- never as a plain refusal.
+        # Until 2026-12-14 that failure escaped as a raw
+        # OSError traceback after the replace (reproduced with
+        # a failing directory fsync: fund 500 on disk at
+        # generation 1, command reporting a crash), and an
+        # operator who re-ran the apparently-failed command
+        # booked it twice. The generation stays bumped for
+        # the same reason: rolling it back would describe
+        # books that no longer exist.
         self._loaded_hashes[key] = \
             hashlib.sha256(data).hexdigest()
+        try:
+            dir_fd = os.open(os.path.dirname(key), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            raise LedgerError(
+                f"ledger state {path} was saved at generation "
+                f"{seq + 1}, but fsyncing its directory "
+                f"failed: {exc}; the new books are on disk -- "
+                "do not re-run the command (it would book "
+                "twice); reload and check status first, and "
+                "note a crash could still lose the rename") \
+                from exc
 
     # -- helpers
     def _vault(self, vault_id):

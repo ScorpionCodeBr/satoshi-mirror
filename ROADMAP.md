@@ -1977,6 +1977,21 @@
   `LedgerError` with the previous file untouched. 3 new
   Python tests (448 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- State save durability-report gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The directory
+  fsync after save()'s atomic replace escaped as a raw
+  OSError traceback -- the new books were already on disk
+  (reproduced with a failing directory fsync: fund 500 at
+  generation 1, the command reporting a crash), so an
+  operator re-running the apparently-failed command booked
+  it twice. Save now records the landed hash before the
+  directory fsync and reports that failure as
+  saved-but-durability-unconfirmed, generation bumped to
+  match the disk, telling the operator not to re-run and
+  to reload instead. 3 new Python tests (451 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

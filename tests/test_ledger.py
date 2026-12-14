@@ -5507,5 +5507,93 @@ class TestStateSaveTargetGate(unittest.TestCase):
                 os.path.join(tmp, "absent")))
 
 
+class TestStateSaveDurabilityReportGate(unittest.TestCase):
+    """A save that landed never reports as not saved.
+
+    The directory fsync after the atomic replace escaped as
+    a raw OSError traceback (reproduced 2026-12-14 with a
+    failing directory fsync: fund 500 on disk at generation
+    1, the command reporting a crash), so re-running the
+    apparently-failed command booked it twice. Save now
+    records the landed hash before the directory fsync and
+    reports that failure as saved-but-unconfirmed, telling
+    the operator not to re-run.
+    """
+
+    def _fail_directory_fsync(self):
+        from unittest import mock
+        real_fsync = os.fsync
+        calls = []
+
+        def flaky(fd):
+            calls.append(fd)
+            if len(calls) >= 2:  # tmp file first, directory next
+                raise OSError(5, "Input/output error")
+            return real_fsync(fd)
+
+        return mock.patch.object(os, "fsync", flaky)
+
+    def test_directory_fsync_failure_reports_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            led = L.Ledger()
+            led.state["insurance_fund_cents"] = 500
+            with self._fail_directory_fsync():
+                with self.assertRaises(L.LedgerError) as ctx:
+                    led.save(path)
+            self.assertIn("was saved", str(ctx.exception))
+            self.assertIn("do not re-run", str(ctx.exception))
+            # The books on disk are the new ones, generation
+            # bumped in memory to match -- no rollback lie.
+            reloaded = L.Ledger.load(path)
+            self.assertEqual(
+                reloaded.state["insurance_fund_cents"], 500)
+            self.assertEqual(reloaded.state["seq"], 1)
+            self.assertEqual(led.state["seq"], 1)
+            # The landed hash was recorded, so this same
+            # ledger can save again instead of refusing stale.
+            led.save(path)
+            self.assertEqual(L.Ledger.load(path).state["seq"], 2)
+
+    def test_directory_open_failure_reports_saved(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            led = L.Ledger()
+            led.state["insurance_fund_cents"] = 500
+            real_open = os.open
+
+            def no_dir_open(target, flags, *args):
+                if target == tmp:
+                    raise OSError(5, "Input/output error")
+                return real_open(target, flags, *args)
+
+            with mock.patch.object(os, "open", no_dir_open):
+                with self.assertRaises(L.LedgerError) as ctx:
+                    led.save(path)
+            self.assertIn("was saved", str(ctx.exception))
+            self.assertEqual(
+                L.Ledger.load(path).state["insurance_fund_cents"],
+                500)
+
+    def test_cli_fund_reports_saved_not_crash(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            err = io.StringIO()
+            with self._fail_directory_fsync():
+                with contextlib.redirect_stderr(err):
+                    rc = L.main(
+                        ["--ledger", path, "fund", "500"])
+            self.assertEqual(rc, 1)
+            self.assertIn("was saved", err.getvalue())
+            self.assertIn("do not re-run", err.getvalue())
+            # Booked exactly once despite the failure report.
+            self.assertEqual(
+                L.Ledger.load(path).state["insurance_fund_cents"],
+                500)
+
+
 if __name__ == "__main__":
     unittest.main()
