@@ -1669,6 +1669,33 @@ class TestApiResponseBounds(unittest.TestCase):
         # may well have been accepted.
         self.assertIn("outcome unknown", str(ctx.exception))
         self.assertLess(len(str(ctx.exception)), 500)
+        self.assertIsInstance(ctx.exception,
+                              S.SignetBroadcastUnknownError)
+
+    def test_broadcast_post_failure_is_unknown_not_refusal(self):
+        # Acceptance can precede the failure (timeout after the
+        # node took the tx), so a failed POST is a distinct
+        # unknown-outcome type carrying the txid to check --
+        # never a plain refusal an operator reads as "nothing
+        # left" before signing a different spend.
+        raw = raw_lock()
+        txid = S.validate_raw_lock_tx(
+            raw, VAULT_TAPROOT, REQUIRED)["txid"]
+
+        def timeout(request, timeout=None):
+            raise TimeoutError("timed out")
+
+        with self.assertRaises(
+                S.SignetBroadcastUnknownError) as ctx:
+            S.broadcast_lock_tx(raw, VAULT_TAPROOT, REQUIRED,
+                                opener=timeout)
+        self.assertEqual(ctx.exception.txid, txid)
+        with self.assertRaises(
+                S.SignetBroadcastUnknownError) as ctx:
+            S.broadcast_lock_tx(
+                raw, VAULT_TAPROOT, REQUIRED,
+                opener=lambda *a, **k: io.BytesIO(b"ef" * 32))
+        self.assertEqual(ctx.exception.txid, txid)
 
     def test_body_at_cap_still_reads(self):
         body = b"x" * S.MAX_BROADCAST_ECHO_BYTES

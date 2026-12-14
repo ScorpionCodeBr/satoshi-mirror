@@ -2011,6 +2011,23 @@
   3 new Python tests (454 total), `simulate.py` exit 0.
   WP5 still blocked only on faucet coins (both Signet wallets
   re-checked this run: 0 sats).
+- Unknown-outcome broadcast report gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The landed-broadcast
+  gate covered failures after an accepted POST, but a POST that
+  itself failed -- timeout, dropped connection, garbled or
+  oversized echo -- reported as a plain "refused: ... outcome
+  unknown" with no chain command and no do-not-sign warning
+  (reproduced), although acceptance can precede the failure and
+  the sats may already have moved. A failed POST is now a
+  distinct unknown-outcome error type carrying the txid
+  (`SignetBroadcastUnknownError`, preserved through the CLI
+  conversion), each broadcast branch records the attempt before
+  the POST, and the CLI reports outcome unknown with the
+  kind/txid, the *-chain command that books it, and
+  only-ever-re-broadcast-this-same-transaction. 2 new Python
+  tests (456 total), `simulate.py` exit 0. WP5 still blocked
+  only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

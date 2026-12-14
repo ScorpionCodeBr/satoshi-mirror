@@ -210,6 +210,23 @@ class SignetError(Exception):
     """Any refused lock verification. Nothing is recorded."""
 
 
+class SignetBroadcastUnknownError(SignetError):
+    """A broadcast POST failed; the tx may still have landed.
+
+    Distinct from every other SignetError because it is not a
+    refusal: acceptance can precede the failure (a timeout, a
+    dropped connection, a garbled or oversized echo, an error
+    answer from a proxy after the node accepted), so the sats
+    may already have moved. Callers key the do-not-sign-a-
+    different-spend report off this type, never off the message
+    text; ``txid`` is the locally computed txid to check.
+    """
+
+    def __init__(self, message, txid):
+        super().__init__(message)
+        self.txid = txid
+
+
 def _strict_json_loads(raw, label):
     """Parse an API payload the way evidence must be read.
 
@@ -2139,14 +2156,15 @@ def _post_broadcast(evidence, raw_hex, opener, api_base):
                 response, request.full_url,
                 MAX_BROADCAST_ECHO_BYTES).decode().strip()
     except Exception as exc:  # network / HTTP rejection
-        raise SignetError(
+        raise SignetBroadcastUnknownError(
             f"Signet broadcast failed ({exc}); outcome unknown — "
-            f"check txid {evidence['txid']} before retrying") from exc
+            f"check txid {evidence['txid']} before retrying",
+            evidence["txid"]) from exc
     if body.lower() != evidence["txid"]:
-        raise SignetError(
+        raise SignetBroadcastUnknownError(
             f"Signet API answered {body!r}, not the computed txid "
             f"{evidence['txid']}; outcome unknown — check that txid "
-            "before retrying")
+            "before retrying", evidence["txid"])
     evidence["broadcast"] = True
     evidence["source"] = "mempool.space-signet"
     return evidence

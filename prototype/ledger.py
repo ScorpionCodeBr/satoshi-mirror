@@ -736,6 +736,17 @@ class LedgerSavedDurabilityError(LedgerError):
     """
 
 
+class LedgerBroadcastUnknownError(LedgerError):
+    """A broadcast POST failed; the tx may still have landed.
+
+    Distinct from every other LedgerError because it is not a
+    refusal: the sats may already have moved, so the CLI
+    reports outcome-unknown (check the txid, book it with the
+    *-chain command, never sign a different spend) instead of
+    the plain "refused:" an operator reads as "nothing left".
+    """
+
+
 def _exact_shape_violations(record, shape):
     """Extra fields in ``record`` (and its Merkle-proof /
     raw-tx / seizure-output sub-records) beyond ``shape``.
@@ -7771,6 +7782,18 @@ def _fetch_lock_unspent_or_refuse(ledger, vault_id, action):
         raise LedgerError(str(exc))
 
 
+def _cli_signet_error(exc):
+    """Ledger-side twin of a SignetError, preserving its kind.
+
+    A failed broadcast POST is not a refusal -- the tx may have
+    landed -- so its unknown-outcome type must survive the
+    conversion for the CLI report to key off it.
+    """
+    if isinstance(exc, _signet.SignetBroadcastUnknownError):
+        return LedgerBroadcastUnknownError(str(exc))
+    return LedgerError(str(exc))
+
+
 def _main(argv=None):
     parser = argparse.ArgumentParser(
         description="Satoshi Mirror Phase 1 ledger (Signet prototype, "
@@ -7986,7 +8009,14 @@ def _main(argv=None):
     # and broadcast a second, different spend believing the first
     # never left. Each broadcast branch records what landed here
     # the moment the POST returns; any later failure reports it.
+    # The attempt itself is recorded before the POST: a POST that
+    # fails (timeout, dropped connection, garbled echo) may still
+    # have been accepted, and until 2026-12-14 that reported as
+    # a plain "refused: ... outcome unknown" with no chain
+    # command and no do-not-sign warning (reproduced), the same
+    # double-spend invitation one step earlier.
     landed_broadcast = None
+    attempted_broadcast = None
     try:
         if args.command == "propose":
             mldsa_pubkey_hex = _read_hex_cli_file(
@@ -8024,7 +8054,7 @@ def _main(argv=None):
                         args.txid, args.vault_address,
                         vault["required_lock_sats"])
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
             out = ledger.lock_verified(args.vault_id, evidence, now)
         elif args.command == "lock-broadcast":
             vault = ledger._vault(args.vault_id)
@@ -8047,6 +8077,8 @@ def _main(argv=None):
                 if args.dry_run:
                     out = checked
                 else:
+                    attempted_broadcast = (
+                        "lock", checked["txid"], "lock-chain")
                     evidence = _signet.broadcast_lock_tx(
                         raw_hex, args.vault_address,
                         vault["required_lock_sats"])
@@ -8055,7 +8087,7 @@ def _main(argv=None):
                     out = ledger.record_lock_broadcast(
                         args.vault_id, evidence, now)
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
         elif args.command == "refund-record":
             vault = ledger._vault(args.vault_id)
             ledger._require_bound_vault_address(
@@ -8073,7 +8105,7 @@ def _main(argv=None):
                     args.max_onchain_fee_sats,
                     schnorr_verifier=bip340_verify)
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
             out = ledger.record_refund(args.vault_id, evidence, now)
         elif args.command == "pin-oracle":
             out = ledger.pin_oracle(args.oracle_pubkey_hex, now)
@@ -8155,7 +8187,7 @@ def _main(argv=None):
                     evidence = _signet.fetch_release_evidence(
                         args.txid, *common)
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
             out = ledger.release_verified(args.vault_id, evidence, now)
         elif args.command == "release-broadcast":
             vault = ledger._vault(args.vault_id)
@@ -8192,6 +8224,8 @@ def _main(argv=None):
                 if args.dry_run:
                     out = checked
                 else:
+                    attempted_broadcast = (
+                        "release", checked["txid"], "release-chain")
                     evidence = _signet.broadcast_release_tx(
                         raw_hex, *common,
                         schnorr_verifier=bip340_verify)
@@ -8200,7 +8234,7 @@ def _main(argv=None):
                     out = ledger.record_release_broadcast(
                         args.vault_id, evidence, now)
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
         elif args.command == "refund-broadcast":
             vault = ledger._vault(args.vault_id)
             # Every refusal that can be decided locally happens
@@ -8238,6 +8272,8 @@ def _main(argv=None):
                         schnorr_verifier=bip340_verify)
                     ledger._require_recorded_refund_settlement(
                         vault, checked, "refund broadcast")
+                    attempted_broadcast = (
+                        "refund", checked["txid"], "refund-chain")
                     evidence = _signet.broadcast_refund_tx(
                         raw_hex, *common, now,
                         schnorr_verifier=bip340_verify)
@@ -8246,7 +8282,7 @@ def _main(argv=None):
                     out = ledger.record_refund_broadcast(
                         args.vault_id, evidence, now)
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
         elif args.command == "refund-chain":
             vault = ledger._vault(args.vault_id)
             ledger._require_bound_payout_address(
@@ -8279,7 +8315,7 @@ def _main(argv=None):
                     evidence = _signet.fetch_refund_evidence(
                         args.txid, *common)
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
             out = ledger.refund_verified(args.vault_id, evidence, now)
         elif args.command == "seizure-chain":
             vault = ledger._vault(args.vault_id)
@@ -8315,7 +8351,7 @@ def _main(argv=None):
                     evidence = _signet.fetch_seizure_evidence(
                         args.txid, *common)
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
             out = ledger.seizure_verified(args.vault_id, evidence, now)
         elif args.command == "seizure-broadcast":
             vault = ledger._vault(args.vault_id)
@@ -8340,6 +8376,8 @@ def _main(argv=None):
                 if args.dry_run:
                     out = checked
                 else:
+                    attempted_broadcast = (
+                        "seizure", checked["txid"], "seizure-chain")
                     evidence = _signet.broadcast_seizure_tx(
                         raw_hex, *common,
                         schnorr_verifier=bip340_verify)
@@ -8348,7 +8386,7 @@ def _main(argv=None):
                     out = ledger.record_seizure_broadcast(
                         args.vault_id, evidence, now)
             except _signet.SignetError as exc:
-                raise LedgerError(str(exc))
+                raise _cli_signet_error(exc)
         elif args.command == "liquidate":
             ledger._require_pinned_oracle(args.oracle_pubkey_hex,
                                           "liquidate",
@@ -8378,6 +8416,17 @@ def _main(argv=None):
                   "this ledger does not record it -- do not sign "
                   f"or broadcast a different {kind}; book this "
                   f"txid with {chain_command} once it confirms",
+                  file=sys.stderr)
+        elif isinstance(exc, LedgerBroadcastUnknownError) \
+                and attempted_broadcast is not None:
+            kind, txid, chain_command = attempted_broadcast
+            print(f"broadcast outcome unknown: the {kind} "
+                  f"transaction {txid} may have been POSTed and "
+                  f"accepted ({exc}); this ledger does not "
+                  "record it -- do not sign or broadcast a "
+                  f"different {kind}; check this txid, book it "
+                  f"with {chain_command} once it confirms, and "
+                  "only ever re-broadcast this same transaction",
                   file=sys.stderr)
         else:
             print(f"refused: {exc}", file=sys.stderr)

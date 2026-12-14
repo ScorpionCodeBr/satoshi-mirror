@@ -5634,6 +5634,11 @@ class TestLandedBroadcastReportGate(unittest.TestCase):
 
         def fake_broadcast(*a, **k):
             posts.append(True)
+            if fail == "unknown":
+                raise L._signet.SignetBroadcastUnknownError(
+                    "Signet broadcast failed (timed out); "
+                    f"outcome unknown — check txid {TXID} "
+                    "before retrying", TXID)
             return dict(evidence, broadcast=True)
 
         patches = [
@@ -5703,6 +5708,23 @@ class TestLandedBroadcastReportGate(unittest.TestCase):
         self.assertIn("do not re-run", err)
         self.assertNotIn("does not record it", err)
         self.assertEqual(booked["txid"], TXID)
+
+    def test_unknown_post_failure_never_reports_as_refusal(self):
+        # A POST that times out may have been accepted; until
+        # 2026-12-14 it reported as a plain "refused: ...
+        # outcome unknown" with no chain command and no
+        # do-not-sign warning (reproduced).
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, posts, err, booked = self._run_lock_broadcast(
+                tmp, "unknown")
+        self.assertEqual(rc, 1)
+        self.assertEqual(posts, 1)
+        self.assertIn("broadcast outcome unknown", err)
+        self.assertIn(TXID, err)
+        self.assertIn("lock-chain", err)
+        self.assertIn("do not sign", err)
+        self.assertNotIn("refused:", err)
+        self.assertIsNone(booked)
 
 
 if __name__ == "__main__":
