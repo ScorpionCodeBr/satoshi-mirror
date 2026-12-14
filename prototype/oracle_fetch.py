@@ -273,6 +273,46 @@ def _require_epoch(value, label):
     return value
 
 
+# The last ``now`` whose derived instants all stay
+# representable: the equity lookback (now - 10 days), the
+# Coinbase window (now - 900s) and the attestation expiry
+# (observed + 96h, observed at most now + the ledger's clock
+# skew) are all converted with ``datetime.fromtimestamp`` or
+# booked as Unix seconds. 253402300799 is
+# 9999-12-31T23:59:59Z, the largest representable instant.
+MAX_NOW_UNIX = 253_402_300_799 - 96 * 3_600 \
+    - _ledger.MAX_CLOCK_SKEW_SECS
+
+
+def _require_now_unix(now_unix):
+    """The fetch clock: an integer Unix time in range.
+
+    Until 2026-12-14 ``--now`` was never judged before use:
+    a huge value escaped as a ``ValueError`` traceback from
+    ``datetime.fromtimestamp`` (equity leg) or fetched live
+    venue data only to refuse on missing minutes in the far
+    future (BTC leg), a negative value fetched too -- and
+    ``main`` created the oracle key file before either
+    refusal, so a mistyped invocation minted a fresh key at
+    whatever ``--key`` path it carried, the same
+    pin-bricking hazard the ``--pubkey-only`` read gate
+    closed from the other side. The ledger's verification
+    time and the Rust signer's timestamps are unsigned, so
+    a negative ``now`` could never verify either. Judged
+    first, before the key file and before any network call.
+    """
+    if isinstance(now_unix, bool) \
+            or not isinstance(now_unix, int):
+        raise OracleError(
+            f"now {now_unix!r} is not an integer Unix time")
+    if not 0 <= now_unix <= MAX_NOW_UNIX:
+        raise OracleError(
+            f"now {now_unix} is outside 0..{MAX_NOW_UNIX}; "
+            "refusing to fetch or sign against a clock no "
+            "attestation could verify under")
+    return now_unix
+
+
 # ------------------------------------------------------- BIP 340 signing
 # Signing half of BIP 340, reusing the ledger's curve arithmetic.
 # Pinned against BIP 340 test vector 0 in tests/test_oracle_fetch.py
@@ -988,6 +1028,7 @@ def fetch_signed_attestation(asset, secret, now_unix, opener=None):
     by ``ledger.py mint`` as the self-check here claims — no
     wider gate for the producer than for the consumer.
     """
+    _require_now_unix(now_unix)
     if asset == BTCUSD_ASSET:
         observed, kraken_cents = parse_btc_ohlc_json(
             _fetch(BTC_OHLC_URL, opener), now_unix)
@@ -1069,6 +1110,10 @@ def main(argv=None):
         parser.error("asset is required unless --pubkey-only")
     now = args.now if args.now is not None else int(time.time())
     try:
+        if not args.pubkey_only:
+            # Judged before the key file: a refused fetch
+            # creates no key (see _require_now_unix).
+            _require_now_unix(now)
         secret = (load_existing_key(args.key) if args.pubkey_only
                   else load_or_create_key(args.key))
         if args.pubkey_only:

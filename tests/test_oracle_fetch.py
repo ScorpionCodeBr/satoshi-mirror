@@ -603,6 +603,56 @@ class TestPubkeyOnly(unittest.TestCase):
                 O.load_existing_key(path)
 
 
+class TestNowGate(unittest.TestCase):
+    """--now is judged before the key file and the network.
+
+    Reproduced 2026-12-14: ``mSPY --now 999999999999999``
+    escaped as a ValueError traceback from
+    ``datetime.fromtimestamp``, ``BTCUSD --now -5`` fetched
+    live venue data before refusing, and both created the
+    oracle key file (directories included) at the --key
+    path first -- a mistyped invocation minting a fresh key
+    is the pin-bricking hazard the --pubkey-only gate
+    closed from the read side.
+    """
+
+    def test_refused_now_creates_no_key(self):
+        import contextlib
+        for asset, now in (("mSPY", "999999999999999"),
+                           ("BTCUSD", "-5"),
+                           ("mAAPL", str(O.MAX_NOW_UNIX + 1))):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "oracle", "key.hex")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    rc = O.main([asset, "--now", now,
+                                 "--key", path])
+                self.assertEqual(rc, 1, (asset, now))
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("outside 0..", err.getvalue())
+                self.assertFalse(os.path.exists(path))
+                self.assertFalse(
+                    os.path.exists(os.path.dirname(path)))
+
+    def test_fetch_refuses_bad_now_before_network(self):
+        def no_network(request, timeout=None):
+            raise AssertionError("network touched")
+        for now in (-1, O.MAX_NOW_UNIX + 1, True, 1.5, "now"):
+            for asset in ("mSPY", "BTCUSD"):
+                with self.assertRaises(O.OracleError):
+                    O.fetch_signed_attestation(
+                        asset, bytes(31) + b"\x03", now,
+                        opener=no_network)
+        # The boundary itself is a legal clock: it reaches
+        # the fetch (and fails there), it is not refused
+        # as a time.
+        with self.assertRaises(AssertionError):
+            O.fetch_signed_attestation(
+                "BTCUSD", bytes(31) + b"\x03", O.MAX_NOW_UNIX,
+                opener=no_network)
+
+
 class TestVenuePrintIdentityGate(unittest.TestCase):
     """One instrument, one print per session/minute (2026-12-13).
 

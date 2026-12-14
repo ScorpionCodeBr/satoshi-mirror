@@ -2146,6 +2146,25 @@
   it by name. 2 new Python tests (469 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Oracle clock gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). `oracle_fetch.py --now`
+  was never judged before use: a huge value escaped as a
+  `ValueError` traceback from `datetime.fromtimestamp`
+  (equity leg), a negative value fetched live venue data
+  before refusing (BTC leg) -- and `main` created the
+  oracle key file, directories included, before either
+  refusal, so a mistyped invocation minted a fresh key at
+  whatever `--key` path it carried (reproduced), the same
+  pin-bricking hazard the `--pubkey-only` gate closed
+  from the read side. `now` is now judged first
+  (`_require_now_unix`: integer, 0..MAX_NOW_UNIX, the last
+  instant whose lookback/window/expiry derivations stay
+  representable), before the key file in `main` and before
+  any network call in `fetch_signed_attestation`; a
+  refused fetch creates nothing and touches no venue.
+  2 new Python tests (471 total), `simulate.py` exit 0.
+  WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
