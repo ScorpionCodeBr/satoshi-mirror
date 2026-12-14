@@ -139,6 +139,18 @@ BTC_COINBASE_URL = ("https://api.exchange.coinbase.com/products/"
                     "&start={start}&end={end}")
 BTC_TWAP_MINUTES = 5
 BTC_MAX_DISAGREEMENT_BPS = 100  # ORACLE_SPEC.md sections 2/5: 1%
+# Response-size / total-time bounds for venue fetches. The venue
+# answers are small (measured live 14 Dec 2026: Nasdaq ~0.9 KB,
+# Yahoo ~2.3 KB, Kraken OHLC ~57 KB, Coinbase candles ~21 KB), so
+# 1 MiB is generous headroom, not a tight fit. Without a cap, a
+# compromised or broken venue could stream unbounded bytes into
+# memory before any parser gate runs; and the socket timeout
+# alone is per-recv, so a slow drip (one byte just inside each
+# timeout) could hold the producer -- and therefore minting --
+# open indefinitely. The deadline bounds the whole body read.
+MAX_VENUE_RESPONSE_BYTES = 1_048_576
+FETCH_TIMEOUT_SECS = 30
+FETCH_DEADLINE_SECS = 60
 CLOSE_TZ = ZoneInfo("America/New_York")
 CLOSE_TIME = dtime(16, 0)  # official close, 4 p.m. ET auction
 EXPIRY_SECS = 96 * 3_600  # covers a long weekend; see module doc
@@ -600,11 +612,53 @@ def _resolve_opener(opener):
         request, timeout=timeout)
 
 
+def _read_bounded(response, url, _clock=time.monotonic):
+    """Read a venue body under the size cap and total deadline.
+
+    Reads at most ``MAX_VENUE_RESPONSE_BYTES + 1`` bytes, in
+    chunks, so an oversized answer is refused after buffering
+    one byte past the cap instead of the whole stream; a body
+    that takes longer than ``FETCH_DEADLINE_SECS`` in total
+    (slow drip inside the per-recv socket timeout) is refused
+    too. Nothing is parsed or signed from a refused body.
+    """
+    read_chunk = getattr(response, "read1", None)
+    if not callable(read_chunk):
+        read_chunk = response.read
+    start = _clock()
+    chunks = []
+    total = 0
+    while True:
+        if _clock() - start > FETCH_DEADLINE_SECS:
+            raise OracleError(
+                f"venue answer from {url} took longer than "
+                f"{FETCH_DEADLINE_SECS}s to arrive; refusing to "
+                f"attest a slow-dripped print")
+        chunk = read_chunk(
+            min(65_536, MAX_VENUE_RESPONSE_BYTES + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_VENUE_RESPONSE_BYTES:
+            raise OracleError(
+                f"venue answer from {url} exceeds "
+                f"{MAX_VENUE_RESPONSE_BYTES} bytes; refusing to "
+                f"buffer or attest an unbounded response")
+        chunks.append(chunk)
+    if _clock() - start > FETCH_DEADLINE_SECS:
+        raise OracleError(
+            f"venue answer from {url} took longer than "
+            f"{FETCH_DEADLINE_SECS}s to arrive; refusing to "
+            f"attest a slow-dripped print")
+    return b"".join(chunks)
+
+
 def _fetch(url, opener):
     request = urllib.request.Request(
         url, headers={"User-Agent": "satoshi-mirror-oracle/0.1",
                       "Accept": "application/json"})
-    with _resolve_opener(opener)(request, timeout=30) as response:
+    with _resolve_opener(opener)(
+            request, timeout=FETCH_TIMEOUT_SECS) as response:
         # Real urllib responses expose geturl(); offline fixtures
         # (BytesIO) do not and are the caller's own test seam. A
         # final URL other than the requested venue URL means a
@@ -616,7 +670,14 @@ def _fetch(url, opener):
                 f"venue request to {request.full_url} was "
                 f"redirected to {geturl()}; refusing to attest "
                 f"an answer from any other endpoint")
-        return response.read().decode("utf-8", "replace")
+        body = _read_bounded(response, request.full_url)
+        try:
+            return body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise OracleError(
+                f"venue answer from {request.full_url} is not "
+                f"valid UTF-8 ({exc}); refusing to attest it"
+            ) from exc
 
 
 def parse_btc_ohlc_json(text, now_unix):

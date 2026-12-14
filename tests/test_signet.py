@@ -1609,3 +1609,58 @@ class TestRawContentBinding(unittest.TestCase):
             "contents_verified": True}
         self.assertEqual(
             led.status()["unproven_chain_evidence_vaults"], [])
+
+
+class TestApiResponseBounds(unittest.TestCase):
+    """API bodies are size- and time-bounded before evidence.
+
+    Every evidence gate ran after ``response.read()`` buffered
+    the whole stream, so a compromised/broken API could exhaust
+    memory with an unbounded body, the per-recv socket timeout
+    let a slow drip hold a mint/burn/liquidate recheck open
+    indefinitely, and the broadcast echo (one 64-hex txid) was
+    read unbounded and quoted whole in the refusal (all
+    reproduced with a 5 MiB fixture body). Same gate as
+    oracle_fetch.py; the 8 MiB evidence cap covers any
+    standard-size transaction JSON/raw hex with headroom.
+    """
+
+    def test_oversized_evidence_answer_refused(self):
+        big = b"x" * (S.MAX_API_RESPONSE_BYTES + 1)
+        with self.assertRaises(S.SignetError):
+            S.fetch_lock_unspent_evidence(
+                TXID, 1,
+                opener=lambda req, timeout=None: io.BytesIO(big))
+
+    def test_slow_drip_refused_by_total_deadline(self):
+        now = [0.0]
+
+        class Drip:
+            def read1(self, size=-1):
+                now[0] += S.FETCH_DEADLINE_SECS / 2 + 1
+                return b"x"
+
+        with self.assertRaises(S.SignetError):
+            S._read_bounded(Drip(), "https://api.example/",
+                            S.MAX_API_RESPONSE_BYTES,
+                            _clock=lambda: now[0])
+
+    def test_oversized_broadcast_echo_refused_outcome_unknown(self):
+        raw = raw_lock()
+        big = b"x" * (S.MAX_BROADCAST_ECHO_BYTES + 1)
+        with self.assertRaises(S.SignetError) as ctx:
+            S.broadcast_lock_tx(
+                raw, VAULT_TAPROOT, REQUIRED,
+                opener=lambda req, timeout=None: io.BytesIO(big))
+        # The refusal names the bound, not the unbounded body,
+        # and keeps the check-before-retrying warning: the tx
+        # may well have been accepted.
+        self.assertIn("outcome unknown", str(ctx.exception))
+        self.assertLess(len(str(ctx.exception)), 500)
+
+    def test_body_at_cap_still_reads(self):
+        body = b"x" * S.MAX_BROADCAST_ECHO_BYTES
+        self.assertEqual(
+            S._read_bounded(io.BytesIO(body), "https://a.example/",
+                            S.MAX_BROADCAST_ECHO_BYTES),
+            body)

@@ -1778,6 +1778,26 @@
   round refuses with ``OracleError`` and nothing is attested.
   3 new Python tests (411 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- Response-bounds gate DONE 2026-12-14 (Mirror loop, auto-upload
+  regime): premise check on the WP5 bottleneck (width frozen,
+  no new asset). Every venue/API content gate ran *after*
+  ``response.read()`` buffered the whole stream, so a
+  compromised or broken endpoint could exhaust memory with an
+  unbounded body before any parser saw it, the per-recv socket
+  timeout let a slow drip hold the oracle producer (and the
+  mint/burn/liquidate lock-unspent recheck) open indefinitely,
+  and the broadcast echo -- one 64-hex txid -- was read
+  unbounded and quoted whole in the refusal (all reproduced
+  with a 5 MiB fixture body returned intact by both fetchers).
+  Bodies are now read in chunks under a size cap and a total
+  deadline: venue answers 1 MiB / 60 s (live answers measured
+  14 Dec 2026 all under 60 KB), Signet evidence 8 MiB / 40 s
+  (any standard-size transaction JSON/raw hex with headroom),
+  broadcast echo 4 KiB; oversized or slow-dripped answers
+  refuse with nothing attested or recorded, and invalid UTF-8
+  from a venue refuses instead of being replacement-decoded
+  into a parseable print. 8 new Python tests (419 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -170,9 +170,24 @@ or broadcast to mainnet, plain HTTP, or another host either.
 
 import hashlib
 import json
+import time
 import urllib.request
 
 SIGNET_API_BASE = "https://mempool.space/signet/api"
+# Response-size / total-time bounds for API reads. Evidence
+# answers are small (tip height, outspend, Merkle proof, header)
+# except a transaction JSON / raw hex, whose size follows the
+# funding wallet's input count; 8 MiB covers any standard-size
+# transaction with wide headroom. Without a cap, a compromised
+# or broken API could stream unbounded bytes into memory before
+# any evidence gate runs, and the per-recv socket timeout alone
+# lets a slow drip hold a mint/burn/liquidate recheck open
+# indefinitely. The broadcast echo is one 64-hex txid, so its
+# cap is far tighter. Same gate as oracle_fetch.py.
+MAX_API_RESPONSE_BYTES = 8_388_608
+MAX_BROADCAST_ECHO_BYTES = 4_096
+FETCH_TIMEOUT_SECS = 20
+FETCH_DEADLINE_SECS = 40
 VAULT_SCRIPT_TYPES = ("v1_p2tr", "v0_p2wsh")
 #: Smallest locktime read as a Unix timestamp (BIP 65), mirrored
 #: from release.rs MIN_TIMESTAMP_LOCKTIME.
@@ -754,12 +769,54 @@ def _check_response_url(request, response):
             "any other endpoint")
 
 
+def _read_bounded(response, url, limit, _clock=time.monotonic):
+    """Read an API body under a size cap and total deadline.
+
+    Reads at most ``limit + 1`` bytes, in chunks, so an oversized
+    answer is refused after buffering one byte past the cap
+    instead of the whole stream; a body that takes longer than
+    ``FETCH_DEADLINE_SECS`` in total (slow drip inside the
+    per-recv socket timeout) is refused too. No evidence is
+    recorded from a refused body.
+    """
+    read_chunk = getattr(response, "read1", None)
+    if not callable(read_chunk):
+        read_chunk = response.read
+    start = _clock()
+    chunks = []
+    total = 0
+    while True:
+        if _clock() - start > FETCH_DEADLINE_SECS:
+            raise SignetError(
+                f"Signet API answer from {url} took longer than "
+                f"{FETCH_DEADLINE_SECS}s to arrive; refusing "
+                f"slow-dripped evidence")
+        chunk = read_chunk(min(65_536, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise SignetError(
+                f"Signet API answer from {url} exceeds {limit} "
+                f"bytes; refusing to buffer or record an "
+                f"unbounded response")
+        chunks.append(chunk)
+    if _clock() - start > FETCH_DEADLINE_SECS:
+        raise SignetError(
+            f"Signet API answer from {url} took longer than "
+            f"{FETCH_DEADLINE_SECS}s to arrive; refusing "
+            f"slow-dripped evidence")
+    return b"".join(chunks)
+
+
 def _fetch(url, opener):
     request = urllib.request.Request(
         url, headers={"User-Agent": "satoshi-mirror-prototype"})
-    with _resolve_opener(opener)(request, timeout=20) as response:
+    with _resolve_opener(opener)(
+            request, timeout=FETCH_TIMEOUT_SECS) as response:
         _check_response_url(request, response)
-        return response.read()
+        return _read_bounded(response, request.full_url,
+                             MAX_API_RESPONSE_BYTES)
 
 
 def _dsha256(data):
@@ -2067,9 +2124,12 @@ def _post_broadcast(evidence, raw_hex, opener, api_base):
                  "Content-Type": "text/plain"},
         method="POST")
     try:
-        with _resolve_opener(opener)(request, timeout=20) as response:
+        with _resolve_opener(opener)(
+                request, timeout=FETCH_TIMEOUT_SECS) as response:
             _check_response_url(request, response)
-            body = response.read().decode().strip()
+            body = _read_bounded(
+                response, request.full_url,
+                MAX_BROADCAST_ECHO_BYTES).decode().strip()
     except Exception as exc:  # network / HTTP rejection
         raise SignetError(
             f"Signet broadcast failed ({exc}); outcome unknown — "

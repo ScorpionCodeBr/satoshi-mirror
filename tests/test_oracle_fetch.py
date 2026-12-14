@@ -432,6 +432,55 @@ class TestVenueRedirectGate(unittest.TestCase):
         self.assertIsNotNone(O._resolve_opener(None))
 
 
+class TestVenueResponseBounds(unittest.TestCase):
+    """Venue bodies are size- and time-bounded before parsing.
+
+    Every content gate ran after ``response.read()`` buffered the
+    whole stream, so a compromised/broken venue could exhaust
+    memory with an unbounded body, and the per-recv socket
+    timeout let a slow drip hold the producer open indefinitely
+    (both reproduced with a 5 MiB fixture body). Live answers
+    measured 14 Dec 2026 are all under 60 KB; the 1 MiB cap is
+    headroom, not a fit.
+    """
+
+    def test_oversized_venue_answer_refused_both_legs(self):
+        big = b"x" * (O.MAX_VENUE_RESPONSE_BYTES + 1)
+        with self.assertRaises(O.OracleError):
+            O.fetch_signed_attestation(
+                "mSPY", SECRET, NOW,
+                opener=lambda req, timeout=None: io.BytesIO(big))
+        with self.assertRaises(O.OracleError):
+            O.fetch_signed_attestation(
+                "BTCUSD", SECRET, BTC_NOW,
+                opener=lambda req, timeout=None: io.BytesIO(big))
+
+    def test_slow_drip_refused_by_total_deadline(self):
+        now = [0.0]
+
+        class Drip:
+            def read1(self, size=-1):
+                now[0] += O.FETCH_DEADLINE_SECS / 2 + 1
+                return b"x"
+
+        with self.assertRaises(O.OracleError):
+            O._read_bounded(Drip(), "https://venue.example/",
+                            _clock=lambda: now[0])
+
+    def test_invalid_utf8_refused_not_replaced(self):
+        with self.assertRaises(O.OracleError):
+            O.fetch_signed_attestation(
+                "mSPY", SECRET, NOW,
+                opener=lambda req, timeout=None: io.BytesIO(
+                    b'{"data": "\xff"}'))
+
+    def test_body_at_cap_still_reads(self):
+        body = b"x" * O.MAX_VENUE_RESPONSE_BYTES
+        self.assertEqual(
+            O._read_bounded(io.BytesIO(body), "https://v.example/"),
+            body)
+
+
 class TestKeyFile(unittest.TestCase):
     def test_create_0600_and_reload(self):
         with tempfile.TemporaryDirectory() as tmp:
