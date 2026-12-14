@@ -2463,6 +2463,23 @@
   before any lock, key file or network call. 3 new Python
   tests (517 total), ``simulate.py`` exit 0. WP5 still
   blocked only on faucet coins.
+- Digest-CLI canonical-integer gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The
+  canonical-integer gate covered the ledger and oracle CLIs,
+  but the third Python entry point -- the ML-DSA digest CLI
+  the runbook signs from -- still called ``int()`` directly:
+  ``burn-digest <id> 1_000``, ``+1000``, ``01000`` and
+  Arabic-Indic digits all printed a digest silently (all
+  reproduced), so the amount a reviewer reads in the
+  transcript could be spelled differently from the value
+  actually signed. It now shares the one canonical spelling
+  (``_canonical_cli_int`` in ``mldsa.py``, duplicated because
+  the ledger imports that module; canonical negatives still
+  reach the domain gate and refuse by name), and a refused
+  spelling prints no digest. 3 new Python tests (520 total),
+  ``simulate.py`` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

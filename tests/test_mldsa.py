@@ -316,5 +316,70 @@ class TestRustBinaryIntegration(unittest.TestCase):
             pubkey, "ff" * 3309, mldsa.burn_digest(VAULT_ID, RELEASE_SATS)))
 
 
+class TestDigestCliCanonicalIntGate(unittest.TestCase):
+    """Digest-CLI integers have one canonical decimal spelling.
+
+    The ledger and oracle CLIs refuse non-canonical spellings at
+    parse time, but this CLI still called ``int()`` directly:
+    ``burn-digest <id> 1_000``, ``+1000``, ``01000`` and
+    Arabic-Indic digits all printed a digest silently
+    (reproduced 2026-12-14) -- the value a reviewer reads in
+    the transcript is then spelled differently from the value
+    actually signed. A refused spelling now prints no digest;
+    canonical values behave exactly as before.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = mldsa.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_noncanonical_burn_spellings_print_no_digest(self):
+        for text in ("1_000", "+1000", "01000", "-0",
+                     "١٠٠٠", " 1000", "1000 ", "1" * 5000):
+            rc, out, err = self._run(
+                ["burn-digest", VAULT_ID, text])
+            self.assertEqual(rc, 2, text)
+            self.assertEqual(out, "", text)
+            self.assertIn("canonical decimal integer", err, text)
+
+    def test_noncanonical_mint_spellings_print_no_digest(self):
+        terms = ["1000", "18000", "4750000", "37895", "1766000000"]
+        for i in range(len(terms)):
+            bad = list(terms)
+            bad[i] = "+" + bad[i]
+            rc, out, err = self._run(
+                ["mint-digest", VAULT_ID, "mSPY"] + bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertEqual(out, "", bad)
+            self.assertIn("canonical decimal integer", err, bad)
+
+    def test_canonical_values_unchanged(self):
+        rc, out, _ = self._run(
+            ["burn-digest", VAULT_ID, str(RELEASE_SATS)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            out.strip(),
+            mldsa.burn_digest(VAULT_ID, RELEASE_SATS).hex())
+        rc, out, _ = self._run(
+            ["mint-digest", VAULT_ID, "mSPY", "1000", "18000",
+             "4750000", "37895", "1766000000"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            out.strip(),
+            mldsa.mint_digest(VAULT_ID, "mSPY", 1_000, 18_000,
+                              4_750_000, 37_895, 1_766_000_000).hex())
+        # A canonical negative reaches the domain gate, which
+        # refuses it by name (not as a spelling error).
+        rc, out, err = self._run(["burn-digest", VAULT_ID, "-5"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertNotIn("canonical", err)
+
+
 if __name__ == "__main__":
     unittest.main()

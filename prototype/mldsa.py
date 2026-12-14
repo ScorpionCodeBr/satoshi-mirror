@@ -369,6 +369,35 @@ def sign(seed_hex, message, binary=None):
                        "signature")
 
 
+def _canonical_cli_int(text):
+    """One canonical decimal spelling for a digest-CLI integer.
+
+    The same rule ``ledger._canonical_int`` applies to the ledger
+    and oracle CLIs (duplicated here because the ledger imports
+    this module, not the other way round): this CLI was the one
+    Python entry point still calling ``int()`` directly, so
+    ``burn-digest <id> 1_000``, ``+1000``, ``01000`` and
+    Arabic-Indic digits all printed a digest silently
+    (reproduced 2026-12-14) -- the amount in the command line
+    and the runbook transcript then disagree in spelling with
+    the value actually signed, and a composed command line can
+    carry a value a reviewer reads as a different (or no)
+    number. ASCII digits, an optional leading ``-`` (the domain
+    gates in ``_uint`` still refuse negatives by name), no
+    leading zeros.
+    """
+    digits = text[1:] if text.startswith("-") else text
+    if (not digits or len(digits) > 4300
+            or any(c not in "0123456789" for c in digits)
+            or (len(digits) > 1 and digits[0] == "0")
+            or text == "-0"):
+        raise ValueError(
+            f"{text!r} is not a canonical decimal integer "
+            "(ASCII digits, optional leading '-', no leading "
+            "zeros, no underscores or '+' sign)")
+    return int(text)
+
+
 def main(argv=None):
     """Operator CLI: the values no other command exposes.
 
@@ -386,12 +415,13 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         if len(args) == 3 and args[0] == "burn-digest":
-            print(burn_digest(args[1], int(args[2])).hex())
+            print(burn_digest(
+                args[1], _canonical_cli_int(args[2])).hex())
             return 0
         if len(args) == 8 and args[0] == "mint-digest":
-            print(mint_digest(args[1], args[2], int(args[3]),
-                              int(args[4]), int(args[5]), int(args[6]),
-                              int(args[7])).hex())
+            print(mint_digest(
+                args[1], args[2],
+                *[_canonical_cli_int(arg) for arg in args[3:]]).hex())
             return 0
     except (MldsaError, ValueError) as exc:
         print(f"mldsa: {exc}", file=sys.stderr)
