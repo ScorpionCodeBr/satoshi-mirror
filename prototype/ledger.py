@@ -1155,6 +1155,51 @@ def _require_acknowledgement_cli_args(args):
         "evidence)")
 
 
+def _require_ledger_path_shape(path):
+    """The --ledger path's shape, judged before the lock.
+
+    Every argument was judged before the lock, but the path
+    itself was not: a directory, FIFO, symlink or hard-linked
+    state file was refused only by load(), after main() had
+    already created ``<ledger>.lock`` beside it (all
+    reproduced 2026-12-14, status and fund alike) -- a
+    read-only status against a mistyped directory left a
+    lock file behind as if it had started work, the exact
+    side effect the missing-books gate exists to prevent.
+    The shape is decidable with one lstat, so it is decided
+    first, with load()'s own messages; load() re-judges
+    under the lock, so a path swapped in after this check
+    still refuses there. A missing path passes: a writing
+    command starts fresh books, and read-only commands
+    already refused it by name above.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise LedgerError(
+            f"cannot read ledger state {path}: {exc}")
+    if stat.S_ISLNK(st.st_mode):
+        raise LedgerError(
+            f"ledger state {path} is a symlink; "
+            "refusing to read the books through it "
+            "(save() would replace the link, not its "
+            "target, and the two copies would diverge "
+            "-- name the real state file)")
+    if not stat.S_ISREG(st.st_mode):
+        raise LedgerError(
+            f"ledger state {path} is not a regular file; "
+            "refusing to read the books from it")
+    if st.st_nlink > 1:
+        raise LedgerError(
+            f"ledger state {path} has {st.st_nlink} hard "
+            "links; refusing to read books another name "
+            "also names (save() would replace this name and "
+            "strand the other on stale books -- remove the "
+            "extra link, or copy the file for a backup)")
+
+
 # ---------------------------------------------------------------- math
 
 def _round_half_up(num, den):
@@ -9420,8 +9465,8 @@ def main(argv=None):
         # A read/rehearsal against books that do not exist
         # refuses before the lock file is created, creating
         # nothing at all. lexists, not exists: a dangling
-        # symlink or FIFO at the path is present and must
-        # reach the load gates that refuse it by name. A
+        # symlink or FIFO at the path is present and is
+        # refused by name by the path-shape gate below. A
         # writer creating the books between this check and
         # the lock only makes the refusal spurious -- the
         # operator re-runs; no state is touched either way.
@@ -9444,6 +9489,11 @@ def main(argv=None):
         # dispatch's books-first precedence stands.
         if read_only or not os.path.lexists(args.ledger):
             _read_cli_file_args(args)
+        # The path's own shape before the lock, after the
+        # argument files so a read-only rehearsal's refused
+        # file keeps naming itself first (see
+        # _require_ledger_path_shape).
+        _require_ledger_path_shape(args.ledger)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1

@@ -6767,5 +6767,67 @@ class TestAcknowledgementCliArgsGate(unittest.TestCase):
             self.assertIn("unknown vault", err, argv)
 
 
+class TestLedgerPathShapeGate(unittest.TestCase):
+    """The --ledger path's shape is judged before the lock.
+
+    Until 2026-12-14 every argument was judged before the
+    lock, but the path itself was not: a directory, FIFO,
+    symlink or hard-linked state file was refused only by
+    load(), after main() had created <ledger>.lock beside
+    it (all reproduced, status and fund alike) -- a
+    read-only status against a mistyped directory left a
+    lock file behind as if it had started work.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def test_unusable_path_creates_no_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.path.join(tmp, "dir")
+            os.mkdir(directory)
+            fifo = os.path.join(tmp, "fifo")
+            os.mkfifo(fifo)
+            target = os.path.join(tmp, "real.json")
+            with open(target, "w") as fh:
+                fh.write("{}")
+            link = os.path.join(tmp, "link.json")
+            os.symlink(target, link)
+            hard = os.path.join(tmp, "hard.json")
+            os.link(target, hard)
+            cases = [
+                (directory, "not a regular file"),
+                (fifo, "not a regular file"),
+                (link, "is a symlink"),
+                (hard, "hard links"),
+            ]
+            for path, needle in cases:
+                for argv in (["status"], ["fund", "500"]):
+                    rc, err = self._run(
+                        ["--ledger", path] + argv)
+                    self.assertEqual(rc, 1, (path, argv))
+                    self.assertIn(needle, err, (path, argv))
+                    self.assertFalse(
+                        os.path.lexists(path + ".lock"),
+                        (path, argv))
+
+    def test_regular_and_missing_paths_unchanged(self):
+        # A regular state file still books and reads; a
+        # missing path still starts fresh books on a
+        # writing command.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, _ = self._run(["--ledger", path, "fund", "500"])
+            self.assertEqual(rc, 0)
+            rc, _ = self._run(["--ledger", path, "status"])
+            self.assertEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2352,6 +2352,27 @@
   the plain runs are unchanged. 4 new Python tests
   (504 total), `simulate.py` exit 0. WP5 still blocked
   only on faucet coins.
+- Ledger path-shape gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Every CLI
+  argument was judged before the lock, but the
+  `--ledger` path itself was not: a directory, FIFO,
+  symlink or hard-linked state file was refused only by
+  load(), after `main()` had already created
+  `<ledger>.lock` beside it (all reproduced, `status`
+  and `fund` alike) -- a read-only status against a
+  mistyped directory left a lock file behind as if it
+  had started work. The shape is now judged by one
+  `lstat` before the lock (`_require_ledger_path_shape`,
+  after the argument files so a rehearsal's refused
+  file still names itself first), with load()'s own
+  messages; load() re-judges under the lock. A refused
+  path creates nothing; regular and missing paths are
+  unchanged. Both Mirror Signet wallets re-checked
+  0 sats (blockstream.info, tip 335,169;
+  mempool.space timed out). 2 new Python tests
+  (506 total), `simulate.py` exit 0. WP5 still blocked
+  only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
