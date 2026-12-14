@@ -595,9 +595,15 @@ VAULT_RECORD_FIELDS = frozenset({
 # the eight fields below), a "beneficiary" inside the liquidation
 # record, a replay mark for an asset that does not exist -- still
 # passed every audit and status() clean and booked further
-# transitions (reproduced 2026-12-13). Chain evidence and
-# broadcast records keep their signet.py-defined shapes for now;
-# their nested exact-shape slice is still open.
+# transitions (reproduced 2026-12-13). The same held for the
+# signet.py-defined chain evidence and broadcast records --
+# a "private_key" inside the stored lock evidence, a "memo"
+# inside its Merkle proof, a "seed" inside its raw-tx binding
+# and a "beneficiary" inside the recorded refund all booked
+# clean and funded over (reproduced 2026-12-13) -- so those
+# shapes are pinned here too, exactly as signet.py writes
+# them, Merkle-proof/raw-tx sub-records and seizure output
+# entries included.
 ATTESTATION_FIELDS = frozenset({
     "asset", "price_usd_cents", "confidence_bps", "kind",
     "window_secs", "source", "observed_at_unix",
@@ -617,6 +623,61 @@ LIQUIDATION_RECORD_FIELDS = frozenset({
     "collateral_sats_unsettled", "lock_unspent_evidence",
     "oracle_pubkey", "btc_attestation", "asset_attestation",
 })
+MERKLE_PROOF_FIELDS = frozenset({
+    "txid", "block_height", "block_hash", "merkle_root", "pos",
+    "branch_length", "proof_verified",
+})
+RAW_TX_BINDING_FIELDS = frozenset({
+    "txid", "size_bytes", "sha256", "contents_verified",
+})
+SEIZURE_OUTPUT_FIELDS = frozenset({"address", "sats"})
+# Chain evidence: signet.verify_*_tx plus the raw-tx binding
+# and Merkle proof the fetch path attaches.
+LOCK_EVIDENCE_FIELDS = frozenset({
+    "txid", "vault_address", "vout_index", "locked_sats",
+    "script_type", "block_height", "block_hash",
+    "confirmations", "source", "raw_tx", "merkle_proof",
+})
+RELEASE_EVIDENCE_FIELDS = frozenset({
+    "txid", "lock_txid", "lock_vout_index", "vault_address",
+    "user_address", "locked_sats", "expected_release_sats",
+    "paid_sats", "redeem_fee_sats", "onchain_fee_sats",
+    "miner_fee_sats", "block_height", "block_hash",
+    "confirmations", "source", "raw_tx", "merkle_proof",
+})
+REFUND_SETTLEMENT_EVIDENCE_FIELDS = RELEASE_EVIDENCE_FIELDS | {
+    "kind", "locktime_unix",
+}
+SEIZURE_EVIDENCE_FIELDS = frozenset({
+    "kind", "txid", "lock_txid", "lock_vout_index",
+    "vault_address", "locked_sats", "outputs", "seized_sats",
+    "miner_fee_sats", "onchain_fee_sats", "block_height",
+    "block_hash", "confirmations", "source", "raw_tx",
+    "merkle_proof",
+})
+# Raw-tx records: signet.validate_raw_*_tx (the recorded
+# refund and every broadcast record; broadcast flips
+# "broadcast"/"source" values, never the shape).
+LOCK_BROADCAST_FIELDS = frozenset({
+    "txid", "vault_address", "vout_index", "locked_sats",
+    "required_sats", "input_count", "output_count",
+    "total_output_sats", "change_sats", "vsize",
+    "rbf_signaling", "locktime", "signatures_verified",
+    "broadcast", "source",
+})
+VAULT_SPEND_RAW_FIELDS = frozenset({
+    "kind", "locktime_unix", "txid", "lock_txid",
+    "lock_vout_index", "vault_address", "user_address",
+    "locked_sats", "expected_release_sats", "paid_sats",
+    "redeem_fee_sats", "onchain_fee_sats", "miner_fee_sats",
+    "vsize", "signature_verified", "broadcast", "source",
+})
+SEIZURE_BROADCAST_FIELDS = frozenset({
+    "kind", "txid", "lock_txid", "lock_vout_index",
+    "vault_address", "locked_sats", "outputs", "seized_sats",
+    "miner_fee_sats", "onchain_fee_sats", "vsize",
+    "signature_verified", "broadcast", "source",
+})
 # Vault fields holding a nested record of a shape above.
 NESTED_RECORD_FIELDS = {
     "mint_attestation": ATTESTATION_FIELDS,
@@ -626,6 +687,16 @@ NESTED_RECORD_FIELDS = {
     "mint_lock_unspent_evidence": LOCK_UNSPENT_EVIDENCE_FIELDS,
     "burn_lock_unspent_evidence": LOCK_UNSPENT_EVIDENCE_FIELDS,
     "liquidation": LIQUIDATION_RECORD_FIELDS,
+    "lock_evidence": LOCK_EVIDENCE_FIELDS,
+    "lock_broadcast": LOCK_BROADCAST_FIELDS,
+    "refund_evidence": VAULT_SPEND_RAW_FIELDS,
+    "refund_broadcast": VAULT_SPEND_RAW_FIELDS,
+    "refund_settlement_evidence":
+        REFUND_SETTLEMENT_EVIDENCE_FIELDS,
+    "release_evidence": RELEASE_EVIDENCE_FIELDS,
+    "release_broadcast": VAULT_SPEND_RAW_FIELDS,
+    "seizure_evidence": SEIZURE_EVIDENCE_FIELDS,
+    "seizure_broadcast": SEIZURE_BROADCAST_FIELDS,
 }
 
 STATES = ("PROPOSED", "LOCKED", "MINTED", "BURNED", "RELEASED",
@@ -650,6 +721,49 @@ LEGAL_TRANSITIONS = {
 
 class LedgerError(Exception):
     """Any refused transition or invalid input. State is unchanged."""
+
+
+def _exact_shape_violations(record, shape):
+    """Extra fields in ``record`` (and its Merkle-proof /
+    raw-tx / seizure-output sub-records) beyond ``shape``.
+
+    Missing fields are not violations: legacy records predate
+    later fields and the other audits judge what is claimed.
+    A non-dict record violates by being unshaped at all.
+    """
+    if not isinstance(record, dict):
+        return ["<not a record>"]
+    extra = sorted(set(record) - shape)
+    for field, sub_shape in (
+            ("merkle_proof", MERKLE_PROOF_FIELDS),
+            ("raw_tx", RAW_TX_BINDING_FIELDS)):
+        sub = record.get(field)
+        if isinstance(sub, dict):
+            extra += [f"{field}.{name}"
+                      for name in sorted(set(sub) - sub_shape)]
+    outputs = record.get("outputs")
+    if isinstance(outputs, list):
+        for entry in outputs:
+            if isinstance(entry, dict):
+                extra += [f"outputs.{name}" for name in
+                          sorted(set(entry)
+                                 - SEIZURE_OUTPUT_FIELDS)]
+    return extra
+
+
+def _require_exact_shape(evidence, shape, label):
+    """Refuse evidence carrying a field its writer never
+    writes, before it is stored on the vault: the audits
+    re-derive only the fields they know, so an extra field
+    would ride inside the WP5 evidence record unaudited --
+    a secret pasted there included (see NESTED_RECORD_FIELDS).
+    """
+    extra = _exact_shape_violations(evidence, shape)
+    if extra:
+        raise LedgerError(
+            f"{label} carries field(s) {extra} no writer of "
+            "this record writes; refusing to book unaudited "
+            "content as chain evidence")
 
 
 def _require_int(value, label, minimum=None, maximum=None):
@@ -3984,8 +4098,15 @@ class Ledger:
         attestation case is the sharp one: the oracle signature
         binds only the eight canonical fields, so the extra
         field was unsigned content stored as attested evidence.
-        Honest limit: chain evidence and broadcast records keep
-        their signet.py-defined nested shapes for now.
+        The signet.py-defined chain evidence and broadcast
+        records are held to their writer shapes the same way,
+        Merkle-proof/raw-tx sub-records and seizure output
+        entries included: a "private_key" in the lock
+        evidence, a "memo" in its Merkle proof, a "seed" in
+        its raw-tx binding and a "beneficiary" in the
+        recorded refund all booked clean while this gate
+        stopped at the records this module defines
+        (reproduced 2026-12-13).
         """
         mismatches = set()
         if not set(self.state) <= STATE_FIELDS:
@@ -4005,7 +4126,8 @@ class Ledger:
                 for field, shape in NESTED_RECORD_FIELDS.items():
                     record = vault.get(field)
                     if isinstance(record, dict) and \
-                            not set(record) <= shape:
+                            _exact_shape_violations(record,
+                                                    shape):
                         mismatches.add(str(vid))
                 liquidation = vault.get("liquidation")
                 if isinstance(liquidation, dict):
@@ -5246,6 +5368,8 @@ class Ledger:
         would hide it.
         """
         _require_int(now_unix, "refund record time", 0)
+        _require_exact_shape(
+            evidence, VAULT_SPEND_RAW_FIELDS, "refund evidence")
         vault = self._vault(vault_id)
         self._require_refund_record(vault, "record a refund")
         if vault["state"] not in ("PROPOSED", "LOCKED", "MINTED"):
@@ -5398,6 +5522,8 @@ class Ledger:
         vault. The full evidence is recorded on the vault.
         """
         _require_int(now_unix, "lock time", 0)
+        _require_exact_shape(
+            evidence, LOCK_EVIDENCE_FIELDS, "lock evidence")
         vault = self._vault(vault_id)
         self._require_broadcast_record(vault, "book a lock")
         self._require_bound_vault_address(
@@ -5517,6 +5643,8 @@ class Ledger:
         decision. Re-recording the same txid is idempotent.
         """
         _require_int(now_unix, "lock broadcast time", 0)
+        _require_exact_shape(
+            evidence, LOCK_BROADCAST_FIELDS, "lock broadcast evidence")
         vault = self._vault(vault_id)
         txid = self._require_lock_broadcastable(vault, evidence)
         existing = vault.get("lock_broadcast")
@@ -5994,6 +6122,8 @@ class Ledger:
         same txid is idempotent (safe retry after a crash).
         """
         _require_int(now_unix, "release broadcast time", 0)
+        _require_exact_shape(
+            evidence, VAULT_SPEND_RAW_FIELDS, "release broadcast evidence")
         vault = self._vault(vault_id)
         txid = self._require_release_broadcastable(vault, evidence)
         existing = vault.get("release_broadcast")
@@ -6025,6 +6155,8 @@ class Ledger:
         paid to the user, not the nominal release.
         """
         _require_int(now_unix, "release time", 0)
+        _require_exact_shape(
+            evidence, RELEASE_EVIDENCE_FIELDS, "release evidence")
         vault = self._vault(vault_id)
         self._require_authorisation_record(vault, "release")
         self._require_broadcast_record(vault, "release")
@@ -6191,6 +6323,8 @@ class Ledger:
         Re-recording the same txid is idempotent (safe retry).
         """
         _require_int(now_unix, "refund broadcast time", 0)
+        _require_exact_shape(
+            evidence, VAULT_SPEND_RAW_FIELDS, "refund broadcast evidence")
         vault = self._vault(vault_id)
         self._require_refund_settleable(vault, "refund broadcast")
         recorded = self._require_recorded_refund_settlement(
@@ -6239,6 +6373,9 @@ class Ledger:
         supply does not move. Books the amount actually paid.
         """
         _require_int(now_unix, "refund settlement time", 0)
+        _require_exact_shape(
+            evidence, REFUND_SETTLEMENT_EVIDENCE_FIELDS,
+            "refund settlement evidence")
         vault = self._vault(vault_id)
         self._require_refund_settleable(vault, "refund-chain")
         self._require_recorded_refund_settlement(
@@ -6385,6 +6522,8 @@ class Ledger:
         machinery (research/sota-dlc.md), not this ledger.
         """
         _require_int(now_unix, "seizure broadcast time", 0)
+        _require_exact_shape(
+            evidence, SEIZURE_BROADCAST_FIELDS, "seizure broadcast evidence")
         vault = self._vault(vault_id)
         txid = self._require_seizure_broadcastable(vault, evidence)
         existing = vault.get("seizure_broadcast")
@@ -6426,6 +6565,8 @@ class Ledger:
         idempotent (safe retry after a crash).
         """
         _require_int(now_unix, "seizure settlement time", 0)
+        _require_exact_shape(
+            evidence, SEIZURE_EVIDENCE_FIELDS, "seizure evidence")
         vault = self._vault(vault_id)
         if vault["state"] not in ("LIQUIDATED", "DEFAULTED"):
             raise LedgerError(

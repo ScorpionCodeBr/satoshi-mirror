@@ -1661,6 +1661,32 @@
   signet.py-defined nested shapes; that slice is still open.
   3 new Python tests (398 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- Chain-evidence exact-shape gate DONE 2026-12-13 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset), closing the
+  previous round's stated honest limit. The nested gate
+  covered only the records ledger.py defines, so the
+  signet.py-defined chain evidence and broadcast records
+  still accepted fields no writer writes -- a "private_key"
+  inside the stored lock evidence, a "memo" inside its
+  Merkle proof, a "seed" inside its raw-tx binding and a
+  "beneficiary" inside the recorded refund all booked
+  clean, passed `status()` with no flag and still booked
+  insurance seeding (reproduced). Every evidence/broadcast
+  record now counts only in its exact signet.py writer
+  shape (lock/release/refund-settlement/seizure evidence,
+  the recorded refund and all four broadcast records,
+  Merkle-proof/raw-tx sub-records and seizure output
+  entries included); all nine booking paths refuse extra
+  fields before storing anything, `status()` flags
+  `unaudited_field_mismatches`, and mint/burn/liquidate/
+  fund refuse while any exist. Test fixtures that conflated
+  the broadcast and chain-evidence shapes (required_sats/
+  rbf_signaling on lock evidence, signature_verified on
+  release/refund-settlement evidence) were corrected to
+  the writer shapes. 2 new Python tests (400 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

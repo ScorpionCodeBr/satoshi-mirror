@@ -1530,8 +1530,7 @@ class TestVaultAddressBinding(unittest.TestCase):
                             GENERATOR_PUBKEY)
         ev = {"txid": TXID, "locked_sats": vault["required_lock_sats"],
               "confirmations": 3, "vault_address": self.BOUND,
-              "vout_index": 1, "required_sats":
-              vault["required_lock_sats"]}
+              "vout_index": 1}
         with self.assertRaises(L.LedgerError):
             led.lock_verified(vault["vault_id"], ev, NOW)
         with self.assertRaises(L.LedgerError):
@@ -1656,8 +1655,16 @@ class TestPayoutAddressBinding(unittest.TestCase):
                 "paid_sats": paid, "onchain_fee_sats": 990,
                 "miner_fee_sats": locked - paid,
                 "redeem_fee_sats": locked - nominal,
-                "user_address": user_address, "confirmations": 2,
-                "signature_verified": True}
+                "user_address": user_address, "confirmations": 2}
+
+    def _release_broadcast_evidence(self, vault, user_address):
+        # validate_raw_release_tx shape: signature verified
+        # locally, no confirmations yet.
+        ev = self._release_evidence(vault, user_address)
+        del ev["confirmations"]
+        ev.update(kind="release", signature_verified=True,
+                  broadcast=True)
+        return ev
 
     def test_propose_binds_payouts(self):
         led = L.Ledger()
@@ -1685,7 +1692,7 @@ class TestPayoutAddressBinding(unittest.TestCase):
         with self.assertRaises(L.LedgerError):
             led.record_release_broadcast(
                 vault["vault_id"],
-                self._release_evidence(vault, self.HP_WALLET), NOW)
+                self._release_broadcast_evidence(vault, self.HP_WALLET), NOW)
         self.assertNotIn("release_broadcast", vault)
         # A hand-edited stored list naming the HP wallet must not
         # widen the bound set: derivation wins, mismatch refuses.
@@ -1693,7 +1700,7 @@ class TestPayoutAddressBinding(unittest.TestCase):
         with self.assertRaises(L.LedgerError):
             led.record_release_broadcast(
                 vault["vault_id"],
-                self._release_evidence(vault, self.HP_WALLET), NOW)
+                self._release_broadcast_evidence(vault, self.HP_WALLET), NOW)
         # Deleted stored list: the creation entry named the
         # payouts, so the record no longer re-derives and even
         # the owner's own payout refuses until the list is
@@ -1702,15 +1709,15 @@ class TestPayoutAddressBinding(unittest.TestCase):
         with self.assertRaises(L.LedgerError):
             led.record_release_broadcast(
                 vault["vault_id"],
-                self._release_evidence(vault, self.HP_WALLET), NOW)
+                self._release_broadcast_evidence(vault, self.HP_WALLET), NOW)
         with self.assertRaises(L.LedgerError):
             led.record_release_broadcast(
                 vault["vault_id"],
-                self._release_evidence(vault, self.PAYOUTS[0]), NOW)
+                self._release_broadcast_evidence(vault, self.PAYOUTS[0]), NOW)
         vault["user_payout_addresses"] = list(self.PAYOUTS)
         out = led.record_release_broadcast(
             vault["vault_id"],
-            self._release_evidence(vault, self.PAYOUTS[0]), NOW)
+            self._release_broadcast_evidence(vault, self.PAYOUTS[0]), NOW)
         self.assertEqual(out["state"], "BURNED")
 
 
@@ -1740,8 +1747,15 @@ class TestUtxoUniqueness(unittest.TestCase):
         return {"txid": txid, "locked_sats": vault["required_lock_sats"],
                 "confirmations": 3,
                 "vault_address": vault["vault_address"],
-                "vout_index": vout,
-                "required_sats": vault["required_lock_sats"]}
+                "vout_index": vout}
+
+    def _lock_broadcast_ev(self, vault, txid=TXID, vout=1):
+        # validate_raw_lock_tx shape: no confirmations yet.
+        return {"txid": txid,
+                "locked_sats": vault["required_lock_sats"],
+                "required_sats": vault["required_lock_sats"],
+                "vault_address": vault["vault_address"],
+                "vout_index": vout, "rbf_signaling": False}
 
     def test_same_lock_utxo_refused_second_vault_other_vout_ok(self):
         led = L.Ledger()
@@ -1765,7 +1779,8 @@ class TestUtxoUniqueness(unittest.TestCase):
         # A broadcast reserves its UTXO before confirmation.
         record_refund_for(led, c, lock_txid="ef" * 32)
         led.record_lock_broadcast(
-            c["vault_id"], self._lock_ev(c, txid="ef" * 32), NOW)
+            c["vault_id"],
+            self._lock_broadcast_ev(c, txid="ef" * 32), NOW)
         d = self._bound(led)
         record_refund_for(led, d, lock_txid="ef" * 32)
         with self.assertRaises(L.LedgerError):
@@ -1773,7 +1788,8 @@ class TestUtxoUniqueness(unittest.TestCase):
                 d["vault_id"], self._lock_ev(d, txid="ef" * 32), NOW)
         with self.assertRaises(L.LedgerError):
             led.record_lock_broadcast(
-                d["vault_id"], self._lock_ev(d, txid="ef" * 32), NOW)
+                d["vault_id"],
+                self._lock_broadcast_ev(d, txid="ef" * 32), NOW)
         self.assertEqual(led.status()["duplicate_lock_utxos"], [])
 
     def test_plain_lock_txid_cannot_back_or_release_another(self):
@@ -1963,15 +1979,22 @@ class TestRefundGate(unittest.TestCase):
     def _lock_ev(self, vault, txid=TXID, vout=1):
         return {"txid": txid, "locked_sats": vault["required_lock_sats"],
                 "confirmations": 3, "vault_address": BOUND_VAULT_ADDR,
-                "vout_index": vout,
-                "required_sats": vault["required_lock_sats"]}
+                "vout_index": vout}
+
+    def _lock_broadcast_ev(self, vault):
+        ev = self._lock_ev(vault)
+        del ev["confirmations"]
+        ev.update(required_sats=vault["required_lock_sats"],
+                  rbf_signaling=False)
+        return ev
 
     def test_funding_without_refund_refused_both_paths(self):
         led = L.Ledger()
         vault = self._bound(led)
         with self.assertRaises(L.LedgerError):
             led.record_lock_broadcast(
-                vault["vault_id"], self._lock_ev(vault), NOW)
+                vault["vault_id"], self._lock_broadcast_ev(vault),
+                NOW)
         with self.assertRaises(L.LedgerError):
             led.lock_verified(vault["vault_id"],
                               self._lock_ev(vault), NOW)
@@ -1980,8 +2003,8 @@ class TestRefundGate(unittest.TestCase):
         # Record the refund spending exactly this UTXO: both
         # paths open, in runbook order.
         record_refund_for(led, vault)
-        led.record_lock_broadcast(vault["vault_id"],
-                                  self._lock_ev(vault), NOW)
+        led.record_lock_broadcast(
+            vault["vault_id"], self._lock_broadcast_ev(vault), NOW)
         out = led.lock_verified(vault["vault_id"],
                                 self._lock_ev(vault), NOW)
         self.assertEqual(out["state"], "LOCKED")
@@ -2711,8 +2734,7 @@ class TestMintLockUnspentRecheck(unittest.TestCase):
         led.lock_verified(vault["vault_id"], {
             "txid": TXID, "locked_sats": vault["required_lock_sats"],
             "confirmations": 3, "vault_address": BOUND_VAULT_ADDR,
-            "vout_index": 1, "block_hash": self.BLOCK,
-            "required_sats": vault["required_lock_sats"]}, NOW)
+            "vout_index": 1, "block_hash": self.BLOCK}, NOW)
         return vault
 
     def _unspent_ev(self, **overrides):
@@ -3169,8 +3191,7 @@ class TestBroadcastRefusedBeforePost(unittest.TestCase):
             "txid": TXID, "locked_sats": vault["required_lock_sats"],
             "confirmations": 1,
             "vault_address": vault["vault_address"],
-            "vout_index": 1, "block_hash": "00" * 32,
-            "required_sats": vault["required_lock_sats"]}, NOW)
+            "vout_index": 1, "block_hash": "00" * 32}, NOW)
         self.assertEqual(vault2["state"], "LOCKED")
         rc, posts, _ = self._run_cli(
             led2, args, "validate_raw_lock_tx", evidence,
@@ -4443,7 +4464,10 @@ class TestBroadcastRecordAudit(unittest.TestCase):
         with self.assertRaises(L.LedgerError):
             led.lock_verified(
                 vault["vault_id"],
-                dict(self._lock_ev(vault), confirmations=3), NOW)
+                {"txid": TXID,
+                 "locked_sats": vault["required_lock_sats"],
+                 "vault_address": self.BOUND, "vout_index": 1,
+                 "confirmations": 3}, NOW)
         self.assertEqual(vault["state"], "PROPOSED")
         # Fabricated with no log entry flags too.
         led2 = L.Ledger()
@@ -4507,7 +4531,10 @@ class TestBroadcastRecordAudit(unittest.TestCase):
             NOW - 8 * 86_400)
         led.lock_verified(
             vault["vault_id"],
-            dict(self._lock_ev(vault), confirmations=3),
+            {"txid": TXID,
+             "locked_sats": vault["required_lock_sats"],
+             "vault_address": self.BOUND, "vout_index": 1,
+             "confirmations": 3},
             NOW - 8 * 86_400)
         ev = dict(vault["refund_evidence"], broadcast=True)
         led.record_refund_broadcast(vault["vault_id"], ev, NOW)
@@ -4520,8 +4547,9 @@ class TestBroadcastRecordAudit(unittest.TestCase):
         with self.assertRaises(L.LedgerError):
             led.record_refund_broadcast(vault["vault_id"], ev, NOW)
         with self.assertRaises(L.LedgerError):
-            led.refund_verified(
-                vault["vault_id"], dict(ev, confirmations=2), NOW)
+            settled = dict(ev, confirmations=2)
+            del settled["signature_verified"], settled["broadcast"]
+            led.refund_verified(vault["vault_id"], settled, NOW)
         self.assertEqual(vault["state"], "LOCKED")
 
 
@@ -4637,15 +4665,14 @@ class TestRefundSettlementRecordAudit(unittest.TestCase):
             vault["vault_id"],
             {"txid": TXID,
              "locked_sats": vault["required_lock_sats"],
-             "required_sats": vault["required_lock_sats"],
              "vault_address": self.BOUND, "vout_index": 1,
-             "rbf_signaling": False, "confirmations": 3},
+             "confirmations": 3},
             NOW - 8 * 86_400)
         return vault
 
     def _refund(self, led, vault):
-        ev = dict(vault["refund_evidence"], broadcast=True,
-                  confirmations=2)
+        ev = dict(vault["refund_evidence"], confirmations=2)
+        del ev["signature_verified"], ev["broadcast"]
         led.refund_verified(vault["vault_id"], ev, NOW)
         return ev
 
@@ -4679,8 +4706,8 @@ class TestRefundSettlementRecordAudit(unittest.TestCase):
     def test_fabricated_settlement_on_locked_refused(self):
         led = L.Ledger()
         vault = self._settled(led)
-        ev = dict(vault["refund_evidence"], broadcast=True,
-                  confirmations=2)
+        ev = dict(vault["refund_evidence"], confirmations=2)
+        del ev["signature_verified"], ev["broadcast"]
         vault["refund_txid"] = ev["txid"]
         vault["refunded_sats"] = ev["paid_sats"]
         vault["refund_chain_verified"] = True
@@ -4823,6 +4850,84 @@ class TestUnauditedFieldAudit(unittest.TestCase):
         del vault["liquidation"]["btc_attestation"]["memo"]
         self.assertEqual(
             led.status()["unaudited_field_mismatches"], [])
+
+    def _bound(self, led):
+        return led.propose(
+            "mSPY", 1_000, BTC_CENTS, NOW, GENERATOR_PUBKEY,
+            hp_pubkey_hex=TestVaultAddressBinding.HP_PUBKEY)
+
+    def _lock_evidence(self, vault):
+        return {"txid": TXID, "vault_address": vault["vault_address"],
+                "vout_index": 1,
+                "locked_sats": vault["required_lock_sats"],
+                "script_type": "v1_p2tr", "block_height": 100,
+                "block_hash": "cd" * 32, "confirmations": 3,
+                "source": "mempool.space-signet",
+                "raw_tx": {"txid": TXID, "size_bytes": 200,
+                           "sha256": "ab" * 32,
+                           "contents_verified": True},
+                "merkle_proof": {"txid": TXID, "block_height": 100,
+                                 "block_hash": "cd" * 32,
+                                 "merkle_root": "ef" * 32, "pos": 0,
+                                 "branch_length": 1,
+                                 "proof_verified": True}}
+
+    def test_extra_chain_evidence_field_refused_at_booking(self):
+        # signet.py writes these records in one exact shape;
+        # an extra field -- in the record, its Merkle proof or
+        # its raw-tx binding -- is content no audit reads.
+        led = L.Ledger()
+        vault = self._bound(led)
+        with self.assertRaises(L.LedgerError):
+            led.record_refund(
+                vault["vault_id"],
+                refund_evidence(vault, beneficiary="x"), NOW)
+        self.assertNotIn("refund_evidence", vault)
+        record_refund_for(led, vault)
+        for mutate in (
+                lambda ev: ev.update(private_key="deadbeef"),
+                lambda ev: ev["merkle_proof"].update(memo="x"),
+                lambda ev: ev["raw_tx"].update(seed="y")):
+            evidence = self._lock_evidence(vault)
+            mutate(evidence)
+            with self.assertRaises(L.LedgerError):
+                led.lock_verified(vault["vault_id"], evidence, NOW)
+            self.assertEqual(vault["state"], "PROPOSED")
+            self.assertNotIn("lock_evidence", vault)
+        led.lock_verified(vault["vault_id"],
+                          self._lock_evidence(vault), NOW)
+        self.assertEqual(vault["state"], "LOCKED")
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"], [])
+
+    def test_extra_stored_chain_field_flags_and_refuses(self):
+        led = L.Ledger()
+        vault = self._bound(led)
+        record_refund_for(led, vault)
+        led.lock_verified(vault["vault_id"],
+                          self._lock_evidence(vault), NOW)
+        vault["lock_evidence"]["merkle_proof"]["memo"] = "x"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        with self.assertRaises(L.LedgerError):
+            led.fund_insurance(100, NOW)
+        del vault["lock_evidence"]["merkle_proof"]["memo"]
+        vault["refund_evidence"]["beneficiary"] = "x"
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        del vault["refund_evidence"]["beneficiary"]
+        vault["seizure_evidence"] = {
+            "outputs": [{"address": OWNER_PAYOUT, "sats": 1,
+                         "memo": "x"}]}
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"],
+            [vault["vault_id"]])
+        del vault["seizure_evidence"]
+        self.assertEqual(
+            led.status()["unaudited_field_mismatches"], [])
+        led.fund_insurance(100, NOW)
 
 
 class TestStrictStateLoad(unittest.TestCase):
