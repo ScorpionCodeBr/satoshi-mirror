@@ -2047,6 +2047,22 @@
   `broadcast_attempt_unresolved_vaults`. 2 new Python tests
   (458 total), `simulate.py` exit 0. WP5 still blocked only
   on faucet coins.
+- Settled-seizure broadcast re-run gate DONE 2026-12-14
+  (Mirror loop, auto-upload regime): premise check on the
+  WP5 bottleneck (width frozen, no new asset). Seizure
+  settlement keeps the LIQUIDATED/DEFAULTED state, so unlike
+  lock/release/refund the state could not stop a re-run of
+  `seizure-broadcast` after `seizure-chain`: it passed the
+  pre-POST gate, wrote a fresh `broadcast_attempt` for the
+  already-booked txid -- a pending field the audit flags as
+  a mismatch (reproduced) -- and POSTed a confirmed spend,
+  wedging the vault. Recording an attempt for a settled
+  txid is now a no-op (a different settled txid refuses),
+  broadcasting a booked seizure refuses before the POST,
+  and books already holding a resolved pending attempt
+  recover by re-booking the same txid, which clears the
+  field. 2 new Python tests (460 total), `simulate.py`
+  exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

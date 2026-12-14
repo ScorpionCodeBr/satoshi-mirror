@@ -4521,8 +4521,21 @@ class Ledger:
         or booking a different one -- any kind, the spends
         share one UTXO -- is refused.
         """
-        self._require_broadcast_attempt_record(vault, action)
         attempt = vault.get("broadcast_attempt")
+        if attempt and attempt.get("kind") == kind and \
+                attempt.get("txid", "").lower() == \
+                str(txid).lower() and \
+                self._attempt_resolved(vault, kind,
+                                       str(txid).lower()):
+            # The pending field names this very tx and a
+            # broadcast/settled record already resolves it
+            # (books written before the settled-attempt gate
+            # could hold exactly that): booking or recording
+            # this same tx is the recovery that clears the
+            # field, not a second spend. A different txid
+            # still refuses below.
+            return
+        self._require_broadcast_attempt_record(vault, action)
         if attempt and (attempt.get("kind") != kind or
                         attempt.get("txid", "").lower()
                         != str(txid).lower()):
@@ -4569,7 +4582,8 @@ class Ledger:
             vault, kind, txid, "attempt a broadcast of")
         if vault.get("broadcast_attempt"):
             return vault
-        record_field, _settled = self._ATTEMPT_RESOLVERS[kind]
+        record_field, settled_field = \
+            self._ATTEMPT_RESOLVERS[kind]
         existing = vault.get(record_field)
         if existing:
             if isinstance(existing, dict) and \
@@ -4578,6 +4592,22 @@ class Ledger:
             raise LedgerError(
                 f"a different {kind} tx was already broadcast "
                 f"for this vault; refusing to attempt {txid}")
+        settled = vault.get(settled_field)
+        if isinstance(settled, str) and settled:
+            if settled.lower() == txid:
+                # Already chain-booked (seizure keeps its
+                # LIQUIDATED/DEFAULTED state after settlement,
+                # so its broadcast command can be re-run):
+                # the intent is long resolved, and writing a
+                # fresh attempt would leave a pending field
+                # the audit flags as a mismatch -- a harmless
+                # re-run wedging the vault (reproduced
+                # 2026-12-14).
+                return vault
+            raise LedgerError(
+                f"a different {kind} tx {settled} was already "
+                f"booked for this vault; refusing to attempt "
+                f"{txid}")
         self._require_monotonic_vault_time(
             vault, now_unix, "broadcast attempt record")
         vault["broadcast_attempt"] = {
@@ -6148,6 +6178,7 @@ class Ledger:
         txid = self._require_lock_broadcastable(vault, evidence)
         existing = vault.get("lock_broadcast")
         if existing and existing.get("txid") == txid:
+            self._clear_broadcast_attempt(vault, "lock", txid)
             return vault
         vault_address = evidence["vault_address"]
         locked = evidence["locked_sats"]
@@ -6644,6 +6675,7 @@ class Ledger:
         txid = self._require_release_broadcastable(vault, evidence)
         existing = vault.get("release_broadcast")
         if existing and existing.get("txid") == txid:
+            self._clear_broadcast_attempt(vault, "release", txid)
             return vault
         paid = evidence["paid_sats"]
         nominal = release_sats(vault["locked_sats"])
@@ -6867,6 +6899,8 @@ class Ledger:
         existing = vault.get("refund_broadcast")
         if existing:
             if existing.get("txid") == evidence["txid"]:
+                self._clear_broadcast_attempt(
+                    vault, "refund", evidence["txid"])
                 return vault
             raise LedgerError(
                 f"a different refund tx {existing.get('txid')} was "
@@ -7027,7 +7061,19 @@ class Ledger:
                 f"{txid} (no RBF at sequence MAX -- resolve "
                 "manually)")
         booked = vault.get("seizure_txid")
-        if booked and booked.lower() != txid.lower():
+        if booked:
+            # Settlement keeps the LIQUIDATED/DEFAULTED state,
+            # so unlike lock/release/refund the state alone
+            # cannot stop a re-run: broadcasting the settled
+            # tx again POSTs a confirmed spend (unknown-
+            # outcome report, and before the settled-attempt
+            # gate a mismatch-flagged attempt wedged the
+            # vault). Nothing is left to broadcast.
+            if booked.lower() == txid.lower():
+                raise LedgerError(
+                    f"seizure tx {txid} is already booked for "
+                    "this vault; the disposition is settled "
+                    "and there is nothing left to broadcast")
             raise LedgerError(
                 f"a different seizure tx {booked} was already "
                 f"booked for this vault; refusing {txid}")
@@ -7056,6 +7102,8 @@ class Ledger:
         txid = self._require_seizure_broadcastable(vault, evidence)
         existing = vault.get("seizure_broadcast")
         if existing and existing.get("txid", "").lower() == txid.lower():
+            self._clear_broadcast_attempt(
+                vault, "seizure", txid)
             return vault
         self._require_monotonic_vault_time(
             vault, now_unix, "seizure broadcast record")
@@ -7184,6 +7232,8 @@ class Ledger:
         existing = vault.get("seizure_txid")
         if existing:
             if existing.lower() == txid.lower():
+                self._clear_broadcast_attempt(
+                    vault, "seizure", txid)
                 return vault
             raise LedgerError(
                 f"a different seizure tx {existing} was already "

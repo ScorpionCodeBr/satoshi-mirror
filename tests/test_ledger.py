@@ -2242,6 +2242,63 @@ class TestSeizureBooking(unittest.TestCase):
                 vault["vault_id"],
                 self._evidence(vault, txid="78" * 32), NOW)
 
+    def test_settled_seizure_broadcast_rerun_refuses_clean(self):
+        # Settlement keeps the LIQUIDATED state, so unlike
+        # lock/release/refund the state cannot stop a re-run
+        # of seizure-broadcast: until 2026-12-14 it passed the
+        # pre-POST gate, wrote a fresh broadcast attempt for
+        # the already-booked txid (a pending field the audit
+        # flags as a mismatch -- reproduced), and POSTed a
+        # confirmed spend. Now the broadcast refuses before
+        # any attempt is written, recording an attempt for a
+        # settled txid is a no-op, and a different settled
+        # txid refuses the attempt outright.
+        led = L.Ledger()
+        vault = self._liquidated(led)
+        ev = self._evidence(vault)
+        led.seizure_verified(vault["vault_id"], ev, NOW)
+        with self.assertRaises(L.LedgerError):
+            led.record_seizure_broadcast(
+                vault["vault_id"],
+                self._broadcast_evidence(vault), NOW)
+        led.record_broadcast_attempt(
+            vault["vault_id"], "seizure", ev["txid"], NOW)
+        self.assertNotIn("broadcast_attempt", vault)
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "broadcast_attempt_mismatch_vaults"], [])
+        with self.assertRaises(L.LedgerError):
+            led.record_broadcast_attempt(
+                vault["vault_id"], "seizure", "78" * 32, NOW)
+
+    def test_resolved_pending_attempt_recovers_by_rebooking(self):
+        # Books written before the settled-attempt gate can
+        # hold a pending attempt a settled record already
+        # resolves: flagged as a mismatch, and every booking
+        # refused -- wedged. Re-booking the same seizure tx
+        # is the recovery: it clears the field.
+        led = L.Ledger()
+        vault = self._liquidated(led)
+        ev = self._evidence(vault)
+        led.seizure_verified(vault["vault_id"], ev, NOW)
+        vault["broadcast_attempt"] = {
+            "kind": "seizure", "txid": ev["txid"],
+            "at_unix": NOW}
+        led.state["log"].append({
+            "at_unix": NOW, "vault_id": vault["vault_id"],
+            "from": "LIQUIDATED", "to": "LIQUIDATED",
+            "detail": L.Ledger._broadcast_attempt_detail(
+                "seizure", ev["txid"])})
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "broadcast_attempt_mismatch_vaults"],
+            [vault["vault_id"]])
+        led.seizure_verified(vault["vault_id"], ev, NOW)
+        self.assertNotIn("broadcast_attempt", vault)
+        self.assertEqual(
+            led.status(now_unix=NOW)[
+                "broadcast_attempt_mismatch_vaults"], [])
+
     def test_recorded_refund_never_books_as_seizure(self):
         led = L.Ledger()
         vault = self._liquidated(led, state="DEFAULTED")
