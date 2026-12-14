@@ -582,6 +582,26 @@ class TestPubkeyOnly(unittest.TestCase):
             self.assertEqual(out.getvalue().strip(),
                              O.bip340_pubkey(secret).hex())
 
+    def test_pubkey_only_missing_key_refuses_and_creates_nothing(self):
+        # --pubkey-only is a read of the one-shot pin value: a
+        # mistyped --key path used to silently create a fresh
+        # key and print its pubkey, and pinning that bricked
+        # the ledger's oracle pin (reproduced 2026-12-14).
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "oracle", "key-typo.hex")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = O.main(["--pubkey-only", "--key", path])
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("does not exist", err.getvalue())
+            self.assertFalse(os.path.exists(path))
+            self.assertFalse(os.path.exists(os.path.dirname(path)))
+            with self.assertRaises(O.OracleError):
+                O.load_existing_key(path)
+
 
 class TestVenuePrintIdentityGate(unittest.TestCase):
     """One instrument, one print per session/minute (2026-12-13).

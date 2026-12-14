@@ -420,6 +420,30 @@ def load_or_create_key(path=DEFAULT_KEY_PATH):
     return secret
 
 
+def load_existing_key(path=DEFAULT_KEY_PATH):
+    """Load the oracle test secret; refuse if the file is absent.
+
+    ``--pubkey-only`` is a read: it prints the out-of-band value
+    the operator pins in the ledger, and the pin is one-shot --
+    a different key can never be pinned over it. Until
+    2026-12-14 it went through ``load_or_create_key``, so a
+    mistyped ``--key`` path silently created a fresh key file
+    (directories included) and printed that key's pubkey
+    (reproduced): pinning it bricked the ledger's oracle pin,
+    because the real oracle's attestations then refused
+    forever. Only a fetch -- the act that signs -- may create
+    the key; reading the pin value creates nothing.
+    """
+    existing = _load_key_file(path)
+    if existing is None:
+        raise OracleError(
+            f"oracle key file {path} does not exist; "
+            "--pubkey-only reads the existing key only "
+            "(check the --key path -- fetching an attestation "
+            "creates the key on first use)")
+    return existing
+
+
 # ---------------------------------------------------------- Nasdaq fetch
 
 def parse_nasdaq_json(text, asset, now_unix):
@@ -1045,7 +1069,8 @@ def main(argv=None):
         parser.error("asset is required unless --pubkey-only")
     now = args.now if args.now is not None else int(time.time())
     try:
-        secret = load_or_create_key(args.key)
+        secret = (load_existing_key(args.key) if args.pubkey_only
+                  else load_or_create_key(args.key))
         if args.pubkey_only:
             print(bip340_pubkey(secret).hex())
             return 0

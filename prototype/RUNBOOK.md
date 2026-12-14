@@ -98,9 +98,14 @@ every command's JSON output; it is the acceptance evidence.
    python3 prototype/ledger.py pin-oracle "$ORACLE_PK"
    ```
 
-   `mint`/`liquidate` refuse outright with no pin recorded, and
-   refuse any supplied key that is not the pinned one; a
-   different key cannot be pinned over it (rotation is a new
+   `--pubkey-only` reads the existing key file only and
+   refuses a missing one by name, creating nothing -- a
+   mistyped `--key` path must never mint a fresh key whose
+   pubkey then gets pinned (the fetch above creates the key
+   on first use). `mint`/`liquidate` refuse outright with no
+   pin recorded, and refuse any supplied key that is not
+   the pinned one; a different key cannot be pinned over it
+   (rotation is a new
    ledger / Phase 2 threshold set, not a silent swap). A Friday
    close stays mintable through
    Monday (96h kind-aware freshness); older than that, re-fetch.
