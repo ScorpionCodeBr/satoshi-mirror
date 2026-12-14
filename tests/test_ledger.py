@@ -5205,5 +5205,60 @@ class TestStaleWriterGate(unittest.TestCase):
             "prototype/ledger-state.json")
 
 
+class TestStateFileBoundsGate(unittest.TestCase):
+    """The state file refuses bounded, regular and clean.
+
+    Until 2026-12-14 load() buffered the state whole before
+    any gate ran, a directory at the state path escaped as an
+    IsADirectoryError traceback, a FIFO blocked the open
+    forever, and save() happily wrote a state far past any
+    size the next command should buffer (all reproduced).
+    """
+
+    def test_oversized_state_refuses_to_load_and_to_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            with open(path, "wb") as fh:
+                fh.write(b" " * (L.MAX_LEDGER_STATE_BYTES + 1))
+            with self.assertRaises(L.LedgerError):
+                L.Ledger.load(path)
+            # save() never writes books load() would refuse:
+            # the previous file and the generation survive.
+            os.unlink(path)
+            led = L.Ledger()
+            led.save(path)
+            with open(path, "rb") as fh:
+                before = fh.read()
+            seq = led.state["seq"]
+            led.state["log"] = ["x" * (L.MAX_LEDGER_STATE_BYTES + 1)]
+            with self.assertRaises(L.LedgerError):
+                led.save(path)
+            self.assertEqual(led.state["seq"], seq)
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+
+    def test_non_regular_state_path_refuses_without_hanging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(L.LedgerError):
+                L.Ledger.load(tmp)  # a directory, not a traceback
+            fifo = os.path.join(tmp, "state.json")
+            os.mkfifo(fifo)
+            with self.assertRaises(L.LedgerError):
+                L.Ledger.load(fifo)
+
+    def test_stale_check_streams_and_refuses_over_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            L.Ledger().save(path)
+            led = L.Ledger.load(path)
+            with open(path, "wb") as fh:
+                fh.write(b" " * (L.MAX_LEDGER_STATE_BYTES + 1))
+            with self.assertRaises(L.LedgerError):
+                led.save(path)
+            self.assertEqual(
+                os.path.getsize(path),
+                L.MAX_LEDGER_STATE_BYTES + 1)
+
+
 if __name__ == "__main__":
     unittest.main()

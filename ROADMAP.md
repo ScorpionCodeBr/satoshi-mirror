@@ -1883,6 +1883,27 @@
   runbook writers emit, tolerated). 3 new Python tests
   (433 total), `simulate.py` exit 0. WP5 still blocked only
   on faucet coins.
+- State-file bounds gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The CLI file-input gate
+  bounded every operator argument file, but the ledger state
+  file itself -- read on every command -- was still buffered
+  whole by `load()` before any gate ran, a directory at the
+  state path escaped as an `IsADirectoryError` traceback, a
+  FIFO there blocked the open forever, the stale-writer
+  re-read buffered the whole file again just to hash it, and
+  `save()` wrote a state of any size (all reproduced,
+  including a 20 MB state saving and loading without
+  complaint). The state file is now opened non-blocking,
+  must be a regular file, and is read under a 32 MiB cap
+  (thousands of Phase 1 vault records, far past the
+  two-vault demo); the stale check streams the hash under
+  the same cap, and `save()` refuses a serialised state
+  over the cap with the generation rolled back and the
+  previous file untouched, so the books can never be
+  stranded in a file the next command refuses to open.
+  3 new Python tests (436 total), `simulate.py` exit 0.
+  WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

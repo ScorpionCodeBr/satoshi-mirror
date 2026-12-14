@@ -404,6 +404,7 @@ import io
 import json
 import os
 import secrets
+import stat
 import sys
 import time
 
@@ -1555,6 +1556,95 @@ CORE_STATE_FIELDS = (
     "insurance_fund_cents", "insurance_draws_cents",
     "haircuts_cents", "seq", "log",
 )
+
+# The state file is read on every CLI command, so it gets the
+# same bounded-read discipline as the network fetches and the
+# CLI argument files: until 2026-12-14 load() buffered it whole
+# (a padded or wrong file was loaded entire before any gate
+# ran), a directory escaped as an IsADirectoryError traceback,
+# and a FIFO at the state path blocked the open forever (all
+# reproduced). 32 MiB is thousands of Phase 1 vault records --
+# far past the two-vault demo -- and save() refuses to write a
+# state load() would refuse to read back, so the cap can never
+# strand the books in a file the next command cannot open.
+MAX_LEDGER_STATE_BYTES = 32 * 1024 * 1024
+
+
+def _open_state_file(path):
+    """Open the state file without ever blocking on it.
+
+    O_NONBLOCK makes opening a FIFO return at once so the
+    regular-file check can refuse it by name instead of the
+    command hanging on a writer that may never come; it has
+    no effect on reads from a regular file. Raises
+    FileNotFoundError for a missing file (a fresh ledger) and
+    LedgerError for anything else unreadable.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise LedgerError(
+            f"cannot read ledger state {path}: {exc}")
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError as exc:
+        os.close(fd)
+        raise LedgerError(
+            f"cannot read ledger state {path}: {exc}")
+    if not stat.S_ISREG(mode):
+        os.close(fd)
+        raise LedgerError(
+            f"ledger state {path} is not a regular file; "
+            "refusing to read the books from it")
+    return os.fdopen(fd, "rb")
+
+
+def _read_state_bytes(path):
+    """State file bytes under the cap, or FileNotFoundError."""
+    with _open_state_file(path) as fh:
+        try:
+            raw = fh.read(MAX_LEDGER_STATE_BYTES + 1)
+        except OSError as exc:
+            raise LedgerError(
+                f"cannot read ledger state {path}: {exc}")
+    if len(raw) > MAX_LEDGER_STATE_BYTES:
+        raise LedgerError(
+            f"ledger state {path} is over the "
+            f"{MAX_LEDGER_STATE_BYTES}-byte cap; refusing to "
+            "buffer it whole (archive the old books visibly "
+            "and start a fresh state file)")
+    return raw
+
+
+def _state_file_hash(path):
+    """SHA-256 of the state file, streamed under the cap.
+
+    Returns None for a missing file and a sentinel that
+    matches no loaded hash for an over-cap file, so the
+    stale-writer gate refuses without buffering either.
+    """
+    try:
+        fh = _open_state_file(path)
+    except FileNotFoundError:
+        return None
+    digest = hashlib.sha256()
+    total = 0
+    with fh:
+        while True:
+            try:
+                chunk = fh.read(1024 * 1024)
+            except OSError as exc:
+                raise LedgerError(
+                    f"cannot read ledger state {path}: {exc}")
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_LEDGER_STATE_BYTES:
+                return "over-cap"
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 # ------------------------------------------------------------- ledger
@@ -4551,12 +4641,12 @@ class Ledger:
         # overwrote whatever the file had been, and duplicate keys
         # silently dropped the earlier value (see
         # _strict_json_load).
-        if not os.path.exists(path):
+        try:
+            raw = _read_state_bytes(path)
+        except FileNotFoundError:
             ledger = cls()
             ledger._loaded_hashes[os.path.abspath(path)] = None
             return ledger
-        with open(path, "rb") as fh:
-            raw = fh.read()
         state = _strict_json_load(
             io.BytesIO(raw), f"ledger state {path}")
         if not isinstance(state, dict):
@@ -4595,11 +4685,7 @@ class Ledger:
         # stale writer the lock cannot see.
         key = os.path.abspath(path)
         if key in self._loaded_hashes:
-            try:
-                with open(path, "rb") as fh:
-                    current = hashlib.sha256(fh.read()).hexdigest()
-            except FileNotFoundError:
-                current = None
+            current = _state_file_hash(path)
             if current != self._loaded_hashes[key]:
                 raise LedgerError(
                     f"ledger state {path} changed since this "
@@ -4631,6 +4717,15 @@ class Ledger:
                 f"ledger state is not strict JSON ({exc}); "
                 "refusing to write a state file that cannot be "
                 "read back -- the previous file is untouched")
+        if len(data) > MAX_LEDGER_STATE_BYTES:
+            self.state["seq"] = seq
+            raise LedgerError(
+                f"ledger state serialises to {len(data)} bytes, "
+                f"over the {MAX_LEDGER_STATE_BYTES}-byte cap "
+                "load() enforces; refusing to write books the "
+                "next command could not read back -- the "
+                "previous file is untouched (archive the old "
+                "books visibly and start a fresh state file)")
         # Exclusive tmp creation with an unguessable suffix,
         # fsync before the atomic replace and fsync the
         # directory after it: this file is the WP5 acceptance
