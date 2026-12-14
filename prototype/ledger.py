@@ -8799,6 +8799,18 @@ def _main(argv=None):
         else:
             print(f"refused: {exc}", file=sys.stderr)
         return 1
+    if getattr(args, "dry_run", False):
+        # A broadcast dry-run sends and records nothing (the
+        # runbook's promise), so it must not run the final
+        # save either: until 2026-12-14 every rehearsal
+        # rewrote the state file and bumped the seq
+        # generation (reproduced), mutating the WP5 evidence
+        # books it was only validating against -- and a save
+        # failure could turn a passed validation into a
+        # refusal. Nothing in a dry-run dispatch mutates the
+        # ledger, so there is nothing to persist.
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
     try:
         ledger.save(args.ledger)
     except LedgerSavedDurabilityError as exc:

@@ -2078,6 +2078,21 @@
   broadcasts and clears the attempt. 2 new Python tests
   (462 total), `simulate.py` exit 0. WP5 still blocked
   only on faucet coins.
+- Dry-run records-nothing gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The runbook
+  promises a broadcast `--dry-run` "sends and records
+  nothing", but the CLI still ran its unconditional final
+  save after a dry-run, so every rehearsal rewrote the
+  state file and bumped the `seq` generation (reproduced:
+  lock and refund dry-runs each advanced `seq` by one) --
+  mutating the WP5 evidence books it was only validating
+  against, and a save failure could turn a passed
+  validation into a refusal. A dry-run now skips the save
+  entirely and leaves the books byte-identical; the real
+  broadcast still records and saves. 2 new Python tests
+  (464 total), `simulate.py` exit 0. WP5 still blocked
+  only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

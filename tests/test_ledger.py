@@ -5954,5 +5954,108 @@ class TestImmatureRefundBroadcastGate(unittest.TestCase):
             status["broadcast_attempt_unresolved_vaults"], [])
 
 
+class TestDryRunRecordsNothingGate(unittest.TestCase):
+    """A broadcast dry-run leaves the books byte-identical.
+
+    The runbook promises ``--dry-run`` "sends and records
+    nothing", but until 2026-12-14 the CLI still ran its
+    unconditional final save after a dry-run, so every
+    rehearsal rewrote the state file and bumped the ``seq``
+    generation (reproduced) -- a validation the operator is
+    told is side-effect-free mutated the WP5 evidence books,
+    and a save failure could turn a passed validation into
+    a refusal. A dry-run now skips the save entirely; the
+    real broadcast still records and saves.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BOUND = TestVaultAddressBinding.BOUND
+
+    def _proposed_with_refund(self, tmp):
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        record_refund_for(led, vault)
+        path = os.path.join(tmp, "ledger.json")
+        led.save(path)
+        raw = os.path.join(tmp, "tx.hex")
+        with open(raw, "w") as fh:
+            fh.write("00")
+        with open(path, "rb") as fh:
+            before = fh.read()
+        return led, vault, path, raw, before
+
+    def test_lock_dry_run_leaves_books_untouched(self):
+        import contextlib
+        import io
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            led, vault, path, raw, before = \
+                self._proposed_with_refund(tmp)
+            checked = {
+                "txid": TXID,
+                "required_sats": vault["required_lock_sats"],
+                "locked_sats": vault["required_lock_sats"],
+                "vault_address": self.BOUND, "vout_index": 1,
+                "broadcast": False}
+            posts = []
+            err = io.StringIO()
+            with mock.patch.object(
+                    L._signet, "validate_raw_lock_tx",
+                    lambda *a, **k: dict(checked)), \
+                    mock.patch.object(
+                        L._signet, "broadcast_lock_tx",
+                        lambda *a, **k: posts.append(True)), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = L.main(["--ledger", path, "--now", str(NOW),
+                             "lock-broadcast", vault["vault_id"],
+                             self.BOUND, raw, "--dry-run"])
+            with open(path, "rb") as fh:
+                after = fh.read()
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual(posts, [])
+        self.assertEqual(after, before)
+
+    def test_refund_dry_run_leaves_books_untouched(self):
+        import contextlib
+        import io
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            led, vault, path, raw, before = \
+                self._proposed_with_refund(tmp)
+            led.lock_verified(
+                vault["vault_id"],
+                {"txid": TXID,
+                 "locked_sats": vault["required_lock_sats"],
+                 "confirmations": 3, "vault_address": self.BOUND,
+                 "vout_index": 1}, NOW)
+            led.save(path)
+            with open(path, "rb") as fh:
+                before = fh.read()
+            evidence = dict(vault["refund_evidence"])
+            posts = []
+            err = io.StringIO()
+            with mock.patch.object(
+                    L._signet, "validate_raw_refund_tx",
+                    lambda *a, **k: dict(evidence)), \
+                    mock.patch.object(
+                        L._signet, "broadcast_refund_tx",
+                        lambda *a, **k: posts.append(True)), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = L.main(
+                    ["--ledger", path, "--now",
+                     str(NOW + 7 * 86_400), "refund-broadcast",
+                     vault["vault_id"], OWNER_PAYOUT, raw,
+                     "--dry-run"])
+            with open(path, "rb") as fh:
+                after = fh.read()
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual(posts, [])
+        self.assertEqual(after, before)
+
+
 if __name__ == "__main__":
     unittest.main()
