@@ -5021,6 +5021,58 @@ class TestStrictStateLoad(unittest.TestCase):
                 L._load_json_arg(path), {"price_usd_cents": 2})
 
 
+class TestCliFileInputBoundsGate(unittest.TestCase):
+    """Operator CLI files refuse cleanly and bounded.
+
+    Until 2026-12-14 every hex/JSON argument file was buffered
+    whole before any length check, and a missing or non-UTF-8
+    hex file escaped main() as a traceback instead of the
+    documented ``refused:`` exit (both reproduced).
+    """
+
+    def test_missing_and_non_ascii_hex_files_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "nope.hex")
+            with self.assertRaises(L.LedgerError):
+                L._read_hex_cli_file(missing, "hex file", 10)
+            path = os.path.join(tmp, "k.hex")
+            with open(path, "wb") as fh:
+                fh.write(b"\xff\xfe")
+            with self.assertRaises(L.LedgerError):
+                L._read_hex_cli_file(path, "hex file", 10)
+            with self.assertRaises(L.LedgerError):
+                L._load_json_arg(missing)
+
+    def test_oversized_and_split_hex_files_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "k.hex")
+            with open(path, "w") as fh:
+                fh.write(" " * 100_000 + "ab" * 1952 + "\n")
+            with self.assertRaises(L.LedgerError):
+                L._read_hex_cli_file(
+                    path, "ML-DSA pubkey hex file",
+                    2 * L.ML_DSA_65_PUBLIC_KEY_BYTES)
+            with open(path, "w") as fh:
+                fh.write("ab cd\n")
+            with self.assertRaises(L.LedgerError):
+                L._read_hex_cli_file(path, "hex file", 10)
+            with open(path, "w") as fh:
+                fh.write("ab" * 1952 + "\n")
+            self.assertEqual(
+                L._read_hex_cli_file(
+                    path, "ML-DSA pubkey hex file",
+                    2 * L.ML_DSA_65_PUBLIC_KEY_BYTES),
+                "ab" * 1952)
+
+    def test_oversized_json_argument_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "att.json")
+            with open(path, "wb") as fh:
+                fh.write(b" " * (L.MAX_JSON_ARG_BYTES + 1))
+            with self.assertRaises(L.LedgerError):
+                L._load_json_arg(path)
+
+
 class TestParserTotalityGate(unittest.TestCase):
     """Deeply nested JSON refuses as LedgerError, never crashes.
 

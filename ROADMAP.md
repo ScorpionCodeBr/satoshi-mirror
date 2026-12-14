@@ -1864,6 +1864,25 @@
   decoded from `args_os` without panicking. 2 new Python
   tests (430 total), 62 Rust tests, clippy/fmt clean,
   `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+- CLI file-input bounds gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The stdin/argv gate bounded
+  what the Rust signing binaries read, but the Python CLI
+  still buffered every operator-supplied argument file whole
+  (`fh.read().strip()` on the ML-DSA pubkey/signature and raw
+  tx hex files, unbounded JSON for attestations/tx dumps), so
+  a padded or wrong file was loaded entire before any length
+  check refused it, and a missing or non-UTF-8 hex file
+  escaped `main()` as a FileNotFoundError/UnicodeDecodeError
+  traceback instead of the documented `refused:` exit (all
+  reproduced). Argument files are now read under hard caps
+  sized to the largest legitimate payload (fixed-size ML-DSA
+  hex, the 100,000-byte lock tx as hex, 8 MiB JSON matching
+  the Signet fetch cap), read errors refuse by name, and a
+  hex file must be one token (one trailing newline, as the
+  runbook writers emit, tolerated). 3 new Python tests
+  (433 total), `simulate.py` exit 0. WP5 still blocked only
+  on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

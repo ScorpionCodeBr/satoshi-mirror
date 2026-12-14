@@ -7432,9 +7432,58 @@ class Ledger:
 
 # ------------------------------------------------------------------ CLI
 
+# Operator-supplied CLI files are read under a hard cap, the
+# same discipline the network fetches and the signing binaries'
+# stdin already follow: until 2026-12-14 every hex/JSON argument
+# file was buffered whole (``fh.read().strip()``), so a padded or
+# wrong file was loaded entire before any length check refused
+# it, and a missing or non-UTF-8 hex file escaped main() as a
+# FileNotFoundError/UnicodeDecodeError traceback instead of the
+# documented ``refused:`` exit. Caps are the largest legitimate
+# payload each file can carry: an ML-DSA-65 pubkey/signature is
+# a fixed size, the widest raw tx the Signet validators accept
+# is the 100,000-byte lock, and a tx-JSON dump is the same
+# payload the Signet fetch caps at 8 MiB. One trailing newline
+# (what the runbook writers emit) is tolerated; whitespace
+# inside the hex is not -- the file is one token.
+MAX_JSON_ARG_BYTES = 8_388_608
+MAX_RAW_TX_HEX_CHARS = 200_000
+
+
+def _read_bounded_cli_file(path, label, max_bytes):
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError as exc:
+        raise LedgerError(f"cannot read {label} {path}: {exc}")
+    if len(raw) > max_bytes:
+        raise LedgerError(
+            f"{label} {path} is over the {max_bytes}-byte cap "
+            "for this argument; refusing to buffer it whole")
+    return raw
+
+
+def _read_hex_cli_file(path, label, max_hex_chars):
+    raw = _read_bounded_cli_file(path, label, max_hex_chars + 2)
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise LedgerError(
+            f"{label} {path} is not ASCII hex; refusing it")
+    stripped = text.strip()
+    if len(stripped) > max_hex_chars or \
+            any(ch.isspace() for ch in stripped):
+        raise LedgerError(
+            f"{label} {path} is not one hex token of at most "
+            f"{max_hex_chars} characters; refusing it")
+    return stripped
+
+
 def _load_json_arg(path):
-    with open(path) as fh:
-        return _strict_json_load(fh, f"JSON argument {path}")
+    raw = _read_bounded_cli_file(
+        path, "JSON argument", MAX_JSON_ARG_BYTES)
+    return _strict_json_load(
+        io.BytesIO(raw), f"JSON argument {path}")
 
 
 def _fetch_lock_unspent_or_refuse(ledger, vault_id, action):
@@ -7670,8 +7719,9 @@ def _main(argv=None):
     ledger = Ledger.load(args.ledger)
     try:
         if args.command == "propose":
-            with open(args.mldsa_pubkey_hex_file) as fh:
-                mldsa_pubkey_hex = fh.read().strip()
+            mldsa_pubkey_hex = _read_hex_cli_file(
+                args.mldsa_pubkey_hex_file, "ML-DSA pubkey hex file",
+                2 * ML_DSA_65_PUBLIC_KEY_BYTES)
             out = ledger.propose(args.asset, args.value_cents,
                                  args.btc_price_cents, now,
                                  args.user_pubkey_hex,
@@ -7710,8 +7760,9 @@ def _main(argv=None):
             vault = ledger._vault(args.vault_id)
             ledger._require_bound_vault_address(
                 vault, args.vault_address, "lock broadcast")
-            with open(args.raw_tx_hex_file) as fh:
-                raw_hex = fh.read().strip()
+            raw_hex = _read_hex_cli_file(
+                args.raw_tx_hex_file, "raw tx hex file",
+                MAX_RAW_TX_HEX_CHARS)
             try:
                 # Validate + every ledger refusal first: a lock
                 # the ledger would not book (wrong state, a
@@ -7739,8 +7790,9 @@ def _main(argv=None):
                 vault, vault.get("vault_address"), "refund")
             ledger._require_bound_payout_address(
                 vault, args.user_address, "refund")
-            with open(args.raw_tx_hex_file) as fh:
-                raw_hex = fh.read().strip()
+            raw_hex = _read_hex_cli_file(
+                args.raw_tx_hex_file, "raw tx hex file",
+                MAX_RAW_TX_HEX_CHARS)
             try:
                 evidence = _signet.validate_raw_refund_tx(
                     raw_hex, args.lock_txid, args.lock_vout,
@@ -7758,10 +7810,13 @@ def _main(argv=None):
                                           "mint", require_pin=True)
             lock_unspent = _fetch_lock_unspent_or_refuse(
                 ledger, args.vault_id, "mint")
-            with open(args.mldsa_signature_hex_file) as fh:
-                mldsa_hex = fh.read().strip()
-            with open(args.mldsa_pubkey_hex_file) as fh:
-                mldsa_pubkey_hex = fh.read().strip()
+            mldsa_hex = _read_hex_cli_file(
+                args.mldsa_signature_hex_file,
+                "ML-DSA signature hex file",
+                2 * ML_DSA_65_SIGNATURE_BYTES)
+            mldsa_pubkey_hex = _read_hex_cli_file(
+                args.mldsa_pubkey_hex_file, "ML-DSA pubkey hex file",
+                2 * ML_DSA_65_PUBLIC_KEY_BYTES)
             out = ledger.mint(args.vault_id,
                               _load_json_arg(args.attestation_json),
                               args.oracle_pubkey_hex, now,
@@ -7781,10 +7836,13 @@ def _main(argv=None):
             # confirm, and a clean burn would erase the claim.
             lock_unspent = _fetch_lock_unspent_or_refuse(
                 ledger, args.vault_id, "burn")
-            with open(args.mldsa_signature_hex_file) as fh:
-                mldsa_hex = fh.read().strip()
-            with open(args.mldsa_pubkey_hex_file) as fh:
-                mldsa_pubkey_hex = fh.read().strip()
+            mldsa_hex = _read_hex_cli_file(
+                args.mldsa_signature_hex_file,
+                "ML-DSA signature hex file",
+                2 * ML_DSA_65_SIGNATURE_BYTES)
+            mldsa_pubkey_hex = _read_hex_cli_file(
+                args.mldsa_pubkey_hex_file, "ML-DSA pubkey hex file",
+                2 * ML_DSA_65_PUBLIC_KEY_BYTES)
             out = ledger.burn(args.vault_id, args.user_pubkey_hex,
                               args.schnorr_signature_hex, mldsa_hex, now,
                               mldsa_pubkey_hex=mldsa_pubkey_hex,
@@ -7839,8 +7897,9 @@ def _main(argv=None):
                 raise LedgerError(
                     "release-broadcast needs chain-checked lock "
                     "evidence (lock-chain first)")
-            with open(args.raw_tx_hex_file) as fh:
-                raw_hex = fh.read().strip()
+            raw_hex = _read_hex_cli_file(
+                args.raw_tx_hex_file, "raw tx hex file",
+                MAX_RAW_TX_HEX_CHARS)
             common = (vault["lock_txid"], lock_ev["vout_index"],
                       lock_ev["vault_address"], vault["locked_sats"],
                       args.user_address,
@@ -7885,8 +7944,9 @@ def _main(argv=None):
                     "refund-broadcast needs a recorded refund and "
                     "chain-checked lock evidence (refund-record + "
                     "lock-chain first)")
-            with open(args.raw_tx_hex_file) as fh:
-                raw_hex = fh.read().strip()
+            raw_hex = _read_hex_cli_file(
+                args.raw_tx_hex_file, "raw tx hex file",
+                MAX_RAW_TX_HEX_CHARS)
             common = (vault["lock_txid"], lock_ev["vout_index"],
                       lock_ev["vault_address"], vault["locked_sats"],
                       args.user_address, recorded["locktime_unix"],
@@ -7988,8 +8048,9 @@ def _main(argv=None):
                 raise LedgerError(
                     "seizure-broadcast needs chain-checked lock "
                     "evidence (lock-chain first)")
-            with open(args.raw_tx_hex_file) as fh:
-                raw_hex = fh.read().strip()
+            raw_hex = _read_hex_cli_file(
+                args.raw_tx_hex_file, "raw tx hex file",
+                MAX_RAW_TX_HEX_CHARS)
             common = (vault["lock_txid"], lock_ev["vout_index"],
                       lock_ev["vault_address"], vault["locked_sats"],
                       args.max_onchain_fee_sats)
