@@ -160,7 +160,7 @@ covering a gap to CR 95% exactly on a US$ 1M supply, and the AMM swap
 | [PHASE1_PLAN.md](PHASE1_PLAN.md) | Phase 1 qBTC prototype plan: Signet, mSPY + mAAPL, demo-sized mints, P2WSH variant |
 | [README.md](README.md) | This file |
 | [simulate.py](simulate.py) | Collateral + mint + cost simulation (verified) |
-| [tests/](tests/) | Unit tests: `test_simulate.py` + `test_ledger.py` + `test_signet.py` + `test_oracle_fetch.py` + `test_mldsa.py` + `test_vault_cli.py` + `test_runbook.py` (467 tests) |
+| [tests/](tests/) | Unit tests: `test_simulate.py` + `test_ledger.py` + `test_signet.py` + `test_oracle_fetch.py` + `test_mldsa.py` + `test_vault_cli.py` + `test_runbook.py` (469 tests) |
 | [prototype/](prototype/) | Phase 1 Rust vault: `mirror-vault` crate — `VaultTerms` integer-satoshi mint math + MuSig2 key aggregation + BIP 341 Taproot tweak and bech32m P2TR funding address + Taproot key-path release spend built and MuSig2-signed offline + P2WSH 2-of-2 ECDSA multisig vault variant + ML-DSA-65 hybrid mint/burn authorisation, pinned against a Wycheproof test vector, the single-oracle price attestation (canonical JSON + BIP 340 Schnorr, freshness and dispersion gates), and `ledger.py`, the Phase 1 CLI + local ledger (lifecycle state machine, pure-Python BIP 340 attestation verification, insurance-fund draw/haircut accounting) (62 Rust tests, clippy clean) |
 | [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md) | Bite-size issues for contributors |
 | [LICENSE](LICENSE) | MIT |

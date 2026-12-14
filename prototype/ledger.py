@@ -8127,7 +8127,7 @@ def _cli_signet_error(exc):
     return LedgerError(str(exc))
 
 
-def _main(argv=None):
+def _build_parser():
     parser = argparse.ArgumentParser(
         description="Satoshi Mirror Phase 1 ledger (Signet prototype, "
                     "accounting only, no real value)")
@@ -8330,7 +8330,12 @@ def _main(argv=None):
 
     sub.add_parser("status")
 
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _main(argv=None, args=None):
+    if args is None:
+        args = _build_parser().parse_args(argv)
     now = args.now if args.now is not None else int(time.time())
     ledger = Ledger.load(args.ledger)
     # A broadcast POST is the one CLI side effect a later refusal
@@ -8919,52 +8924,42 @@ def _ledger_file_lock(ledger_path, blocking=True):
         fh.close()  # closing releases the flock
 
 
-def _peek_ledger_path(argv):
-    """The --ledger value argparse will use, or the default.
-
-    The lock must be held before _main loads the state, so
-    main() peeks at the option -- but argparse accepts any
-    unambiguous prefix of a long option, and until
-    2026-12-13 the peek recognised only ``--ledger`` and
-    ``--ledger=...``: ``--led <path> fund 100`` locked the
-    default ledger's lock file and booked against ``<path>``
-    while another command held ``<path>``'s lock
-    (reproduced), re-opening exactly the lost-update race
-    the lock exists to close. Mirror argparse here: any
-    prefix of ``--ledger`` (``--l`` is unambiguous against
-    ``--help``/``--now``), in either form, but only before
-    the subcommand -- a ``--led`` after it is a subcommand
-    argument or value, never this option.
-    """
-    ledger_path = "prototype/ledger-state.json"
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if not arg.startswith("--"):
-            break  # the subcommand; options end here
-        name, eq, value = arg[2:].partition("=")
-        if name and "ledger".startswith(name):
-            if eq:
-                ledger_path = value
-            elif i + 1 < len(argv):
-                ledger_path = argv[i + 1]
-                i += 1
-        elif not eq:
-            i += 1  # skip this option's value (e.g. --now)
-        i += 1
-    return ledger_path
-
-
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if "-h" in argv or "--help" in argv:
-        return _main(argv)
-    # Peek at --ledger (argparse owns real validation in _main);
-    # the lock must be held before _main loads the state.
-    ledger_path = _peek_ledger_path(argv)
+    # Parse before taking the lock: parsing has no side
+    # effects, while the lock creates ``<ledger>.lock``.
+    # Until 2026-12-14 main() locked first (peeking at
+    # --ledger, prefixes and all) and parsed inside, so an
+    # invalid command, a bad integer and -- the case the
+    # status gate promised to leave clean -- a mistyped
+    # --ledger path on a read-only status/dry-run all
+    # created the lock file beside books that do not exist
+    # (reproduced: the typo directory held typo.json.lock).
+    # argparse also owns --help and every prefix spelling
+    # now, so the peek and its divergence risk are gone.
+    args = _build_parser().parse_args(argv)
+    read_only = args.command == "status" \
+        or getattr(args, "dry_run", False)
+    if read_only and not os.path.lexists(args.ledger):
+        # A read/rehearsal against books that do not exist
+        # refuses before the lock file is created, creating
+        # nothing at all. lexists, not exists: a dangling
+        # symlink or FIFO at the path is present and must
+        # reach the load gates that refuse it by name. A
+        # writer creating the books between this check and
+        # the lock only makes the refusal spurious -- the
+        # operator re-runs; no state is touched either way.
+        # The in-dispatch status check stays as the guard
+        # for books deleted after this point.
+        print(f"refused: ledger state {args.ledger} does not "
+              "exist; status and --dry-run read existing "
+              "books only (check the --ledger path -- a "
+              "writing command such as propose/fund starts "
+              "a fresh ledger)", file=sys.stderr)
+        return 1
     try:
-        with _ledger_file_lock(ledger_path):
-            return _main(argv)
+        with _ledger_file_lock(args.ledger):
+            return _main(argv, args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1

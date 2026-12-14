@@ -2126,6 +2126,26 @@
   creates the key on first use. 1 new Python test (467
   total), `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+- Parse-before-lock gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The status/dry-run gates
+  promised reads and rehearsals leave the books untouched
+  and a mistyped `--ledger` path creates nothing, but
+  `main()` took the ledger lock -- creating
+  `<ledger>.lock` -- before argparse ran, so a bogus
+  command, a bad integer and the mistyped-path status all
+  left a lock file beside books that do not exist
+  (reproduced: the typo directory held `typo.json.lock`).
+  Parsing is side-effect free and now runs first (argparse
+  owns `--help` and every `--led` prefix spelling, so the
+  hand-rolled lock peek and its divergence risk are
+  deleted), and a status/dry-run against a missing state
+  file refuses before the lock is created, creating
+  nothing at all; a present-but-wrong object (dangling
+  symlink, FIFO) still reaches the load gates that refuse
+  it by name. 2 new Python tests (469 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

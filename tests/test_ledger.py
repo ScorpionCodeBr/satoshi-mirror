@@ -5247,6 +5247,12 @@ class TestStaleWriterGate(unittest.TestCase):
             self.assertEqual(leftovers, [])
 
     def test_ledger_option_prefix_locks_the_named_file(self):
+        # main() parses before locking, so the lock is taken
+        # on exactly the path argparse resolved -- every
+        # prefix spelling included. Until 2026-12-14 a
+        # hand-rolled peek mirrored argparse here and could
+        # diverge from it; the parser is now the only
+        # resolver, so pin its answers.
         path = os.path.join("some", "ledger.json")
         for argv in (["--ledger", path, "fund", "1"],
                      ["--ledger=" + path, "fund", "1"],
@@ -5254,12 +5260,18 @@ class TestStaleWriterGate(unittest.TestCase):
                      ["--l=" + path, "fund", "1"],
                      ["--now", str(NOW), "--led", path,
                       "fund", "1"]):
-            self.assertEqual(L._peek_ledger_path(argv), path,
-                             msg=str(argv))
-        # After the subcommand it is not this option.
-        self.assertEqual(
-            L._peek_ledger_path(["fund", "1", "--led", path]),
-            "prototype/ledger-state.json")
+            self.assertEqual(
+                L._build_parser().parse_args(argv).ledger, path,
+                msg=str(argv))
+        # After the subcommand it is not this option: the
+        # stray --led is a parse error, never a silent
+        # booking against the default ledger.
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                L._build_parser().parse_args(
+                    ["fund", "1", "--led", path])
 
 
 class TestStateFileBoundsGate(unittest.TestCase):
@@ -6096,14 +6108,63 @@ class TestDryRunRecordsNothingGate(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(err):
                 rc = L.main(["--ledger", path, "status"])
-            created = os.path.exists(path)
+            created = os.listdir(tmp)
             # A writing command still starts fresh books there.
             with contextlib.redirect_stdout(io.StringIO()):
                 fund_rc = L.main(["--ledger", path, "fund", "500"])
         self.assertEqual(rc, 1)
         self.assertIn("does not exist", err.getvalue())
-        self.assertFalse(created)
+        # Nothing at all -- not even the <ledger>.lock file
+        # the lock-first main() used to create beside the
+        # typo before the refusal (reproduced 2026-12-14).
+        self.assertEqual(created, [])
         self.assertEqual(fund_rc, 0)
+
+    def test_invalid_invocation_creates_no_lock_file(self):
+        # main() took the ledger lock before argparse ran,
+        # so a bogus command or a bad integer created
+        # <ledger>.lock beside books that do not exist
+        # (reproduced 2026-12-14). Parsing is side-effect
+        # free and now runs first; the --led prefix spelling
+        # argparse accepts still books against that path.
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            for argv in (["--ledger", path, "bogus"],
+                         ["--ledger", path, "fund", "notanint"]):
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        L.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(os.listdir(tmp), [])
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = L.main(["--led", path, "fund", "500"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.exists(path))
+
+    def test_dry_run_missing_ledger_creates_nothing(self):
+        # The broadcast dry-run promise is "sends and records
+        # nothing"; against a mistyped --ledger path it
+        # still created the lock file before refusing on
+        # the unknown vault (reproduced 2026-12-14). A
+        # rehearsal reads existing books only, like status.
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "typo.json")
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = L.main(
+                    ["--ledger", path, "lock-broadcast",
+                     "ab" * 32, "tb1p" + "q" * 58,
+                     os.path.join(tmp, "raw.hex"), "--dry-run"])
+            created = os.listdir(tmp)
+        self.assertEqual(rc, 1)
+        self.assertIn("does not exist", err.getvalue())
+        self.assertEqual(created, [])
 
 
 if __name__ == "__main__":
