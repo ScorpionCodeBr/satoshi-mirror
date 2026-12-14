@@ -5870,5 +5870,89 @@ class TestBroadcastAttemptWriteAhead(unittest.TestCase):
                 vault, self._lock_evidence(vault, TXID))
 
 
+class TestImmatureRefundBroadcastGate(unittest.TestCase):
+    """An immature refund refuses before the write-ahead attempt.
+
+    Maturity is decidable locally, but until 2026-12-14 the
+    only gate sat inside ``broadcast_refund_tx`` -- after the
+    CLI had recorded and saved the broadcast attempt -- so an
+    immature ``refund-broadcast`` reported a plain "wait for
+    maturity" refusal while leaving an unresolved attempt on
+    disk (reproduced), pinning the vault and blocking mint
+    over a POST that provably never happened.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+    BOUND = TestVaultAddressBinding.BOUND
+
+    def _run_refund_broadcast(self, tmp, now):
+        import contextlib
+        import io
+        from unittest import mock
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        record_refund_for(led, vault)
+        led.lock_verified(
+            vault["vault_id"],
+            {"txid": TXID,
+             "locked_sats": vault["required_lock_sats"],
+             "confirmations": 3, "vault_address": self.BOUND,
+             "vout_index": 1}, NOW)
+        evidence = dict(vault["refund_evidence"])
+        path = os.path.join(tmp, "ledger.json")
+        led.save(path)
+        raw = os.path.join(tmp, "tx.hex")
+        with open(raw, "w") as fh:
+            fh.write("00")
+        posts = []
+
+        def fake_broadcast(*a, **k):
+            posts.append(True)
+            return dict(evidence, broadcast=True)
+
+        err = io.StringIO()
+        with mock.patch.object(
+                L._signet, "validate_raw_refund_tx",
+                lambda *a, **k: dict(evidence)), \
+                mock.patch.object(
+                    L._signet, "broadcast_refund_tx",
+                    fake_broadcast), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(["--ledger", path, "--now", str(now),
+                         "refund-broadcast", vault["vault_id"],
+                         OWNER_PAYOUT, raw])
+        loaded = L.Ledger.load(path)
+        return (rc, len(posts), err.getvalue(),
+                loaded.state["vaults"][vault["vault_id"]],
+                loaded.status())
+
+    def test_immature_refund_records_no_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, posts, err, vault, status = \
+                self._run_refund_broadcast(tmp, NOW)
+        self.assertEqual(rc, 1)
+        self.assertEqual(posts, 0)
+        self.assertIn("has not matured", err)
+        self.assertNotIn("broadcast_attempt", vault)
+        self.assertNotIn("refund_broadcast", vault)
+        self.assertEqual(
+            status["broadcast_attempt_unresolved_vaults"], [])
+
+    def test_mature_refund_still_broadcasts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, posts, err, vault, status = \
+                self._run_refund_broadcast(
+                    tmp, NOW + 7 * 86_400)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(posts, 1)
+        self.assertIn("refund_broadcast", vault)
+        self.assertNotIn("broadcast_attempt", vault)
+        self.assertEqual(
+            status["broadcast_attempt_unresolved_vaults"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

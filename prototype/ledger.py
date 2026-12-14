@@ -151,8 +151,9 @@ What is verified here, and what is not (stated plainly):
 - Refund settlement closes that loop (R3, third slice):
   ``refund-broadcast`` sends the recorded refund only after its
   locktime matures (every local refusal -- bound payout,
-  settleable state, exact recorded txid -- decided before the
-  POST), and ``refund-chain`` / ``refund_verified`` book its
+  settleable state, exact recorded txid, maturity -- decided
+  before the write-ahead attempt and the POST), and
+  ``refund-chain`` / ``refund_verified`` book its
   confirmation as LOCKED -> REFUNDED, paying the full lock
   minus the miner fee, supply untouched because nothing was
   minted. Settlement accepts the recorded txid and no other
@@ -8604,6 +8605,21 @@ def _main(argv=None):
                     "refund-broadcast needs a recorded refund and "
                     "chain-checked lock evidence (refund-record + "
                     "lock-chain first)")
+            if now < recorded["locktime_unix"]:
+                # Maturity is decidable locally, so it is decided
+                # before the write-ahead attempt: until
+                # 2026-12-14 the only maturity gate sat inside
+                # broadcast_refund_tx, after the attempt was
+                # recorded and saved, so an immature
+                # refund-broadcast reported a plain "wait for
+                # maturity" refusal while leaving an unresolved
+                # attempt on disk (reproduced) -- pinning the
+                # vault and blocking mint over a POST that
+                # provably never happened.
+                raise LedgerError(
+                    f"refund locktime {recorded['locktime_unix']} "
+                    f"has not matured at {now}; the network would "
+                    "reject it as non-final -- wait for maturity")
             raw_hex = _read_hex_cli_file(
                 args.raw_tx_hex_file, "raw tx hex file",
                 MAX_RAW_TX_HEX_CHARS)

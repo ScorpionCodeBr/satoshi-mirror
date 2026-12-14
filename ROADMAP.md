@@ -2063,6 +2063,21 @@
   recover by re-booking the same txid, which clears the
   field. 2 new Python tests (460 total), `simulate.py`
   exit 0. WP5 still blocked only on faucet coins.
+- Immature-refund broadcast attempt gate DONE 2026-12-14
+  (Mirror loop, auto-upload regime): premise check on the
+  WP5 bottleneck (width frozen, no new asset). Refund
+  maturity is decidable locally, but the only gate sat
+  inside `broadcast_refund_tx` -- after the CLI recorded
+  and saved the write-ahead attempt -- so an immature
+  `refund-broadcast` reported a plain "wait for maturity"
+  refusal while leaving an unresolved attempt on disk
+  (reproduced), pinning the vault and blocking mint over
+  a POST that provably never happened. The CLI now checks
+  maturity against the recorded locktime before recording
+  any attempt (dry-run included); a mature refund still
+  broadcasts and clears the attempt. 2 new Python tests
+  (462 total), `simulate.py` exit 0. WP5 still blocked
+  only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
