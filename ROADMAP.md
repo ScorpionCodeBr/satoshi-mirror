@@ -1819,6 +1819,30 @@
   / BTC ~US$ 47k; the spread cap still judges plausibility).
   5 new Python tests (424 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- Verifier-output gate DONE 2026-12-14 (Mirror loop, auto-upload
+  regime): premise check on the WP5 bottleneck (width frozen, no
+  new asset). The ML-DSA-65 half of every mint/burn trusted the
+  `mirror-mldsa` exit code alone: a stale or wrong binary at the
+  build-output path that printed anything and exited 0 authorised
+  the operation, captured output was buffered unbounded before
+  any check ran, non-UTF-8 output crashed with
+  `UnicodeDecodeError` instead of refusing, stderr was quoted
+  whole into the refusal, `pubkey`/`sign` returned whatever text
+  the binary printed (multi-line garbage included), spaced hex
+  Python validated was passed raw to a Rust decoder that rejects
+  it, a string message or non-text seed crashed with
+  `AttributeError`/`TypeError`, and the mint-digest asset prefix
+  counted characters where `pqc.rs` counts bytes (all
+  reproduced with fake binaries). `verify` now accepts only the
+  real binary's exact protocol -- silence on both streams, exit
+  0 or 1 -- both pipes drain under size caps (stdout 16 KiB,
+  stderr 4 KiB) inside one deadline, undecodable output refuses
+  as `MldsaError`, `pubkey`/`sign` output must be exactly one
+  hex value of the right size, inputs are canonicalised from the
+  validated bytes and typed before the binary runs, and the
+  asset prefix counts UTF-8 bytes. 4 new Python tests (428
+  total), `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -11,8 +11,18 @@ digests and runs that binary, failing closed:
 
 - binary missing / not executable / timeout / malformed input
   -> ``MldsaError`` (the ledger refuses the burn);
-- binary exit 1 -> ``False`` (signature does not verify);
-- binary exit 0 -> ``True``.
+- binary exit 1 with no output -> ``False`` (does not verify);
+- binary exit 0 with no output -> ``True``.
+
+The exit code alone is never the answer: a stale or wrong binary
+at the build-output path that prints anything and exits 0 is not a
+verifier, so ``verify`` accepts only the real binary's exact
+protocol (silence on stdout and stderr, exit 0 or 1), output is
+read under size caps and a deadline, non-UTF-8 output refuses
+instead of crashing, and ``pubkey``/``sign`` output must be
+exactly one hex value of the right size. Inputs are canonicalised
+(lowercase hex, no whitespace) before they cross to the binary,
+so the bytes Python validated are the bytes Rust decodes.
 
 The burn digest is byte-identical to ``pqc.rs``
 ``burn_authorisation_message``: SHA-256 of
@@ -35,13 +45,25 @@ the Rust terms and the ledger row.
 
 import hashlib
 import os
+import selectors
 import subprocess
+import time
+from collections import namedtuple
 
 ML_DSA_65_PUBLIC_KEY_BYTES = 1_952
 ML_DSA_65_SIGNATURE_BYTES = 3_309
 BURN_DOMAIN = b"SATOSHI-MIRROR/ML-DSA-65/BURN/v1"
 MINT_DOMAIN = b"SATOSHI-MIRROR/ML-DSA-65/MINT/v1"
 _TIMEOUT_SECS = 30
+_SEED_BYTES = 32
+# Legitimate output is tiny: verify prints nothing, pubkey one
+# 3,904-char hex line, sign one 6,618-char hex line. Caps leave
+# headroom while bounding what a broken binary can make us buffer.
+_MAX_STDOUT_BYTES = 16 * 1024
+_MAX_STDERR_BYTES = 4 * 1024
+_STDERR_SNIPPET_CHARS = 200
+
+_Proc = namedtuple("_Proc", "returncode stdout stderr")
 
 
 class MldsaError(Exception):
@@ -61,7 +83,8 @@ def _vault_id_bytes(vault_id_hex):
 def _uint(value, bits, name):
     if not isinstance(value, int) or isinstance(value, bool) \
             or not 0 <= value < 2**bits:
-        raise MldsaError(f"{name} out of u{bits} range: {value!r}")
+        raise MldsaError(
+            f"{name} out of u{bits} range: {value!r:.80}")
     return value.to_bytes(bits // 8, "big")
 
 
@@ -83,11 +106,21 @@ def mint_digest(vault_id_hex, asset, minted_value_usd_cents,
     An overfunded vault therefore mints under the same signature;
     the excess stays locked and is released at burn.
     """
-    if not isinstance(asset, str) or not 0 < len(asset) < 256:
-        raise MldsaError(f"asset must be 1..255 chars: {asset!r}")
+    # The length prefix counts bytes (pqc.rs: asset.len() on a
+    # Rust String), so count bytes here too: a 200-char non-ASCII
+    # asset is 400 bytes and must refuse, not prefix 200 over a
+    # 400-byte field no Rust signer would reproduce.
+    try:
+        asset_bytes = asset.encode() if isinstance(asset, str) else b""
+    except UnicodeEncodeError as exc:
+        raise MldsaError(f"asset is not encodable UTF-8: {exc}")
+    if not 0 < len(asset_bytes) < 256:
+        raise MldsaError(
+            f"asset must be 1..255 UTF-8 bytes, got "
+            f"{len(asset_bytes)}: {asset!r:.80}")
     return hashlib.sha256(
         MINT_DOMAIN + _vault_id_bytes(vault_id_hex)
-        + bytes([len(asset)]) + asset.encode()
+        + bytes([len(asset_bytes)]) + asset_bytes
         + _uint(minted_value_usd_cents, 64, "minted_value_usd_cents")
         + _uint(collateral_ratio_bps, 32, "collateral_ratio_bps")
         + _uint(btc_price_usd_cents, 64, "btc_price_usd_cents")
@@ -119,38 +152,155 @@ def find_binary(explicit=None):
         "unverified ML-DSA-65 authorisation")
 
 
-def _run(mode, lines, binary=None):
-    path = find_binary(binary)
+def _hex_field(value, size, name):
+    """Validate hex of exactly ``size`` bytes; return canonical form.
+
+    ``bytes.fromhex`` tolerates whitespace and uppercase that the
+    Rust ``hex::decode`` rejects, so what crosses to the binary is
+    re-encoded from the validated bytes, never the caller's string.
+    """
+    if not isinstance(value, str):
+        raise MldsaError(f"ML-DSA-65 {name} is not hex text: "
+                         f"{type(value).__name__}")
     try:
-        proc = subprocess.run(
-            [path, mode], input="\n".join(lines) + "\n",
-            capture_output=True, text=True, timeout=_TIMEOUT_SECS)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        raw = bytes.fromhex(value)
+    except ValueError as exc:
+        raise MldsaError(f"ML-DSA-65 {name} is not hex: {exc}")
+    if len(raw) != size:
+        raise MldsaError(
+            f"ML-DSA-65 {name} must be {size} bytes, got {len(raw)}")
+    return raw.hex()
+
+
+def _message_bytes(message):
+    if isinstance(message, (bytes, bytearray, memoryview)):
+        return bytes(message)
+    raise MldsaError(
+        f"message must be bytes, got {type(message).__name__}")
+
+
+def _stderr_snippet(stderr):
+    return stderr.strip()[:_STDERR_SNIPPET_CHARS]
+
+
+def _run(mode, lines, binary=None):
+    """Run the binary with bounded output and a total deadline.
+
+    ``subprocess.run(capture_output=True)`` buffers whatever the
+    binary prints before any check sees it, and ``text=True``
+    raises ``UnicodeDecodeError`` on non-UTF-8 output -- a crash,
+    not a refusal. Here both pipes are drained under size caps,
+    the whole exchange shares one deadline, and undecodable
+    output is an ``MldsaError`` like every other malformation.
+    """
+    path = find_binary(binary)
+    payload = ("\n".join(lines) + "\n").encode()
+    try:
+        proc = subprocess.Popen(
+            [path, mode], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
         raise MldsaError(f"mirror-mldsa {mode} failed to run: {exc}")
-    return proc
+    caps = {proc.stdout: _MAX_STDOUT_BYTES,
+            proc.stderr: _MAX_STDERR_BYTES}
+    buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+    deadline = time.monotonic() + _TIMEOUT_SECS
+    overflow = None
+    selector = selectors.DefaultSelector()
+    try:
+        for stream in buffers:
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ)
+        os.set_blocking(proc.stdin.fileno(), False)
+        selector.register(proc.stdin, selectors.EVENT_WRITE)
+        sent = 0
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                raise MldsaError(
+                    f"mirror-mldsa {mode} timed out after "
+                    f"{_TIMEOUT_SECS}s")
+            for key, _ in selector.select(remaining):
+                stream = key.fileobj
+                if stream is proc.stdin:
+                    try:
+                        sent += os.write(
+                            stream.fileno(), payload[sent:sent + 8192])
+                    except (BlockingIOError, BrokenPipeError):
+                        sent = len(payload)
+                    if sent >= len(payload):
+                        selector.unregister(stream)
+                        stream.close()
+                    continue
+                try:
+                    chunk = os.read(stream.fileno(), 8192)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(stream)
+                    stream.close()
+                    continue
+                buffers[stream] += chunk
+                if len(buffers[stream]) > caps[stream]:
+                    overflow = ("stdout" if stream is proc.stdout
+                                else "stderr")
+                    proc.kill()
+                    selector.close()
+                    proc.wait()
+                    raise MldsaError(
+                        f"mirror-mldsa {mode} {overflow} exceeds "
+                        f"{caps[stream]} bytes; refusing")
+        try:
+            returncode = proc.wait(
+                timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise MldsaError(
+                f"mirror-mldsa {mode} timed out after "
+                f"{_TIMEOUT_SECS}s")
+    finally:
+        selector.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+    try:
+        stdout = bytes(buffers[proc.stdout]).decode()
+        stderr = bytes(buffers[proc.stderr]).decode()
+    except UnicodeDecodeError as exc:
+        raise MldsaError(
+            f"mirror-mldsa {mode} output is not UTF-8: {exc}")
+    return _Proc(returncode, stdout, stderr)
 
 
 def verify(pubkey_hex, signature_hex, message, binary=None):
     """True/False for a well-formed check; MldsaError otherwise."""
-    for name, value, size in (
-            ("pubkey", pubkey_hex, ML_DSA_65_PUBLIC_KEY_BYTES),
-            ("signature", signature_hex, ML_DSA_65_SIGNATURE_BYTES)):
-        try:
-            raw = bytes.fromhex(value)
-        except (ValueError, TypeError) as exc:
-            raise MldsaError(f"ML-DSA-65 {name} is not hex: {exc}")
-        if len(raw) != size:
-            raise MldsaError(
-                f"ML-DSA-65 {name} must be {size} bytes, got {len(raw)}")
-    proc = _run("verify", [pubkey_hex, signature_hex, message.hex()],
+    pubkey = _hex_field(pubkey_hex, ML_DSA_65_PUBLIC_KEY_BYTES,
+                        "pubkey")
+    signature = _hex_field(signature_hex, ML_DSA_65_SIGNATURE_BYTES,
+                           "signature")
+    proc = _run("verify",
+                [pubkey, signature, _message_bytes(message).hex()],
                 binary)
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 1:
-        return False
+    if proc.returncode in (0, 1):
+        # The real binary is silent on both streams; anything
+        # printed means this is not (only) the verifier answering,
+        # so its exit code authorises nothing.
+        if proc.stdout or proc.stderr:
+            raise MldsaError(
+                f"mirror-mldsa verify printed output (exit "
+                f"{proc.returncode}); refusing to treat it as a "
+                f"verdict: {_stderr_snippet(proc.stdout + proc.stderr)}")
+        return proc.returncode == 0
     raise MldsaError(
         f"mirror-mldsa verify error (exit {proc.returncode}): "
-        f"{proc.stderr.strip()}")
+        f"{_stderr_snippet(proc.stderr)}")
 
 
 def verify_burn(pubkey_hex, signature_hex, vault_id_hex, release_sats,
@@ -170,20 +320,38 @@ def verify_mint(pubkey_hex, signature_hex, vault_id_hex, asset,
                               lock_sats, created_at_unix), binary)
 
 
+def _hex_output(proc, mode, size, name):
+    if proc.returncode != 0:
+        raise MldsaError(
+            f"mirror-mldsa {mode} (exit {proc.returncode}): "
+            f"{_stderr_snippet(proc.stderr)}")
+    if proc.stderr:
+        raise MldsaError(
+            f"mirror-mldsa {mode} printed to stderr; refusing: "
+            f"{_stderr_snippet(proc.stderr)}")
+    text = proc.stdout.strip()
+    if any(ch.isspace() for ch in text):
+        raise MldsaError(
+            f"mirror-mldsa {mode} output is not one hex value: "
+            f"{text[:80]!r}")
+    return _hex_field(text, size, name)
+
+
 def pubkey_from_seed(seed_hex, binary=None):
     """Operator/test helper; the seed goes over stdin, never argv."""
-    proc = _run("pubkey", [seed_hex], binary)
-    if proc.returncode != 0:
-        raise MldsaError(f"mirror-mldsa pubkey: {proc.stderr.strip()}")
-    return proc.stdout.strip()
+    seed = _hex_field(seed_hex, _SEED_BYTES, "seed")
+    proc = _run("pubkey", [seed], binary)
+    return _hex_output(proc, "pubkey", ML_DSA_65_PUBLIC_KEY_BYTES,
+                       "pubkey")
 
 
 def sign(seed_hex, message, binary=None):
     """Operator/test helper; the seed goes over stdin, never argv."""
-    proc = _run("sign", [seed_hex, message.hex()], binary)
-    if proc.returncode != 0:
-        raise MldsaError(f"mirror-mldsa sign: {proc.stderr.strip()}")
-    return proc.stdout.strip()
+    seed = _hex_field(seed_hex, _SEED_BYTES, "seed")
+    proc = _run("sign",
+                [seed, _message_bytes(message).hex()], binary)
+    return _hex_output(proc, "sign", ML_DSA_65_SIGNATURE_BYTES,
+                       "signature")
 
 
 def main(argv=None):

@@ -9,7 +9,9 @@ which is the fail-closed point.
 
 import hashlib
 import os
+import stat
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
@@ -76,6 +78,26 @@ class TestMintDigest(unittest.TestCase):
         with self.assertRaises(mldsa.MldsaError):
             mldsa.mint_digest(VAULT_ID, "", *self.TERMS[1:])
 
+    def test_asset_length_prefix_counts_utf8_bytes(self):
+        # pqc.rs prefixes asset.len() (bytes). A 200-char asset of
+        # 2-byte characters is 400 bytes: it must refuse, not
+        # prefix 200 over a 400-byte field.
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.mint_digest(VAULT_ID, "\u00e9" * 200, *self.TERMS[1:])
+        asset = "\u00e9" * 127  # 254 bytes, inside the u8 prefix
+        expected = hashlib.sha256(
+            b"SATOSHI-MIRROR/ML-DSA-65/MINT/v1"
+            + bytes.fromhex(VAULT_ID) + bytes([254])
+            + asset.encode()
+            + (1_000).to_bytes(8, "big")
+            + (18_000).to_bytes(4, "big")
+            + (4_750_000).to_bytes(8, "big")
+            + (37_895).to_bytes(8, "big")
+            + (1_766_000_000).to_bytes(8, "big")).digest()
+        self.assertEqual(
+            mldsa.mint_digest(VAULT_ID, asset, *self.TERMS[1:]),
+            expected)
+
 
 class TestFailClosed(unittest.TestCase):
     def test_missing_binary_refuses(self):
@@ -87,6 +109,84 @@ class TestFailClosed(unittest.TestCase):
             mldsa.verify("00" * 100, "00" * 3309, bytes(32))
         with self.assertRaises(mldsa.MldsaError):
             mldsa.verify("00" * 1952, "00" * 100, bytes(32))
+
+
+class TestVerifierOutputGate(unittest.TestCase):
+    """The exit code alone is never the verdict.
+
+    A stale or wrong binary at the build-output path that prints
+    anything and exits 0 used to authorise a mint/burn; unbounded
+    captured output could exhaust memory before any check ran,
+    non-UTF-8 output crashed with UnicodeDecodeError instead of
+    refusing, stderr was quoted whole into the refusal, and
+    pubkey/sign returned whatever text the binary printed.
+    """
+
+    def _fake(self, body):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "mirror-mldsa")
+        with open(path, "w") as fh:
+            fh.write("#!/usr/bin/env python3\n" + body)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+        return path
+
+    def test_verify_accepts_only_silent_exit_0_or_1(self):
+        silent_ok = self._fake("import sys; sys.stdin.read()\n")
+        self.assertTrue(mldsa.verify(
+            "00" * 1952, "00" * 3309, bytes(32), binary=silent_ok))
+        silent_no = self._fake(
+            "import sys; sys.stdin.read(); sys.exit(1)\n")
+        self.assertFalse(mldsa.verify(
+            "00" * 1952, "00" * 3309, bytes(32), binary=silent_no))
+        for body in (
+                "print('not a verifier')\n",
+                "import sys; print('no', file=sys.stderr); "
+                "sys.exit(1)\n",
+                "import sys; sys.stdout.buffer.write(b'\\xff\\xfe')\n",
+                "print('x' * 100000)\n",
+                "import sys; print('e' * 100000, file=sys.stderr); "
+                "sys.exit(2)\n"):
+            with self.assertRaises(mldsa.MldsaError):
+                mldsa.verify("00" * 1952, "00" * 3309, bytes(32),
+                             binary=self._fake(body))
+
+    def test_pubkey_and_sign_output_must_be_one_hex_value(self):
+        good = self._fake("print('AB' * 1952)\n")
+        self.assertEqual(mldsa.pubkey_from_seed(SEED, binary=good),
+                         "ab" * 1952)
+        for body in ("print('not a verifier')\n",
+                     "print('ab' * 1952); print('extra')\n",
+                     "print('ab' * 100)\n",
+                     "print('x' * 100000)\n"):
+            with self.assertRaises(mldsa.MldsaError):
+                mldsa.pubkey_from_seed(SEED, binary=self._fake(body))
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.sign(SEED, bytes(32),
+                       binary=self._fake("print('ab' * 1952)\n"))
+
+    def test_inputs_canonicalised_and_typed_before_running(self):
+        # Exits 0 only if stdin is canonical lowercase hex lines:
+        # spaced/uppercase caller input must be re-encoded from
+        # the validated bytes, not passed through to Rust.
+        checker = self._fake(
+            "import sys\n"
+            "lines = sys.stdin.read().splitlines()\n"
+            "ok = lines == ['00' * 1952, '11' * 3309, '22' * 32]\n"
+            "sys.exit(0 if ok else 2)\n")
+        spaced_pubkey = " ".join(["00"] * 1952)
+        self.assertTrue(mldsa.verify(
+            spaced_pubkey, "11" * 3309, bytes.fromhex("22" * 32),
+            binary=checker))
+        for call in (
+                lambda: mldsa.verify("00" * 1952, "00" * 3309,
+                                     "abcd", binary=checker),
+                lambda: mldsa.sign(SEED, "abcd", binary=checker),
+                lambda: mldsa.pubkey_from_seed(42, binary=checker),
+                lambda: mldsa.pubkey_from_seed("42" * 16,
+                                               binary=checker)):
+            with self.assertRaises(mldsa.MldsaError):
+                call()
 
 
 @unittest.skipUnless(_binary_or_none(), "mirror-mldsa binary not built")
