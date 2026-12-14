@@ -2165,6 +2165,24 @@
   refused fetch creates nothing and touches no venue.
   2 new Python tests (471 total), `simulate.py` exit 0.
   WP5 still blocked only on faucet coins.
+- Ledger clock gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The oracle's `--now` gate
+  left its sibling open: `ledger.py --now` was judged only
+  inside each dispatch branch (`>= 0`, no ceiling), so a
+  refused negative clock still created `<ledger>.lock`
+  before refusing, a chain command fetched live evidence
+  before refusing it, and a huge clock was booked verbatim
+  into the transition log (reproduced:
+  `--now 999999999999999999 fund` booked an unrepresentable
+  `at_unix`, poisoning the WP5 evidence timeline). The
+  clock is now judged first (`_require_now_unix`,
+  0..MAX_NOW_UNIX mirroring the oracle's bound), before
+  the lock file in `main` and before the books load / any
+  network call in dispatch; a refused clock creates and
+  books nothing. 3 new Python tests (474 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -6167,5 +6167,60 @@ class TestDryRunRecordsNothingGate(unittest.TestCase):
         self.assertEqual(created, [])
 
 
+class TestLedgerClockGate(unittest.TestCase):
+    """A refused --now creates nothing and books nothing.
+
+    Until 2026-12-14 the ledger judged ``--now`` only inside
+    each dispatch branch (``>= 0``, no ceiling): a negative
+    clock still created ``<ledger>.lock`` before refusing
+    (reproduced), a chain command fetched live evidence
+    before refusing it, and a huge clock was booked verbatim
+    into the transition log (reproduced:
+    ``--now 999999999999999999 fund`` booked an
+    unrepresentable ``at_unix``). The clock is now judged
+    first, before the lock file and before any network call,
+    mirroring oracle_fetch's gate.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def test_negative_now_creates_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(
+                ["--ledger", path, "--now", "-1", "fund", "100"])
+            created = os.listdir(tmp)
+        self.assertEqual(rc, 1)
+        self.assertIn("outside 0..", err)
+        self.assertEqual(created, [])
+
+    def test_huge_now_books_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(
+                ["--ledger", path, "--now",
+                 str(L.MAX_NOW_UNIX + 1), "fund", "100"])
+            created = os.listdir(tmp)
+        self.assertEqual(rc, 1)
+        self.assertIn("outside 0..", err)
+        self.assertEqual(created, [])
+
+    def test_max_now_still_books(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(
+                ["--ledger", path, "--now",
+                 str(L.MAX_NOW_UNIX), "fund", "100"])
+            self.assertTrue(os.path.exists(path))
+        self.assertEqual(rc, 0, err)
+
+
 if __name__ == "__main__":
     unittest.main()

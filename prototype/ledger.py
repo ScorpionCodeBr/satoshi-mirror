@@ -450,6 +450,22 @@ VAULT_ID_DOMAIN = b"SATOSHI-MIRROR/VAULT-ID/v1"
 VAULT_NONCE_BYTES = 16
 PHASE1_ASSETS = ("mSPY", "mAAPL")
 MAX_CLOCK_SKEW_SECS = 60
+# The last CLI ``--now`` whose derived instants stay
+# representable (mirrors oracle_fetch.MAX_NOW_UNIX): an
+# attestation observed at now + skew expires 96h later, and
+# 253402300799 is 9999-12-31T23:59:59Z, the largest
+# representable instant. Until 2026-12-14 the ledger judged
+# ``--now`` only inside each dispatch branch (``>= 0``, no
+# ceiling), so a refused negative clock still created
+# ``<ledger>.lock`` before refusing, a chain command fetched
+# live evidence before refusing it, and a huge clock was
+# booked verbatim into the transition log -- an
+# unrepresentable ``at_unix`` poisoning the WP5 evidence
+# timeline every later monotonic/audit check reads
+# (reproduced: ``--now 999999999999999999 fund`` booked).
+# The clock is now judged first, before the lock file and
+# before any network call, like the oracle's.
+MAX_NOW_UNIX = 253_402_300_799 - 96 * 3_600 - MAX_CLOCK_SKEW_SECS
 # Kind-aware freshness (mirrors oracle.rs::default_max_age_secs).
 # A flat max age cannot serve both price kinds: a 1-minute TWAP is
 # stale in minutes, while an official close is the settlement fix
@@ -843,6 +859,25 @@ def _require_int(value, label, minimum=None, maximum=None):
     if maximum is not None and value > maximum:
         raise LedgerError(f"{label} {value} exceeds {maximum}")
     return value
+
+
+def _require_now_unix(now_unix):
+    """The CLI clock: an integer Unix time in range.
+
+    Judged before the ledger lock is taken and before any
+    dispatch (see MAX_NOW_UNIX): a refused clock creates no
+    lock file, fetches no chain evidence and books nothing.
+    """
+    if isinstance(now_unix, bool) \
+            or not isinstance(now_unix, int):
+        raise LedgerError(
+            f"now {now_unix!r} is not an integer Unix time")
+    if not 0 <= now_unix <= MAX_NOW_UNIX:
+        raise LedgerError(
+            f"now {now_unix} is outside 0..{MAX_NOW_UNIX}; "
+            "refusing to book against a clock no attestation "
+            "could verify under")
+    return now_unix
 
 
 # ---------------------------------------------------------------- math
@@ -8337,6 +8372,15 @@ def _main(argv=None, args=None):
     if args is None:
         args = _build_parser().parse_args(argv)
     now = args.now if args.now is not None else int(time.time())
+    try:
+        # Judged before the books are loaded and before any
+        # dispatch can fetch chain evidence: a refused clock
+        # touches nothing (see MAX_NOW_UNIX). main() judges
+        # even earlier, before the lock file is created.
+        _require_now_unix(now)
+    except LedgerError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
     ledger = Ledger.load(args.ledger)
     # A broadcast POST is the one CLI side effect a later refusal
     # cannot take back: the sats have moved even if recording the
@@ -8938,6 +8982,15 @@ def main(argv=None):
     # argparse also owns --help and every prefix spelling
     # now, so the peek and its divergence risk are gone.
     args = _build_parser().parse_args(argv)
+    if args.now is not None:
+        try:
+            # Judged before the lock: a refused clock creates
+            # no <ledger>.lock beside books that do not exist
+            # (see MAX_NOW_UNIX).
+            _require_now_unix(args.now)
+        except LedgerError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
     read_only = args.command == "status" \
         or getattr(args, "dry_run", False)
     if read_only and not os.path.lexists(args.ledger):
