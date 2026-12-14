@@ -1740,6 +1740,24 @@
   Kraken leg still fetches through the new opener. 2 new
   Python tests (406 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- Venue print-identity gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The redirect gate pinned
+  *where* a venue answer comes from, but not *what* it
+  prices: the equity legs pin their symbol in-payload while
+  the Kraken leg accepted any single series, so an XETHZUSD
+  answer attested as BTCUSD at the ETH price (only the 1%
+  Coinbase spread cap stood in the way), and every parser
+  let row order pick between duplicate prints -- a duplicated
+  latest Nasdaq session attested 72436 or 100 cents by order,
+  duplicated Yahoo/Kraken/Coinbase prints kept first/last
+  (all reproduced). The Kraken series must now arrive under
+  ``XXBTZUSD``, and a session/minute printed twice refuses
+  in all four parsers. Verified live the same run: Kraken
+  answers under ``XXBTZUSD`` (721 unique minutes) and the
+  Coinbase/Yahoo/Nasdaq answers carry no duplicates. 2 new
+  Python tests (408 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

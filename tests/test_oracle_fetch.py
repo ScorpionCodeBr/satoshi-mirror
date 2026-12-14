@@ -467,5 +467,66 @@ class TestPubkeyOnly(unittest.TestCase):
                              O.bip340_pubkey(secret).hex())
 
 
+class TestVenuePrintIdentityGate(unittest.TestCase):
+    """One instrument, one print per session/minute (2026-12-13).
+
+    Reproduced before the gate: a duplicated latest Nasdaq
+    session attested 72436 or 100 cents depending on row order
+    (``max`` keeps the first), a duplicated Yahoo session
+    corroborated with whichever close came first, duplicated
+    Kraken/Coinbase minutes kept the last row, and a Kraken
+    answer carrying an XETHZUSD series attested as BTCUSD --
+    the equity legs pin their symbol in-payload, the BTC leg
+    pinned nothing. Verified live 13 Dec 2026: Kraken answers
+    under ``XXBTZUSD`` with 721 unique minutes, and the
+    Coinbase/Yahoo/Nasdaq answers carry no duplicate
+    minute/session, so refusing costs nothing live.
+    """
+
+    def test_duplicate_equity_session_refused_both_orders(self):
+        rows = [("12/08/2026", "724.36"), ("12/08/2026", "1.00")]
+        for ordered in (rows, rows[::-1]):
+            with self.assertRaises(O.OracleError):
+                O.parse_nasdaq_json(nasdaq_json(ordered),
+                                    "mSPY", NOW)
+        dup_yahoo = yahoo_json([(date(2026, 12, 8), 724.36),
+                                (date(2026, 12, 8), 1.0)])
+        with self.assertRaises(O.OracleError):
+            O.parse_yahoo_json(dup_yahoo, "mSPY", date(2026, 12, 8))
+        # The honest single-print fixtures still parse.
+        self.assertEqual(
+            O.parse_nasdaq_json(FIXTURE, "mSPY", NOW),
+            (date(2026, 12, 8), 72_436))
+        self.assertEqual(
+            O.parse_yahoo_json(YAHOO_FIXTURE, "mSPY",
+                               date(2026, 12, 8)), 72_436)
+
+    def test_wrong_pair_and_duplicate_minute_refused(self):
+        wrong_pair = btc_ohlc_json(["3000.00"] * 5).replace(
+            '"XXBTZUSD"', '"XETHZUSD"')
+        with self.assertRaises(O.OracleError):
+            O.parse_btc_ohlc_json(wrong_pair, BTC_NOW)
+        dup_kraken = json.loads(btc_ohlc_json(["47500.00"] * 5))
+        rows = dup_kraken["result"]["XXBTZUSD"]
+        rows.append([rows[-2][0], "1", "1", "1", "1", "1.00",
+                     "1", 1])
+        with self.assertRaises(O.OracleError):
+            O.parse_btc_ohlc_json(json.dumps(dup_kraken), BTC_NOW)
+        dup_coinbase = json.loads(coinbase_json(["47500.00"] * 5))
+        dup_coinbase.append([dup_coinbase[1][0], 1, 1, 1, 1.0, 1])
+        with self.assertRaises(O.OracleError):
+            O.parse_coinbase_candles_json(
+                json.dumps(dup_coinbase), BTC_NOW)
+        # The honest single-print series still parse.
+        self.assertEqual(
+            O.parse_btc_ohlc_json(btc_ohlc_json(["47500.00"] * 5),
+                                  BTC_NOW),
+            (BTC_NOW, 4_750_000))
+        self.assertEqual(
+            O.parse_coinbase_candles_json(
+                coinbase_json(["47500.00"] * 5), BTC_NOW),
+            4_750_000)
+
+
 if __name__ == "__main__":
     unittest.main()

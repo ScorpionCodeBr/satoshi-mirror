@@ -128,6 +128,12 @@ BTCUSD_ASSET = "BTCUSD"
 BTC_SOURCE_SLUG = "kraken-coinbase"
 BTC_OHLC_URL = ("https://api.kraken.com/0/public/OHLC"
                 "?pair=XBTUSD&interval=1")
+# The series key Kraken answers under for pair=XBTUSD (verified
+# live 13 Dec 2026). The equity legs pin the symbol inside the
+# payload (Nasdaq ``data.symbol``, Yahoo ``meta.symbol``); the
+# BTC leg must too -- an answer carrying any other pair's series
+# is a price for the wrong asset, however plausible.
+KRAKEN_PAIR_KEY = "XXBTZUSD"
 BTC_COINBASE_URL = ("https://api.exchange.coinbase.com/products/"
                     "BTC-USD/candles?granularity=60"
                     "&start={start}&end={end}")
@@ -263,9 +269,13 @@ def parse_nasdaq_json(text, asset, now_unix):
     """Latest close from Nasdaq historical JSON -> (session, cents).
 
     Refuses: unknown asset, a payload for a different symbol,
-    missing rows, a non-positive or unparseable close, and a
-    session whose 16:00 ET close is still in the future (today's
-    intraday print is not an official close).
+    missing rows, a non-positive or unparseable close, a session
+    printed twice (row order must never decide which close is
+    attested -- reproduced 13 Dec 2026: the same duplicated
+    latest session attested 72436 or 100 cents depending on
+    which row came first), and a session whose 16:00 ET close
+    is still in the future (today's intraday print is not an
+    official close).
     """
     if asset not in SYMBOLS:
         raise OracleError(
@@ -291,6 +301,10 @@ def parse_nasdaq_json(text, asset, now_unix):
                 .replace(",", "").strip())
         except (ValueError, InvalidOperation, AttributeError):
             continue  # malformed rows carry no price
+        if any(seen == session for seen, _ in parsed):
+            raise OracleError(
+                f"Nasdaq printed session {session} twice; "
+                "refusing to let row order pick the close")
         parsed.append((session, close))
     if not parsed:
         raise OracleError("Nasdaq response has no parseable daily bars")
@@ -375,13 +389,22 @@ def parse_yahoo_json(text, asset, session):
     if len(timestamps) != len(closes) or not timestamps:
         raise OracleError(
             "Yahoo timestamps/closes are missing or misaligned")
+    matches = []
     for stamp, close in zip(timestamps, closes):
         try:
             day = datetime.fromtimestamp(stamp, tz=CLOSE_TZ).date()
         except (TypeError, ValueError, OverflowError, OSError):
             continue
-        if day != session:
-            continue
+        if day == session:
+            matches.append(close)
+    if len(matches) > 1:
+        # One session, one print: returning the first of two
+        # closes for the attested session lets row order pick
+        # the corroboration (reproduced 13 Dec 2026).
+        raise OracleError(
+            f"Yahoo printed session {session} {len(matches)} "
+            "times; refusing to let row order pick the close")
+    for close in matches:
         if close is None:
             raise OracleError(
                 f"Yahoo close for {session} is null; refusing "
@@ -505,7 +528,8 @@ def parse_btc_ohlc_json(text, now_unix):
     minutes (each candle spans one minute, so the plain mean of
     its VWAPs is the time-weighted average). The still-forming
     current minute is excluded -- attesting it would stamp a
-    partial window as a full one. Refuses gaps, duplicates,
+    partial window as a full one. Refuses gaps, a series for
+    any pair but ``XXBTZUSD``, a minute printed twice,
     non-positive VWAPs, venue errors, and a newest completed
     candle too old to be the live market (the ledger's TWAP
     freshness gate would refuse it anyway; failing here keeps
@@ -521,6 +545,17 @@ def parse_btc_ohlc_json(text, now_unix):
     series = [v for k, v in result.items() if k != "last"]
     if len(series) != 1 or not isinstance(series[0], list):
         raise OracleError("BTC OHLC response has no candle series")
+    if KRAKEN_PAIR_KEY not in result:
+        # The one series present is some other pair's (reproduced
+        # 13 Dec 2026: an XETHZUSD series attested as BTCUSD at
+        # the ETH price; only the Coinbase spread cap stood
+        # between it and a signed collateral leg). The equity
+        # legs pin their symbol in-payload; so does this one.
+        raise OracleError(
+            f"BTC OHLC response carries "
+            f"{sorted(k for k in result if k != 'last')}, not "
+            f"{KRAKEN_PAIR_KEY!r}; refusing a price for the "
+            "wrong asset")
     candles = {}
     for row in series[0]:
         try:
@@ -530,6 +565,11 @@ def parse_btc_ohlc_json(text, now_unix):
                 InvalidOperation):
             continue  # malformed rows carry no price
         if vwap > 0:
+            if start in candles:
+                raise OracleError(
+                    f"BTC OHLC series prints minute {start} "
+                    "twice; refusing to let row order pick "
+                    "the VWAP")
             candles[start] = vwap
     # Completed minutes only: a candle starting at S is complete
     # at S+60. The newest usable start is the last minute that
@@ -579,6 +619,11 @@ def parse_coinbase_candles_json(text, now_unix):
                 InvalidOperation):
             continue  # malformed rows carry no price
         if close > 0:
+            if start in closes:
+                raise OracleError(
+                    f"Coinbase candles print minute {start} "
+                    "twice; refusing to let row order pick "
+                    "the close")
             closes[start] = close
     starts = _completed_minute_starts(now_unix)
     missing = [s for s in starts if s not in closes]
