@@ -1449,6 +1449,71 @@ class TestLockUnspentRecheck(unittest.TestCase):
                 S.fetch_lock_unspent_evidence(TXID, 1, opener=opener)
 
 
+    def test_api_base_must_be_exact_canonical_signet_base(self):
+        # Regression (2026-12-13): the base check accepted any
+        # string ending in /signet/api, so a query/fragment suffix
+        # left the request path on the mainnet /api, http:// was a
+        # MITM evidence channel, userinfo hid the real host, and
+        # file:// passed -- all recorded as mempool.space-signet.
+        calls = []
+        for base in (
+                "https://mempool.space/api?next=/signet/api",
+                "https://mempool.space/api#/signet/api",
+                "http://mempool.space/signet/api",
+                "https://mempool.space@attacker.example/signet/api",
+                "https://attacker.example/signet/api",
+                "file:///signet/api",
+                "https://mempool.space:8443/signet/api",
+                "https://mempool.space/signet/api//",
+                "HTTPS://mempool.space/signet/api",
+                "https://mempool.space/signet/api?x=1",
+                None, 42):
+            with self.assertRaises(S.SignetError, msg=repr(base)):
+                S.fetch_lock_unspent_evidence(
+                    TXID, 1, opener=lambda *a, **k: calls.append(a),
+                    api_base=base)
+        self.assertEqual(calls, [])
+        # The one tolerated spelling: a single trailing slash,
+        # still requesting the canonical URLs.
+        urls = []
+
+        def opener(request, timeout=None):
+            urls.append(request.full_url)
+            if "/outspend/" in request.full_url:
+                return io.BytesIO(b'{"spent": false}')
+            return io.BytesIO(json.dumps(self.STATUS).encode())
+
+        ev = S.fetch_lock_unspent_evidence(
+            TXID, 1, opener=opener,
+            api_base="https://mempool.space/signet/api/")
+        self.assertIs(ev["spent"], False)
+        self.assertTrue(all(
+            u.startswith("https://mempool.space/signet/api/tx/")
+            for u in urls))
+
+    def test_redirected_response_refused_fetch_and_broadcast(self):
+        # A redirect must not move evidence or a broadcast off the
+        # pinned Signet endpoint (mainnet API, plain HTTP, other
+        # host); the default opener refuses to follow, and a
+        # response whose final URL differs is refused here.
+        class Redirected(io.BytesIO):
+            def geturl(self):
+                return "https://mempool.space/api/tx/" + TXID
+
+        def opener(request, timeout=None):
+            return Redirected(b'{"spent": false}')
+
+        with self.assertRaises(S.SignetError):
+            S.fetch_lock_unspent_evidence(TXID, 1, opener=opener)
+        raw = raw_lock()
+        txid = S.validate_raw_lock_tx(
+            raw, VAULT_TAPROOT, REQUIRED)["txid"]
+        with self.assertRaises(S.SignetError):
+            S.broadcast_lock_tx(
+                raw, VAULT_TAPROOT, REQUIRED,
+                opener=lambda *a, **k: Redirected(txid.encode()))
+
+
 class TestRawContentBinding(unittest.TestCase):
     """JSON contents bound to raw bytes (2026-12-13).
 

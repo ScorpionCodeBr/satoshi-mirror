@@ -151,6 +151,21 @@ detect. The mint path therefore re-fetches the output's spend
 status and the lock tx's confirmation status and refuses --
 fail-closed, including on API failure -- unless the UTXO is
 still there, still unspent, and still in the pinned block.
+
+API-base exactness (2026-12-13): the base check used to accept any
+string ending in ``/signet/api``, so
+``https://mempool.space/api?next=/signet/api`` and
+``https://mempool.space/api#/signet/api`` passed while the request
+path was the mainnet ``/api`` (the suffix sat in the query/fragment),
+``http://`` downgraded the evidence channel to a MITM, userinfo
+(``https://mempool.space@attacker.example/signet/api``) and even
+``file:///signet/api`` passed, and every answer was still recorded
+as ``source: mempool.space-signet`` (all reproduced). Phase 1 has
+exactly one API, so the base must now be that canonical HTTPS base
+(one trailing slash allowed) and nothing else; the default opener
+also refuses redirects, and a response whose final URL is not the
+requested Signet URL is refused, so a redirect cannot move a fetch
+or broadcast to mainnet, plain HTTP, or another host either.
 """
 
 import hashlib
@@ -701,10 +716,49 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
     }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: evidence/broadcast stay on the Signet URL.
+
+    urllib's default opener follows redirects across scheme and
+    host, so even the exact canonical base could be bounced to the
+    mainnet API or plain HTTP by a 30x answer. Returning None here
+    makes urllib raise HTTPError instead of following.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve_opener(opener):
+    """Injected opener (tests) or the no-redirect default opener."""
+    if opener is not None:
+        return opener
+    director = urllib.request.build_opener(_NoRedirectHandler)
+    return lambda request, timeout=None: director.open(
+        request, timeout=timeout)
+
+
+def _check_response_url(request, response):
+    """Refuse a response that arrived from a different URL.
+
+    Real urllib responses expose ``geturl()``; offline fixtures
+    (BytesIO) do not and are the caller's own test seam. A final
+    URL other than the requested one means a redirect moved the
+    fetch/broadcast off the pinned Signet endpoint.
+    """
+    geturl = getattr(response, "geturl", None)
+    if callable(geturl) and geturl() != request.full_url:
+        raise SignetError(
+            f"Signet API request to {request.full_url} was "
+            f"redirected to {geturl()}; refusing an answer from "
+            "any other endpoint")
+
+
 def _fetch(url, opener):
     request = urllib.request.Request(
         url, headers={"User-Agent": "satoshi-mirror-prototype"})
-    with opener(request, timeout=20) as response:
+    with _resolve_opener(opener)(request, timeout=20) as response:
+        _check_response_url(request, response)
         return response.read()
 
 
@@ -803,7 +857,7 @@ def verify_merkle_proof(txid, proof, block_header_hex,
 
 def fetch_merkle_proof_evidence(txid, expected_block_hash=None,
                                 expected_block_height=None,
-                                opener=urllib.request.urlopen,
+                                opener=None,
                                 api_base=SIGNET_API_BASE):
     """Fetch proof + header from the Signet API and verify locally.
 
@@ -896,7 +950,7 @@ def _bind_fetched_tx(evidence, tx, raw_hex):
 
 
 def fetch_lock_evidence(txid, vault_address, required_sats,
-                        min_confirmations=1, opener=urllib.request.urlopen,
+                        min_confirmations=1, opener=None,
                         api_base=SIGNET_API_BASE,
                         require_merkle_proof=True,
                         require_raw_tx=True):
@@ -926,7 +980,7 @@ def fetch_release_evidence(txid, lock_txid, lock_vout_index,
                            vault_address, locked_sats, user_address,
                            expected_release_sats, max_onchain_fee_sats,
                            min_confirmations=1,
-                           opener=urllib.request.urlopen,
+                           opener=None,
                            api_base=SIGNET_API_BASE,
                            require_merkle_proof=True,
                            require_raw_tx=True):
@@ -954,7 +1008,7 @@ def fetch_refund_evidence(txid, lock_txid, lock_vout_index,
                           vault_address, locked_sats, user_address,
                           expected_locktime_unix, max_onchain_fee_sats,
                           min_confirmations=1,
-                          opener=urllib.request.urlopen,
+                          opener=None,
                           api_base=SIGNET_API_BASE,
                           require_merkle_proof=True,
                           require_raw_tx=True):
@@ -982,7 +1036,7 @@ def fetch_seizure_evidence(txid, lock_txid, lock_vout_index,
                            vault_address, locked_sats,
                            max_onchain_fee_sats,
                            min_confirmations=1,
-                           opener=urllib.request.urlopen,
+                           opener=None,
                            api_base=SIGNET_API_BASE,
                            require_merkle_proof=True,
                            require_raw_tx=True):
@@ -1071,7 +1125,7 @@ def verify_lock_unspent(outspend, tx_status, lock_txid, vout_index,
 
 def fetch_lock_unspent_evidence(lock_txid, vout_index,
                                 expected_block_hash=None,
-                                opener=urllib.request.urlopen,
+                                opener=None,
                                 api_base=SIGNET_API_BASE):
     """Fetch outspend + status from the Signet API and verify.
 
@@ -1735,7 +1789,7 @@ def broadcast_release_tx(raw_hex, lock_txid, lock_vout_index,
                          vault_address, locked_sats, user_address,
                          expected_release_sats, max_onchain_fee_sats,
                          schnorr_verifier=None,
-                         opener=urllib.request.urlopen,
+                         opener=None,
                          api_base=SIGNET_API_BASE):
     """Validate, then POST the release hex to the Signet API.
 
@@ -1762,7 +1816,7 @@ def broadcast_refund_tx(raw_hex, lock_txid, lock_vout_index,
                         vault_address, locked_sats, user_address,
                         expected_locktime_unix, max_onchain_fee_sats,
                         now_unix, schnorr_verifier=None,
-                        opener=urllib.request.urlopen,
+                        opener=None,
                         api_base=SIGNET_API_BASE):
     """Validate, then POST the matured refund hex to the Signet API.
 
@@ -1966,7 +2020,7 @@ def broadcast_seizure_tx(raw_hex, lock_txid, lock_vout_index,
                          vault_address, locked_sats,
                          max_onchain_fee_sats=None,
                          schnorr_verifier=None,
-                         opener=urllib.request.urlopen,
+                         opener=None,
                          api_base=SIGNET_API_BASE):
     """Validate, then POST the seizure hex to the Signet API.
 
@@ -1988,11 +2042,20 @@ def broadcast_seizure_tx(raw_hex, lock_txid, lock_vout_index,
 
 
 def _check_signet_api_base(api_base):
-    if not isinstance(api_base, str) or \
-            not api_base.rstrip("/").endswith("/signet/api"):
+    """Only the canonical Phase 1 Signet API base, exactly.
+
+    A suffix check is not a destination check: query/fragment
+    suffixes leave the request path on the mainnet ``/api``,
+    ``http://`` is a MITM channel for evidence, userinfo hides
+    the real host, and another host's answers would still be
+    recorded as ``source: mempool.space-signet``. One trailing
+    slash is the only tolerated spelling difference.
+    """
+    if api_base not in (SIGNET_API_BASE, SIGNET_API_BASE + "/"):
         raise SignetError(
-            f"API base {api_base!r} is not a Signet API base; this "
-            "prototype never broadcasts to mainnet")
+            f"API base {api_base!r} is not the Signet API base "
+            f"{SIGNET_API_BASE!r}; this prototype never fetches "
+            "from or broadcasts to any other endpoint")
 
 
 def _post_broadcast(evidence, raw_hex, opener, api_base):
@@ -2004,7 +2067,8 @@ def _post_broadcast(evidence, raw_hex, opener, api_base):
                  "Content-Type": "text/plain"},
         method="POST")
     try:
-        with opener(request, timeout=20) as response:
+        with _resolve_opener(opener)(request, timeout=20) as response:
+            _check_response_url(request, response)
             body = response.read().decode().strip()
     except Exception as exc:  # network / HTTP rejection
         raise SignetError(
@@ -2170,7 +2234,7 @@ def validate_raw_lock_tx(raw_hex, vault_address, required_sats):
 
 
 def broadcast_lock_tx(raw_hex, vault_address, required_sats,
-                      opener=urllib.request.urlopen,
+                      opener=None,
                       api_base=SIGNET_API_BASE):
     """Validate, then POST the lock hex to the Signet API.
 

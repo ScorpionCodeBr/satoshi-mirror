@@ -1706,6 +1706,24 @@
   instead of crashing. 2 new Python tests (402 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Exact API-base gate DONE 2026-12-13 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The Signet API base check
+  accepted any string ending in ``/signet/api``, so
+  ``https://mempool.space/api?next=/signet/api`` and the
+  fragment spelling passed while the request path was the
+  mainnet ``/api``, ``http://`` downgraded evidence to a MITM
+  channel, userinfo hid the real host, another host and even
+  ``file:///signet/api`` passed -- every answer still recorded
+  as ``source: mempool.space-signet`` (all reproduced), and
+  urllib's default opener would follow a redirect off the
+  Signet endpoint entirely. The base must now be the exact
+  canonical HTTPS Signet base (one trailing slash tolerated),
+  refused pre-network on every fetch/broadcast path; the
+  default opener refuses redirects and a response whose final
+  URL is not the requested Signet URL is refused. 2 new
+  Python tests (404 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
