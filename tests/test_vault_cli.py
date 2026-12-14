@@ -404,6 +404,69 @@ class TestMirrorVaultCli(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, args)
             self.assertIn("usage: mirror-vault", stderr, args)
 
+    def test_canonical_integer_spelling_gate(self):
+        # The Python CLIs refuse non-canonical integer spellings,
+        # but this binary parsed with Rust's `.parse()`, which
+        # accepts a leading '+' and leading zeros: mint-sign
+        # +1000 / 037895 and burn-sign 01000 signed silently
+        # (reproduced 2026-12-14), so the transcript could spell
+        # the signed amount differently from the value signed.
+        # Every integer position of every mode now refuses, and
+        # vout 0 stays legal.
+        vault_id = "ab" * 32
+        cases = (
+            ["mint-sign", vault_id, "mSPY", "+1000", str(LOCKED_SATS)],
+            ["mint-sign", vault_id, "mSPY", "1000", "0" + str(LOCKED_SATS)],
+            ["burn-sign", vault_id, "mSPY", "01000", str(LOCKED_SATS)],
+            ["lock-sign", UTXO_TXID, "01", "102000", VAULT_P2TR,
+             str(LOCKED_SATS), "10"],
+            ["lock-sign", UTXO_TXID, "1", "102000", VAULT_P2TR,
+             str(LOCKED_SATS), "+10"],
+            ["release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+             USER_ADDRESS, "010"],
+            ["refund-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+             USER_ADDRESS, "10", "01700000000"],
+            ["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS), "10",
+             USER_ADDRESS, f"{FUNDING_ADDRESS}:05000"],
+            ["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS), "10",
+             USER_ADDRESS, f"{FUNDING_ADDRESS}:+5000"],
+            # Out of u32 range refuses by name too, not as a
+            # spelling the branch would only judge after stdin.
+            ["release-sign", LOCK_TXID, "4294967296",
+             str(LOCKED_SATS), USER_ADDRESS, "10"],
+        )
+        for args in cases:
+            proc = self.run_cli(args, f"{SK1}\n{SK2}\n")
+            self.assertEqual(proc.returncode, 2, (args, proc.stdout))
+            self.assertEqual(proc.stdout, "", args)
+            self.assertTrue(
+                "canonical decimal integer" in proc.stderr
+                or "out of range" in proc.stderr,
+                (args, proc.stderr))
+
+    def test_refused_integer_spelling_never_reads_stdin(self):
+        # Spelling/range are judged with mode/arity, before the
+        # secret channel: with the pipe held open, a refused
+        # spelling must refuse at once, not block on stdin.
+        for args in (
+                ["mint-sign", "ab" * 32, "mSPY", "+1000",
+                 str(LOCKED_SATS)],
+                ["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+                 "10", USER_ADDRESS, "not-a-spec"]):
+            proc = subprocess.Popen(
+                [_binary_or_none()] + args, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.fail(f"{args} blocked reading stdin")
+            proc.stdin.close()
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertEqual(proc.stdout.read(), "", args)
+
     def test_lock_sign_refuses_lock_to_self(self):
         proc = self.run_cli(
             ["lock-sign", UTXO_TXID, "0", "102000", FUNDING_ADDRESS,

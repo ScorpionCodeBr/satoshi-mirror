@@ -2480,6 +2480,24 @@
   spelling prints no digest. 3 new Python tests (520 total),
   ``simulate.py`` exit 0. WP5 still blocked only on faucet
   coins.
+- Vault-CLI canonical-integer gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The canonical
+  spelling covered every Python entry point, but the Rust
+  signing binary still parsed with ``.parse()``, which accepts
+  a leading ``+`` and leading zeros: ``mint-sign <id> mSPY
+  +1000 037895`` and ``burn-sign <id> mSPY 01000 37895`` both
+  signed silently (reproduced) -- in the one binary whose
+  whole job is signing amounts, the transcript could spell the
+  signed value differently from the value signed. Every
+  integer position of every mode (vout, sats, fee rate,
+  locktime, seizure fixed-output sats) now shares the one
+  canonical spelling (``parse_canonical_uint``; ``0`` stays
+  legal for vout), judged with mode/arity before stdin is
+  read, so a refused spelling never consumes the secret
+  channel; out-of-range refuses by name at the same gate.
+  2 new Python tests (522 total), ``simulate.py`` exit 0.
+  WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

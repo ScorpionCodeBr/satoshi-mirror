@@ -160,6 +160,84 @@ fn parse_pubkey(hex_str: &str) -> Result<PublicKey, String> {
     PublicKey::from_slice(&bytes).map_err(|e| format!("invalid public key: {e}"))
 }
 
+/// One canonical decimal spelling for a CLI integer, the same
+/// rule the Python CLIs apply (`ledger._canonical_int`,
+/// `mldsa._canonical_cli_int`). This binary was the one entry
+/// point still calling `.parse()` directly, and Rust's integer
+/// parse accepts a leading `+` and leading zeros: `mint-sign
+/// <id> mSPY +1000 037895` and `burn-sign <id> mSPY 01000
+/// 37895` both signed silently (reproduced 2026-12-14), so the
+/// amount a reviewer reads in the transcript could be spelled
+/// differently from the value actually signed -- in the one
+/// binary whose whole job is signing amounts. ASCII digits
+/// only, no sign, no leading zeros (`0` itself stays legal:
+/// vout 0 is ordinary).
+fn parse_canonical_uint<T: FromStr>(text: &str, what: &str) -> Result<T, String> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err(format!(
+            "{what} must be a canonical decimal integer \
+             (ASCII digits, no leading zeros or '+' sign)"
+        ));
+    }
+    text.parse().map_err(|_| format!("{what} is out of range"))
+}
+
+/// Judge every integer argument's spelling before stdin is
+/// read, like mode/arity already are: a refused spelling must
+/// not consume the secret channel. The branches re-parse with
+/// the same helper as the second judge.
+fn require_canonical_argv_ints(args: &[String]) -> Result<(), String> {
+    let mode = args.first().map(String::as_str).unwrap_or("");
+    let uints: &[(usize, &str, bool)] = match mode {
+        "lock-sign" => &[
+            (2, "vout", true),
+            (3, "utxo_sats", false),
+            (5, "lock_sats", false),
+            (6, "fee_rate_sat_vb", false),
+        ],
+        "mint-sign" => &[(3, "value_cents", false), (4, "required_lock_sats", false)],
+        "burn-sign" => &[(3, "value_cents", false), (4, "locked_sats", false)],
+        "release-sign" => &[
+            (2, "vout", true),
+            (3, "locked_sats", false),
+            (5, "fee_rate_sat_vb", false),
+        ],
+        "refund-sign" => &[
+            (2, "vout", true),
+            (3, "locked_sats", false),
+            (5, "fee_rate_sat_vb", false),
+            (6, "locktime_unix", true),
+        ],
+        "seizure-sign" => &[
+            (2, "vout", true),
+            (3, "locked_sats", false),
+            (4, "fee_rate_sat_vb", false),
+        ],
+        _ => &[],
+    };
+    for (index, what, is_u32) in uints {
+        // Range is judged here too, so an overflowing spelling
+        // refuses before the secret channel, not after it.
+        if *is_u32 {
+            parse_canonical_uint::<u32>(&args[*index], what)?;
+        } else {
+            parse_canonical_uint::<u64>(&args[*index], what)?;
+        }
+    }
+    if mode == "seizure-sign" {
+        for spec in &args[6..] {
+            let (_, sats_text) = spec
+                .rsplit_once(':')
+                .ok_or_else(|| format!("fixed output {spec:?} is not <address>:<sats>"))?;
+            parse_canonical_uint::<u64>(sats_text, &format!("fixed output {spec:?} sats"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Exactly one hex line. The single-secret modes used to take
 /// `lines.first()` and ignore the rest, so piping the two-secret
 /// file into mint-sign silently signed with the first key
@@ -213,7 +291,7 @@ fn require_argv_shape(args: &[String]) -> Result<(), String> {
         }
     };
     if arity_ok {
-        return Ok(());
+        return require_canonical_argv_ints(args);
     }
     Err(match mode {
         "pubkey" => "usage: mirror-vault pubkey (secret key hex on stdin)".into(),
@@ -320,22 +398,14 @@ fn run() -> Result<Vec<String>, String> {
             }
             let utxo_txid =
                 Txid::from_str(&args[1]).map_err(|e| format!("invalid UTXO txid: {e}"))?;
-            let vout: u32 = args[2]
-                .parse()
-                .map_err(|_| "vout must be an integer".to_string())?;
-            let utxo_sats: u64 = args[3]
-                .parse()
-                .map_err(|_| "utxo_sats must be an integer".to_string())?;
+            let vout: u32 = parse_canonical_uint(&args[2], "vout")?;
+            let utxo_sats: u64 = parse_canonical_uint(&args[3], "utxo_sats")?;
             let vault_address = Address::<NetworkUnchecked>::from_str(&args[4])
                 .map_err(|e| format!("invalid vault address: {e}"))?
                 .require_network(Network::Signet)
                 .map_err(|e| format!("vault address is not a Signet address: {e}"))?;
-            let lock_sats: u64 = args[5]
-                .parse()
-                .map_err(|_| "lock_sats must be an integer".to_string())?;
-            let fee_rate: u64 = args[6]
-                .parse()
-                .map_err(|_| "fee_rate_sat_vb must be an integer".to_string())?;
+            let lock_sats: u64 = parse_canonical_uint(&args[5], "lock_sats")?;
+            let fee_rate: u64 = parse_canonical_uint(&args[6], "fee_rate_sat_vb")?;
             if lock_sats == 0 || fee_rate == 0 {
                 return Err("lock_sats and fee_rate_sat_vb must be positive".into());
             }
@@ -447,19 +517,15 @@ fn run() -> Result<Vec<String>, String> {
             if asset != "mSPY" && asset != "mAAPL" {
                 return Err(format!("Phase 1 assets are mSPY/mAAPL, got {asset}"));
             }
-            let value_cents: u64 = args[3]
-                .parse()
-                .map_err(|_| "value_cents must be an integer".to_string())?;
-            let amount_sats: u64 = args[4].parse().map_err(|_| {
-                format!(
-                    "{} must be an integer",
-                    if mint {
-                        "required_lock_sats"
-                    } else {
-                        "locked_sats"
-                    }
-                )
-            })?;
+            let value_cents: u64 = parse_canonical_uint(&args[3], "value_cents")?;
+            let amount_sats: u64 = parse_canonical_uint(
+                &args[4],
+                if mint {
+                    "required_lock_sats"
+                } else {
+                    "locked_sats"
+                },
+            )?;
             let bound_sats = if mint {
                 amount_sats
             } else {
@@ -506,12 +572,8 @@ fn run() -> Result<Vec<String>, String> {
             }
             let lock_txid =
                 Txid::from_str(&args[1]).map_err(|e| format!("invalid lock txid: {e}"))?;
-            let vout: u32 = args[2]
-                .parse()
-                .map_err(|_| "vout must be an integer".to_string())?;
-            let locked_sats: u64 = args[3]
-                .parse()
-                .map_err(|_| "locked_sats must be an integer".to_string())?;
+            let vout: u32 = parse_canonical_uint(&args[2], "vout")?;
+            let locked_sats: u64 = parse_canonical_uint(&args[3], "locked_sats")?;
             // Signet only, enforced by the address type: a mainnet
             // (bc1...) or testnet3 address is refused, never paid.
             // Seizure swaps the fee/residual order and adds fixed
@@ -523,14 +585,10 @@ fn run() -> Result<Vec<String>, String> {
                     .map_err(|e| format!("{what} address is not a Signet address: {e}"))
             };
             let (user_address, fee_rate): (Address, u64) = if seizure {
-                let fee_rate: u64 = args[4]
-                    .parse()
-                    .map_err(|_| "fee_rate_sat_vb must be an integer".to_string())?;
+                let fee_rate: u64 = parse_canonical_uint(&args[4], "fee_rate_sat_vb")?;
                 (parse_signet(&args[5], "residual")?, fee_rate)
             } else {
-                let fee_rate: u64 = args[5]
-                    .parse()
-                    .map_err(|_| "fee_rate_sat_vb must be an integer".to_string())?;
+                let fee_rate: u64 = parse_canonical_uint(&args[5], "fee_rate_sat_vb")?;
                 (parse_signet(&args[4], "user")?, fee_rate)
             };
             let mut fixed_outputs: Vec<(Address, u64)> = Vec::new();
@@ -539,9 +597,10 @@ fn run() -> Result<Vec<String>, String> {
                     let (addr_text, sats_text) = spec
                         .rsplit_once(':')
                         .ok_or_else(|| format!("fixed output {spec:?} is not <address>:<sats>"))?;
-                    let sats: u64 = sats_text
-                        .parse()
-                        .map_err(|_| format!("fixed output {spec:?} sats is not an integer"))?;
+                    let sats: u64 = parse_canonical_uint(
+                        sats_text,
+                        &format!("fixed output {spec:?} sats"),
+                    )?;
                     fixed_outputs.push((parse_signet(addr_text, "fixed output")?, sats));
                 }
             }
@@ -551,9 +610,7 @@ fn run() -> Result<Vec<String>, String> {
             // the refund an immediate unilateral exit that races
             // the mint it is supposed to backstop.
             let locktime_unix: Option<u32> = if refund {
-                let parsed: u32 = args[6]
-                    .parse()
-                    .map_err(|_| "locktime_unix must be an integer".to_string())?;
+                let parsed: u32 = parse_canonical_uint(&args[6], "locktime_unix")?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|e| format!("system clock before epoch: {e}"))?
