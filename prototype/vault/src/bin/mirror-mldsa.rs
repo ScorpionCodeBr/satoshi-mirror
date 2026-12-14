@@ -26,10 +26,30 @@ use mirror_vault::pqc::{
     ML_DSA_65_SIGNATURE_BYTES,
 };
 
-fn stdin_lines() -> Vec<String> {
-    let mut buf = String::new();
-    let _ = std::io::stdin().read_to_string(&mut buf);
-    buf.lines().map(|l| l.trim().to_string()).collect()
+/// Hard cap on stdin: the largest legitimate input is a verify
+/// (pubkey + signature + 32-byte digest, all hex: 10,589 bytes),
+/// so 16 KiB is generous headroom. Without a cap,
+/// `read_to_string` buffered whatever was piped in -- a 1 MiB
+/// "message" line was decoded whole before refusing -- and a
+/// read error (including invalid UTF-8) was silently discarded,
+/// surfacing later as a misleading line-count refusal.
+const MAX_STDIN_BYTES: u64 = 16 * 1024;
+
+fn stdin_lines() -> Result<Vec<String>, String> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading stdin failed: {e}"))?;
+    if bytes.len() as u64 > MAX_STDIN_BYTES {
+        return Err(format!(
+            "stdin exceeds {MAX_STDIN_BYTES} bytes; refusing \
+             (expected at most three hex lines)"
+        ));
+    }
+    let buf =
+        String::from_utf8(bytes).map_err(|_| "stdin is not valid UTF-8 hex lines".to_string())?;
+    Ok(buf.lines().map(|l| l.trim().to_string()).collect())
 }
 
 fn decode<const N: usize>(hex_str: &str) -> Option<[u8; N]> {
@@ -37,8 +57,32 @@ fn decode<const N: usize>(hex_str: &str) -> Option<[u8; N]> {
 }
 
 fn main() -> ExitCode {
-    let mode = std::env::args().nth(1).unwrap_or_default();
-    let lines = stdin_lines();
+    // args_os, not args: the latter panics on a non-Unicode
+    // argument, and a crash is not a refusal. Exactly one
+    // argument: extra argv used to be silently ignored.
+    let args: Vec<String> = match std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string())
+        .collect::<Result<_, _>>()
+    {
+        Ok(args) => args,
+        Err(_) => {
+            eprintln!("arguments must be valid UTF-8");
+            return ExitCode::from(2);
+        }
+    };
+    if args.len() != 1 {
+        eprintln!("usage: mirror-mldsa verify|pubkey|sign (hex lines on stdin)");
+        return ExitCode::from(2);
+    }
+    let mode = &args[0];
+    let lines = match stdin_lines() {
+        Ok(lines) => lines,
+        Err(message) => {
+            eprintln!("mirror-mldsa: {message}");
+            return ExitCode::from(2);
+        }
+    };
     match mode.as_str() {
         "verify" => {
             if lines.len() != 3 {
@@ -70,10 +114,13 @@ fn main() -> ExitCode {
             }
         }
         "pubkey" => {
-            let Some(seed) = lines
-                .first()
-                .and_then(|l| decode::<ML_DSA_65_SEED_BYTES>(l))
-            else {
+            // Exactly one line: an extra line used to be ignored,
+            // so a two-value file silently derived from the first.
+            if lines.len() != 1 {
+                eprintln!("pubkey needs exactly 1 seed hex line");
+                return ExitCode::from(2);
+            }
+            let Some(seed) = decode::<ML_DSA_65_SEED_BYTES>(&lines[0]) else {
                 eprintln!("seed must be {ML_DSA_65_SEED_BYTES} bytes hex");
                 return ExitCode::from(2);
             };

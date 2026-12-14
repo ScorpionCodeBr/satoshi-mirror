@@ -62,6 +62,36 @@ class TestMirrorVaultCli(unittest.TestCase):
         self.assertEqual(funding,
                          "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
 
+    def test_stdin_and_argv_exact_shape_gate(self):
+        # Single-secret modes used to take lines.first() and
+        # ignore the rest (piping the two-secret file into
+        # mint-sign silently signed with the first key), pubkey/
+        # address ignored extra argv, stdin was buffered
+        # unbounded, and a non-UTF-8 argument panicked instead
+        # of refusing. All reproduced against the old binary.
+        cases = (
+            (["pubkey"], f"{SK1}\n{SK2}\n"),
+            (["pubkey", "extra"], SK1 + "\n"),
+            (["address", "extra"], f"{PK1}\n{PK2}\n"),
+            (["mint-sign", "ab" * 32, "mSPY", "1000",
+              str(LOCKED_SATS)], f"{SK1}\n{SK2}\n"),
+            (["lock-sign", UTXO_TXID, "1", "102000", VAULT_P2TR,
+              str(LOCKED_SATS), "10"], f"{SK1}\n{SK2}\n"),
+            (["pubkey"], "a" * 100_000),
+        )
+        for args, stdin in cases:
+            proc = self.run_cli(args, stdin)
+            self.assertEqual(proc.returncode, 2, (args, proc.stdout))
+            self.assertEqual(proc.stdout, "", args)
+        for args, stdin in (
+                ([b"pubkey"], SK1.encode() + b"\n\xff\xfe\n"),
+                ([b"pubkey", b"\xff"], SK1.encode() + b"\n")):
+            proc = subprocess.run(
+                [os.fsencode(_binary_or_none())] + args, input=stdin,
+                capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertEqual(proc.stdout, b"", args)
+
     def test_address_is_order_independent_and_signet(self):
         outs = []
         for stdin in (f"{PK1}\n{PK2}\n", f"{PK2}\n{PK1}\n"):

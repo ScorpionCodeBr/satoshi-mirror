@@ -224,6 +224,32 @@ class TestRustBinaryIntegration(unittest.TestCase):
         self.assertFalse(mldsa.verify_burn(
             pubkey, signature, VAULT_ID, RELEASE_SATS))
 
+    def test_stdin_and_argv_exact_shape_gate(self):
+        # pubkey ignored extra stdin lines, every mode ignored
+        # extra argv, stdin was buffered unbounded (a 1 MiB
+        # "message" line decoded whole), and a non-UTF-8
+        # argument panicked instead of refusing. All reproduced
+        # against the old binary.
+        import subprocess
+        binary = _binary_or_none()
+        cases = (
+            (["pubkey"], f"{SEED}\n{SEED}\n"),
+            (["pubkey", "extra"], SEED + "\n"),
+            (["verify", "extra"], "00\n00\n00\n"),
+            (["verify"], "ab" * 50_000),
+        )
+        for args, stdin in cases:
+            proc = subprocess.run([binary] + args, input=stdin,
+                                  capture_output=True, text=True,
+                                  timeout=30)
+            self.assertEqual(proc.returncode, 2, (args, proc.stdout))
+            self.assertEqual(proc.stdout, "", args)
+        proc = subprocess.run([os.fsencode(binary), b"\xff"],
+                              input=b"", capture_output=True,
+                              timeout=30)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, b"")
+
     def test_garbage_signature_is_invalid_not_an_error(self):
         pubkey = mldsa.pubkey_from_seed(SEED)
         self.assertFalse(mldsa.verify(

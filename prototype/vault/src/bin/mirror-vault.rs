@@ -107,10 +107,30 @@ use mirror_vault::terms::{release_sats, MIN_VAULT_LOCK_SATS, REDEEM_FEE_BPS};
 use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
 
-fn stdin_lines() -> Vec<String> {
-    let mut buf = String::new();
-    let _ = std::io::stdin().read_to_string(&mut buf);
-    buf.lines().map(|l| l.trim().to_string()).collect()
+/// Hard cap on stdin: the largest legitimate input is two
+/// 66-byte hex lines, so 4 KiB is generous headroom. Without a
+/// cap, `read_to_string` buffered whatever was piped in --
+/// a wrong file or a runaway producer could exhaust memory
+/// before any check ran, and a read error (including invalid
+/// UTF-8) was silently discarded, surfacing later as the
+/// misleading "needs the secret key hex on stdin".
+const MAX_STDIN_BYTES: u64 = 4 * 1024;
+
+fn stdin_lines() -> Result<Vec<String>, String> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading stdin failed: {e}"))?;
+    if bytes.len() as u64 > MAX_STDIN_BYTES {
+        return Err(format!(
+            "stdin exceeds {MAX_STDIN_BYTES} bytes; refusing \
+             (expected at most two hex lines)"
+        ));
+    }
+    let buf =
+        String::from_utf8(bytes).map_err(|_| "stdin is not valid UTF-8 hex lines".to_string())?;
+    Ok(buf.lines().map(|l| l.trim().to_string()).collect())
 }
 
 fn fresh_random_32() -> Result<[u8; 32], String> {
@@ -140,6 +160,17 @@ fn parse_pubkey(hex_str: &str) -> Result<PublicKey, String> {
     PublicKey::from_slice(&bytes).map_err(|e| format!("invalid public key: {e}"))
 }
 
+/// Exactly one hex line. The single-secret modes used to take
+/// `lines.first()` and ignore the rest, so piping the two-secret
+/// file into mint-sign silently signed with the first key
+/// instead of refusing the wrong input shape.
+fn one_line<'a>(lines: &'a [String], what: &str) -> Result<&'a str, String> {
+    if lines.len() != 1 {
+        return Err(format!("{what} needs exactly 1 hex line on stdin"));
+    }
+    Ok(&lines[0])
+}
+
 fn two_lines<'a>(lines: &'a [String], what: &str) -> Result<(&'a str, &'a str), String> {
     if lines.len() != 2 {
         return Err(format!("{what} needs exactly 2 hex lines on stdin"));
@@ -158,15 +189,26 @@ fn funding_address_of(pk: &PublicKey) -> Result<Address, String> {
 }
 
 fn run() -> Result<Vec<String>, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os, not args: the latter panics on a non-Unicode
+    // argument, and a crash is not a refusal.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| {
+            a.into_string()
+                .map_err(|_| "arguments must be valid UTF-8".to_string())
+        })
+        .collect::<Result<_, _>>()?;
     let mode = args.first().map(String::as_str).unwrap_or("");
-    let lines = stdin_lines();
+    let lines = stdin_lines()?;
     let secp = Secp256k1::new();
     match mode {
         "pubkey" => {
-            let secret = lines
-                .first()
-                .ok_or("pubkey needs the secret key hex on stdin")?;
+            if args.len() != 1 {
+                return Err(
+                    "usage: mirror-vault pubkey (secret key hex on stdin)".into(),
+                );
+            }
+            let secret = one_line(&lines, "pubkey")?;
             let sk = parse_secret(secret)?;
             let pk = PublicKey::from_secret_key(&secp, &sk);
             let (xonly, _) = pk.x_only_public_key();
@@ -178,6 +220,12 @@ fn run() -> Result<Vec<String>, String> {
             ])
         }
         "address" => {
+            if args.len() != 1 {
+                return Err(
+                    "usage: mirror-vault address (two pubkey hex lines on stdin)"
+                        .into(),
+                );
+            }
             let (a, b) = two_lines(&lines, "address")?;
             let pubkeys = [parse_pubkey(a)?, parse_pubkey(b)?];
             // x-only comparison: a key and its negation (02/03
@@ -234,9 +282,7 @@ fn run() -> Result<Vec<String>, String> {
                     "lock_sats {lock_sats} is below the {MIN_VAULT_LOCK_SATS}-sat P2TR/P2WSH dust floor; the funding output would be non-standard to relay"
                 ));
             }
-            let secret = lines
-                .first()
-                .ok_or("lock-sign needs the funding secret key hex on stdin")?;
+            let secret = one_line(&lines, "lock-sign")?;
             let sk = parse_secret(secret)?;
             let pk = PublicKey::from_secret_key(&secp, &sk);
             let funding_address = funding_address_of(&pk)?;
@@ -362,9 +408,7 @@ fn run() -> Result<Vec<String>, String> {
                 if mint { "mint" } else { "burn" }
             );
             let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
-            let secret = lines
-                .first()
-                .ok_or_else(|| format!("{mode} needs the owner secret key hex on stdin"))?;
+            let secret = one_line(&lines, mode)?;
             let sk = parse_secret(secret)?;
             let keypair = Keypair::from_secret_key(&secp, &sk);
             let aux = fresh_random_32()?;

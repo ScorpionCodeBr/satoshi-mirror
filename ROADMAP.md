@@ -1843,6 +1843,27 @@
   asset prefix counts UTF-8 bytes. 4 new Python tests (428
   total), `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- CLI stdin/argv exact-shape gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The verifier-output gate bounded
+  what the Python side accepts from `mirror-mldsa`, but both
+  Rust signing binaries still read stdin unbounded and inexact:
+  `read_to_string` buffered whatever was piped in (a 1 MiB
+  "message" line decoded whole before refusing), read errors
+  including invalid UTF-8 were discarded and surfaced as a
+  misleading "needs the secret key" refusal, single-secret
+  modes took `lines.first()` so piping the two-secret file
+  into mint-sign silently signed with the first key,
+  pubkey/address and every `mirror-mldsa` mode ignored extra
+  argv, and a non-Unicode argument panicked via `env::args`
+  instead of refusing (all reproduced). Stdin is now read
+  under a hard cap (vault 4 KiB, mldsa 16 KiB -- the largest
+  legitimate verify input is 10,589 bytes) with read/UTF-8
+  errors refused by name, single-secret modes require exactly
+  one line, extra argv refuses everywhere, and arguments are
+  decoded from `args_os` without panicking. 2 new Python
+  tests (430 total), 62 Rust tests, clippy/fmt clean,
+  `simulate.py` exit 0. WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
