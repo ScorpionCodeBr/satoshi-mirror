@@ -8377,6 +8377,87 @@ def _load_json_arg(path):
         io.BytesIO(raw), f"JSON argument {path}")
 
 
+def _cli_file_specs(args):
+    """(attribute, kind, label, cap) per CLI argument file,
+    in dispatch's read order."""
+    cmd = getattr(args, "command", None)
+    pubkey = ("mldsa_pubkey_hex_file", "hex",
+              "ML-DSA pubkey hex file",
+              2 * ML_DSA_65_PUBLIC_KEY_BYTES)
+    signature = ("mldsa_signature_hex_file", "hex",
+                 "ML-DSA signature hex file",
+                 2 * ML_DSA_65_SIGNATURE_BYTES)
+    raw_tx = ("raw_tx_hex_file", "hex", "raw tx hex file",
+              MAX_RAW_TX_HEX_CHARS)
+    specs = []
+    if cmd == "propose":
+        specs = [pubkey]
+    elif cmd == "mint":
+        specs = [("attestation_json", "json", None, None),
+                 ("btc_attestation_json", "json", None, None),
+                 signature, pubkey]
+    elif cmd == "burn":
+        specs = [signature, pubkey]
+    elif cmd == "liquidate":
+        specs = [("btc_attestation_json", "json", None, None),
+                 ("asset_attestation_json", "json", None, None)]
+    elif cmd in ("lock-broadcast", "refund-record",
+                 "release-broadcast", "refund-broadcast",
+                 "seizure-broadcast"):
+        specs = [raw_tx]
+    if getattr(args, "tx_json", None):
+        specs.append(("tx_json", "json", None, None))
+    return specs
+
+
+def _read_one_cli_file(args, spec):
+    name, kind, label, cap = spec
+    path = getattr(args, name)
+    if kind == "json":
+        return _load_json_arg(path)
+    return _read_hex_cli_file(path, label, cap)
+
+
+def _read_cli_file_args(args):
+    """Every CLI argument file, read before the lock.
+
+    Until 2026-12-14 the hex/JSON files (ML-DSA
+    key/signature, raw tx, attestations, --tx-json) were
+    read only deep in dispatch, so a mistyped path still
+    created <ledger>.lock beside books that may not exist
+    and a --dry-run rehearsal against existing books left
+    a lock file behind before refusing (both reproduced).
+    main() therefore reads them before the lock exactly
+    when a refusal would otherwise create that file from
+    nothing: no books yet, or a read-only rehearsal. With
+    existing books and a writing command dispatch keeps
+    its pinned precedence -- books-decidable refusals (an
+    unverified lock, an unpinned oracle) name themselves
+    before any local typo is read -- and reads each file
+    at its usual point via _cli_file_content. Same caps,
+    labels and read order either way; whether the contents
+    verify is re-judged where the books are known.
+    """
+    files = {}
+    for spec in _cli_file_specs(args):
+        files[spec[0]] = _read_one_cli_file(args, spec)
+    args._cli_files = files
+    return files
+
+
+def _cli_file_content(args, name):
+    """One argument file's contents: the pre-lock stash if
+    main() read it, else read now at dispatch's usual
+    point (existing books, writing command)."""
+    files = getattr(args, "_cli_files", None)
+    if files is not None and name in files:
+        return files[name]
+    for spec in _cli_file_specs(args):
+        if spec[0] == name:
+            return _read_one_cli_file(args, spec)
+    raise LedgerError(f"no CLI file argument {name}")
+
+
 def _require_chain_checked_lock(ledger, vault_id, action):
     """The vault + its chain-checked lock evidence, or refuse.
 
@@ -8691,9 +8772,9 @@ def _main(argv=None, args=None):
 
     try:
         if args.command == "propose":
-            mldsa_pubkey_hex = _read_hex_cli_file(
-                args.mldsa_pubkey_hex_file, "ML-DSA pubkey hex file",
-                2 * ML_DSA_65_PUBLIC_KEY_BYTES)
+            mldsa_pubkey_hex = _cli_file_content(
+
+                args, "mldsa_pubkey_hex_file")
             out = ledger.propose(args.asset, args.value_cents,
                                  args.btc_price_cents, now,
                                  args.user_pubkey_hex,
@@ -8718,7 +8799,8 @@ def _main(argv=None, args=None):
                     if args.tip_height is None:
                         raise LedgerError("--tx-json needs --tip-height")
                     evidence = _signet.verify_lock_tx(
-                        _load_json_arg(args.tx_json), args.tip_height,
+                        _cli_file_content(args, "tx_json"),
+                        args.tip_height,
                         args.vault_address, vault["required_lock_sats"],
                         expected_txid=args.txid)
                 else:
@@ -8732,9 +8814,7 @@ def _main(argv=None, args=None):
             vault = ledger._vault(args.vault_id)
             ledger._require_bound_vault_address(
                 vault, args.vault_address, "lock broadcast")
-            raw_hex = _read_hex_cli_file(
-                args.raw_tx_hex_file, "raw tx hex file",
-                MAX_RAW_TX_HEX_CHARS)
+            raw_hex = _cli_file_content(args, "raw_tx_hex_file")
             try:
                 # Validate + every ledger refusal first: a lock
                 # the ledger would not book (wrong state, a
@@ -8766,9 +8846,7 @@ def _main(argv=None, args=None):
                 vault, vault.get("vault_address"), "refund")
             ledger._require_bound_payout_address(
                 vault, args.user_address, "refund")
-            raw_hex = _read_hex_cli_file(
-                args.raw_tx_hex_file, "raw tx hex file",
-                MAX_RAW_TX_HEX_CHARS)
+            raw_hex = _cli_file_content(args, "raw_tx_hex_file")
             try:
                 evidence = _signet.validate_raw_refund_tx(
                     raw_hex, args.lock_txid, args.lock_vout,
@@ -8794,17 +8872,18 @@ def _main(argv=None, args=None):
             # the local typo (reproduced for mint/burn/
             # liquidate). Everything decidable locally is
             # decided before the network is asked.
-            signed_attestation = _load_json_arg(
-                args.attestation_json)
-            signed_btc_attestation = _load_json_arg(
-                args.btc_attestation_json)
-            mldsa_hex = _read_hex_cli_file(
-                args.mldsa_signature_hex_file,
-                "ML-DSA signature hex file",
-                2 * ML_DSA_65_SIGNATURE_BYTES)
-            mldsa_pubkey_hex = _read_hex_cli_file(
-                args.mldsa_pubkey_hex_file, "ML-DSA pubkey hex file",
-                2 * ML_DSA_65_PUBLIC_KEY_BYTES)
+            signed_attestation = _cli_file_content(
+
+                args, "attestation_json")
+            signed_btc_attestation = _cli_file_content(
+
+                args, "btc_attestation_json")
+            mldsa_hex = _cli_file_content(
+
+                args, "mldsa_signature_hex_file")
+            mldsa_pubkey_hex = _cli_file_content(
+
+                args, "mldsa_pubkey_hex_file")
             lock_unspent = _fetch_lock_unspent_or_refuse(
                 ledger, args.vault_id, "mint")
             out = ledger.mint(args.vault_id,
@@ -8825,13 +8904,12 @@ def _main(argv=None, args=None):
                 ledger, args.vault_id, "burn")
             # Local inputs first (see mint): a mistyped ML-DSA
             # path refuses without touching the chain.
-            mldsa_hex = _read_hex_cli_file(
-                args.mldsa_signature_hex_file,
-                "ML-DSA signature hex file",
-                2 * ML_DSA_65_SIGNATURE_BYTES)
-            mldsa_pubkey_hex = _read_hex_cli_file(
-                args.mldsa_pubkey_hex_file, "ML-DSA pubkey hex file",
-                2 * ML_DSA_65_PUBLIC_KEY_BYTES)
+            mldsa_hex = _cli_file_content(
+
+                args, "mldsa_signature_hex_file")
+            mldsa_pubkey_hex = _cli_file_content(
+
+                args, "mldsa_pubkey_hex_file")
             # Re-ask the chain before destroying supply: a lock
             # spent since mint means the release can never
             # confirm, and a clean burn would erase the claim.
@@ -8871,7 +8949,8 @@ def _main(argv=None, args=None):
                     if args.tip_height is None:
                         raise LedgerError("--tx-json needs --tip-height")
                     evidence = _signet.verify_release_tx(
-                        _load_json_arg(args.tx_json), args.tip_height,
+                        _cli_file_content(args, "tx_json"),
+                        args.tip_height,
                         *common, expected_txid=args.txid)
                 else:
                     evidence = _signet.fetch_release_evidence(
@@ -8891,9 +8970,7 @@ def _main(argv=None, args=None):
                 raise LedgerError(
                     "release-broadcast needs chain-checked lock "
                     "evidence (lock-chain first)")
-            raw_hex = _read_hex_cli_file(
-                args.raw_tx_hex_file, "raw tx hex file",
-                MAX_RAW_TX_HEX_CHARS)
+            raw_hex = _cli_file_content(args, "raw_tx_hex_file")
             common = (vault["lock_txid"], lock_ev["vout_index"],
                       lock_ev["vault_address"], vault["locked_sats"],
                       args.user_address,
@@ -8957,9 +9034,7 @@ def _main(argv=None, args=None):
                     f"refund locktime {recorded['locktime_unix']} "
                     f"has not matured at {now}; the network would "
                     "reject it as non-final -- wait for maturity")
-            raw_hex = _read_hex_cli_file(
-                args.raw_tx_hex_file, "raw tx hex file",
-                MAX_RAW_TX_HEX_CHARS)
+            raw_hex = _cli_file_content(args, "raw_tx_hex_file")
             common = (vault["lock_txid"], lock_ev["vout_index"],
                       lock_ev["vault_address"], vault["locked_sats"],
                       args.user_address, recorded["locktime_unix"],
@@ -9014,7 +9089,8 @@ def _main(argv=None, args=None):
                     if args.tip_height is None:
                         raise LedgerError("--tx-json needs --tip-height")
                     evidence = _signet.verify_refund_tx(
-                        _load_json_arg(args.tx_json), args.tip_height,
+                        _cli_file_content(args, "tx_json"),
+                        args.tip_height,
                         *common, expected_txid=args.txid)
                 else:
                     evidence = _signet.fetch_refund_evidence(
@@ -9050,7 +9126,8 @@ def _main(argv=None, args=None):
                     if args.tip_height is None:
                         raise LedgerError("--tx-json needs --tip-height")
                     evidence = _signet.verify_seizure_tx(
-                        _load_json_arg(args.tx_json), args.tip_height,
+                        _cli_file_content(args, "tx_json"),
+                        args.tip_height,
                         *common, expected_txid=args.txid)
                 else:
                     evidence = _signet.fetch_seizure_evidence(
@@ -9065,9 +9142,7 @@ def _main(argv=None, args=None):
                 raise LedgerError(
                     "seizure-broadcast needs chain-checked lock "
                     "evidence (lock-chain first)")
-            raw_hex = _read_hex_cli_file(
-                args.raw_tx_hex_file, "raw tx hex file",
-                MAX_RAW_TX_HEX_CHARS)
+            raw_hex = _cli_file_content(args, "raw_tx_hex_file")
             common = (vault["lock_txid"], lock_ev["vout_index"],
                       lock_ev["vault_address"], vault["locked_sats"],
                       args.max_onchain_fee_sats)
@@ -9101,10 +9176,12 @@ def _main(argv=None, args=None):
             # Local inputs first (see mint): a mistyped
             # attestation path refuses without touching the
             # chain.
-            signed_btc_attestation = _load_json_arg(
-                args.btc_attestation_json)
-            signed_asset_attestation = _load_json_arg(
-                args.asset_attestation_json)
+            signed_btc_attestation = _cli_file_content(
+
+                args, "btc_attestation_json")
+            signed_asset_attestation = _cli_file_content(
+
+                args, "asset_attestation_json")
             # Re-ask the chain before sizing the draw/haircut:
             # a lock spent since mint is phantom collateral,
             # and liquidating against it understates the loss.
@@ -9319,6 +9396,20 @@ def main(argv=None):
               "books only (check the --ledger path -- a "
               "writing command such as propose/fund starts "
               "a fresh ledger)", file=sys.stderr)
+        return 1
+    try:
+        # Argument files before the lock, exactly when a
+        # refusal would otherwise create <ledger>.lock
+        # from nothing (see _read_cli_file_args): no books
+        # yet, or a read-only rehearsal. After the
+        # read-only check above so a status/--dry-run
+        # against missing books still names the books
+        # first; with existing books and a writing command
+        # dispatch's books-first precedence stands.
+        if read_only or not os.path.lexists(args.ledger):
+            _read_cli_file_args(args)
+    except LedgerError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
         return 1
     try:
         with _ledger_file_lock(args.ledger):

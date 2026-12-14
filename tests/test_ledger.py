@@ -6601,5 +6601,109 @@ class TestIdCliArgsGate(unittest.TestCase):
         self.assertIn("unknown vault", err)
 
 
+class TestFileCliArgsGate(unittest.TestCase):
+    """CLI argument files are read before the lock.
+
+    Until 2026-12-14 the hex/JSON argument files were read
+    only deep in dispatch: a mistyped ML-DSA/attestation/
+    raw-tx/--tx-json path still created <ledger>.lock
+    beside books that may not exist and loaded the books
+    before refusing, and a --dry-run rehearsal against
+    existing books left a lock file behind (both
+    reproduced). They are now read before the lock
+    exactly when a refusal would create that file from
+    nothing (no books yet, or a read-only rehearsal),
+    under the same caps/labels; existing books + a
+    writing command keep the pinned books-first
+    precedence (unverified lock before local typo).
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def test_refused_file_arguments_create_nothing(self):
+        vid = "cd" * 32
+        cases = [
+            ["propose", "mSPY", "1000", str(BTC_CENTS),
+             USER_PUBKEY, USER_PUBKEY, "/nonexistent"],
+            ["mint", vid, "/nonexistent", "/nonexistent",
+             ORACLE_PUBKEY, USER_PUBKEY[2:], "ab" * 64,
+             "/nonexistent", "/nonexistent"],
+            ["burn", vid, USER_PUBKEY[2:], "ab" * 64,
+             "/nonexistent", "/nonexistent"],
+            ["liquidate", vid, "/nonexistent", "/nonexistent",
+             ORACLE_PUBKEY],
+            ["lock-broadcast", vid, OWNER_PAYOUT,
+             "/nonexistent"],
+            ["refund-record", vid, TXID, "0", "37895",
+             OWNER_PAYOUT, str(NOW + 86_400), "/nonexistent"],
+            ["lock-chain", vid, TXID, OWNER_PAYOUT,
+             "--tx-json", "/nonexistent", "--tip-height", "1"],
+            ["seizure-broadcast", vid, "/nonexistent"],
+        ]
+        for argv in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "books.json")
+                rc, err = self._run(["--ledger", path] + argv)
+                created = os.listdir(tmp)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("cannot read", err, argv)
+            self.assertEqual(created, [], argv)
+
+    def test_garbage_file_contents_create_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_hex = os.path.join(tmp, "bad.hex")
+            with open(bad_hex, "w") as fh:
+                fh.write("not hex at all")
+            bad_json = os.path.join(tmp, "bad.json")
+            with open(bad_json, "w") as fh:
+                fh.write("{not json")
+            path = os.path.join(tmp, "books.json")
+            for argv in (
+                    ["propose", "mSPY", "1000", str(BTC_CENTS),
+                     USER_PUBKEY, USER_PUBKEY, bad_hex],
+                    ["liquidate", "cd" * 32, bad_json, bad_json,
+                     ORACLE_PUBKEY]):
+                rc, err = self._run(["--ledger", path] + argv)
+                self.assertEqual(rc, 1, argv)
+                self.assertFalse(os.path.exists(path), argv)
+                self.assertFalse(
+                    os.path.exists(path + ".lock"), argv)
+
+    def test_dry_run_refused_file_creates_no_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(["--ledger", path, "fund", "500"])
+            self.assertEqual(rc, 0, err)
+            os.remove(path + ".lock")
+            rc, err = self._run(
+                ["--ledger", path, "lock-broadcast", "cd" * 32,
+                 OWNER_PAYOUT, "/nonexistent", "--dry-run"])
+            self.assertEqual(rc, 1)
+            self.assertIn("cannot read", err)
+            self.assertFalse(os.path.exists(path + ".lock"))
+
+    def test_valid_file_still_reaches_dispatch(self):
+        # The gate reads contents only: a well-formed ML-DSA
+        # pubkey file still proposes and books the vault.
+        with tempfile.TemporaryDirectory() as tmp:
+            key = os.path.join(tmp, "mldsa.hex")
+            with open(key, "w") as fh:
+                fh.write("ab" * L.ML_DSA_65_PUBLIC_KEY_BYTES)
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(
+                ["--ledger", path, "--now", str(NOW),
+                 "propose", "mSPY", "1000", str(BTC_CENTS),
+                 USER_PUBKEY, GENERATOR_PUBKEY, key])
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(os.path.exists(path))
+
+
 if __name__ == "__main__":
     unittest.main()

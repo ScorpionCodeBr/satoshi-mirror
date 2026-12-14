@@ -2281,6 +2281,29 @@
   still reach dispatch. 2 new Python tests (492 total),
   `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+- File-argument gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The id/address
+  gate judged every scalar positional before the lock,
+  but the hex/JSON argument files (ML-DSA key/signature,
+  raw tx, attestations, --tx-json) were still read only
+  deep in dispatch -- a mistyped path created
+  `<ledger>.lock` beside books that may not exist, loaded
+  the books before refusing, and a --dry-run rehearsal
+  against existing books left a lock file behind (all
+  reproduced). Contents are now read before the lock
+  exactly when a refusal would create that file from
+  nothing -- no books yet, or a read-only rehearsal
+  (`_read_cli_file_args`, same caps/labels/read order,
+  stashed for dispatch; after the read-only missing-books
+  refusal so status/--dry-run still name the books
+  first) -- while existing books + a writing command
+  keep dispatch's pinned books-first precedence (an
+  unverified lock names itself before any local typo).
+  A refused or garbage file creates nothing in the
+  gated cases; valid files still reach dispatch. 4 new Python tests
+  (496 total), `simulate.py` exit 0. WP5 still blocked
+  only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
