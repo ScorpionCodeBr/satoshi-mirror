@@ -2262,6 +2262,25 @@
   the chain fetch, which valid inputs still reach. 2 new
   Python tests (490 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- Id/address argument gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The numeric
+  and hex gates judged amounts and keys before the lock,
+  but vault_id/txid/lock_txid and vault/user addresses
+  were still judged only deep in dispatch -- a garbage
+  lock-chain created `<ledger>.lock` beside books that
+  may not exist, loaded the books and reported only
+  "unknown vault", masking that every identifier was
+  malformed, and a mainnet bc1 address (the one string
+  this prototype must never act on) was judged only by
+  the bound-address check (all reproduced). Shapes are
+  now judged first (`_require_id_cli_args`, after the
+  numeric/hex gates): ids are 64 hex, addresses must
+  decode as checksum-valid Signet tb1; a refused
+  identifier creates nothing, and well-formed shapes
+  still reach dispatch. 2 new Python tests (492 total),
+  `simulate.py` exit 0. WP5 still blocked only on
+  faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

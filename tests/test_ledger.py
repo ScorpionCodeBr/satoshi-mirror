@@ -6159,7 +6159,7 @@ class TestDryRunRecordsNothingGate(unittest.TestCase):
                     contextlib.redirect_stderr(err):
                 rc = L.main(
                     ["--ledger", path, "lock-broadcast",
-                     "ab" * 32, "tb1p" + "q" * 58,
+                     "ab" * 32, OWNER_PAYOUT,
                      os.path.join(tmp, "raw.hex"), "--dry-run"])
             created = os.listdir(tmp)
         self.assertEqual(rc, 1)
@@ -6541,6 +6541,64 @@ class TestLocalInputsBeforeChainGate(unittest.TestCase):
             self.assertEqual(rc, 1, argv)
             self.assertIn("hex", err, argv)
             self.assertEqual(created, [], argv)
+
+
+class TestIdCliArgsGate(unittest.TestCase):
+    """Vault/tx ids and addresses are judged before the lock.
+
+    Until 2026-12-14 garbage identifiers still created
+    <ledger>.lock beside books that may not exist and loaded
+    the books before refusing (reproduced), and a mainnet bc1
+    address was judged only deep in dispatch. Shapes are
+    decidable locally, so they are decided first.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def test_refused_ids_and_addresses_create_nothing(self):
+        vid = "cd" * 32
+        cases = [
+            (["lock-chain", "not-a-vault", TXID, OWNER_PAYOUT],
+             "vault_id"),
+            (["lock-chain", vid, "not-a-txid", OWNER_PAYOUT],
+             "txid"),
+            (["refund-record", vid, "zz" * 32, "0", "37895",
+              OWNER_PAYOUT, str(NOW + 86_400), "/nonexistent"],
+             "lock_txid"),
+            # Mainnet and bad-checksum Signet addresses alike.
+            (["release-chain", vid, TXID,
+              "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"],
+             "user_address"),
+            (["lock-broadcast", vid,
+              OWNER_PAYOUT[:-1] + "q", "/nonexistent"],
+             "vault_address"),
+        ]
+        for argv, name in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "books.json")
+                rc, err = self._run(["--ledger", path] + argv)
+                created = os.listdir(tmp)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn(name, err, argv)
+            self.assertEqual(created, [], argv)
+
+    def test_valid_shapes_still_reach_dispatch(self):
+        # The gate judges shape only: a well-formed but unknown
+        # vault id still reaches the books and refuses there.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, err = self._run(
+                ["--ledger", path, "lock-chain", "cd" * 32,
+                 TXID, OWNER_PAYOUT])
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown vault", err)
 
 
 if __name__ == "__main__":

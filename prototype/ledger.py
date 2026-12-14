@@ -1085,6 +1085,42 @@ def _require_hex_cli_args(args):
                 "refusing before the books are touched")
 
 
+def _require_id_cli_args(args):
+    """Vault/tx ids and Signet addresses, judged before anything.
+
+    The last unjudged positionals: until 2026-12-14 a garbage
+    vault_id, txid or address still created <ledger>.lock beside
+    books that may not exist and loaded the books before refusing
+    (reproduced: lock-chain with three garbage positionals left
+    books.json.lock and reported only "unknown vault", masking
+    that every identifier was malformed; a mainnet bc1 address --
+    the one string this prototype must never act on -- was judged
+    only by the bound-address check deep in dispatch). Shapes are
+    decidable locally: vault ids and txids are 64 hex characters
+    (derive_vault_id / _is_txid), addresses must decode as
+    checksum-valid Signet tb1 (decode_signet_address, which
+    refuses bc1 and bad checksums). Whether the id names a real
+    vault or the address is the bound one is re-judged where the
+    books are known. Runs after the numeric/hex gates so their
+    refusals keep naming the amount/key first.
+    """
+    for name in ("vault_id", "txid", "lock_txid"):
+        value = getattr(args, name, None)
+        if value is not None and not _signet._is_txid(value):
+            raise LedgerError(
+                f"{name} must be 64 hex characters; refusing "
+                "before the books are touched")
+    for name in ("vault_address", "user_address"):
+        value = getattr(args, name, None)
+        if value is not None:
+            try:
+                _signet.decode_signet_address(value)
+            except _signet.SignetError as exc:
+                raise LedgerError(
+                    f"{name}: {exc}; refusing before the books "
+                    "are touched")
+
+
 # ---------------------------------------------------------------- math
 
 def _round_half_up(num, den):
@@ -8611,6 +8647,7 @@ def _main(argv=None, args=None):
         _require_fund_cli_args(args)
         _require_positional_cli_args(args)
         _require_hex_cli_args(args)
+        _require_id_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
@@ -9260,6 +9297,7 @@ def main(argv=None):
         _require_fund_cli_args(args)
         _require_positional_cli_args(args)
         _require_hex_cli_args(args)
+        _require_id_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
