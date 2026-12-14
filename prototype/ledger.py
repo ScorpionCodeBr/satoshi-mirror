@@ -1038,6 +1038,53 @@ def _require_positional_cli_args(args):
                 "(check for extra zeros)")
 
 
+def _require_hex_cli_args(args):
+    """Hex positional arguments, judged before anything.
+
+    Like the numeric positionals: a refused key, nonce or
+    signature creates no <ledger>.lock, reads no key file and
+    -- for mint/burn, whose dispatch re-asks the chain -- 
+    fetches no lock-unspent evidence. Until 2026-12-14 these
+    shapes were judged only deep in propose/pin_oracle/
+    _verify_hybrid_authorisation, after the lock and, for
+    mint/burn, after the live chain fetch, so a garbage
+    Schnorr signature still touched the network before
+    refusing (reproduced). One hex token of the exact byte
+    length, the same rule the hex files already live under;
+    whether the bytes are a curve point or a verifying
+    signature is re-judged where the books are known.
+    """
+    cmd = getattr(args, "command", None)
+    checks = []
+    if cmd == "propose":
+        checks = [("user_pubkey_hex", args.user_pubkey_hex, 33),
+                  ("hp_pubkey_hex", args.hp_pubkey_hex, 33)]
+        if args.nonce is not None:
+            checks.append(("nonce", args.nonce,
+                           VAULT_NONCE_BYTES))
+    elif cmd == "mint":
+        checks = [("oracle_pubkey_hex",
+                   args.oracle_pubkey_hex, 32),
+                  ("user_pubkey_hex", args.user_pubkey_hex, 32),
+                  ("schnorr_signature_hex",
+                   args.schnorr_signature_hex, 64)]
+    elif cmd == "burn":
+        checks = [("user_pubkey_hex", args.user_pubkey_hex, 32),
+                  ("schnorr_signature_hex",
+                   args.schnorr_signature_hex, 64)]
+    elif cmd in ("liquidate", "pin-oracle"):
+        checks = [("oracle_pubkey_hex",
+                   args.oracle_pubkey_hex, 32)]
+    for name, value, nbytes in checks:
+        token = value.strip() if isinstance(value, str) else ""
+        if len(token) != 2 * nbytes or any(
+                c not in "0123456789abcdefABCDEF" for c in token):
+            raise LedgerError(
+                f"{name} must be {nbytes}-byte hex "
+                f"({2 * nbytes} hex characters, one token); "
+                "refusing before the books are touched")
+
+
 # ---------------------------------------------------------------- math
 
 def _round_half_up(num, den):
@@ -8294,6 +8341,24 @@ def _load_json_arg(path):
         io.BytesIO(raw), f"JSON argument {path}")
 
 
+def _require_chain_checked_lock(ledger, vault_id, action):
+    """The vault + its chain-checked lock evidence, or refuse.
+
+    Decidable from the books alone, so dispatch judges it
+    before reading local input files: an unverified lock
+    refuses as unverified, not as whatever local typo the
+    invocation also carries.
+    """
+    vault = ledger._vault(vault_id)
+    lock_ev = vault.get("lock_evidence")
+    if not lock_ev:
+        raise LedgerError(
+            f"{action} needs chain-checked lock evidence "
+            f"(lock-chain first); refusing to {action} "
+            "against caller-supplied lock numbers")
+    return vault, lock_ev
+
+
 def _fetch_lock_unspent_or_refuse(ledger, vault_id, action):
     """Fresh lock-unspent evidence for an operator transition.
 
@@ -8304,13 +8369,8 @@ def _fetch_lock_unspent_or_refuse(ledger, vault_id, action):
     not waive the check. A lock that was never chain-checked
     refuses before any network call.
     """
-    vault = ledger._vault(vault_id)
-    lock_ev = vault.get("lock_evidence")
-    if not lock_ev:
-        raise LedgerError(
-            f"{action} needs chain-checked lock evidence "
-            f"(lock-chain first); refusing to {action} "
-            "against caller-supplied lock numbers")
+    vault, lock_ev = _require_chain_checked_lock(
+        ledger, vault_id, action)
     try:
         return _signet.fetch_lock_unspent_evidence(
             vault["lock_txid"], lock_ev["vout_index"],
@@ -8550,6 +8610,7 @@ def _main(argv=None, args=None):
         _require_chain_cli_args(args)
         _require_fund_cli_args(args)
         _require_positional_cli_args(args)
+        _require_hex_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
@@ -8686,8 +8747,20 @@ def _main(argv=None, args=None):
         elif args.command == "mint":
             ledger._require_pinned_oracle(args.oracle_pubkey_hex,
                                           "mint", require_pin=True)
-            lock_unspent = _fetch_lock_unspent_or_refuse(
+            _require_chain_checked_lock(
                 ledger, args.vault_id, "mint")
+            # Local inputs first, chain last: until 2026-12-14
+            # the lock-unspent fetch ran before the attestation
+            # JSONs and ML-DSA hex files were even read, so a
+            # mistyped local path still touched the live chain
+            # and the chain's answer (or its failure) masked
+            # the local typo (reproduced for mint/burn/
+            # liquidate). Everything decidable locally is
+            # decided before the network is asked.
+            signed_attestation = _load_json_arg(
+                args.attestation_json)
+            signed_btc_attestation = _load_json_arg(
+                args.btc_attestation_json)
             mldsa_hex = _read_hex_cli_file(
                 args.mldsa_signature_hex_file,
                 "ML-DSA signature hex file",
@@ -8695,11 +8768,13 @@ def _main(argv=None, args=None):
             mldsa_pubkey_hex = _read_hex_cli_file(
                 args.mldsa_pubkey_hex_file, "ML-DSA pubkey hex file",
                 2 * ML_DSA_65_PUBLIC_KEY_BYTES)
+            lock_unspent = _fetch_lock_unspent_or_refuse(
+                ledger, args.vault_id, "mint")
             out = ledger.mint(args.vault_id,
-                              _load_json_arg(args.attestation_json),
+                              signed_attestation,
                               args.oracle_pubkey_hex, now,
-                              signed_btc_attestation=_load_json_arg(
-                                  args.btc_attestation_json),
+                              signed_btc_attestation=(
+                                  signed_btc_attestation),
                               user_pubkey_hex=args.user_pubkey_hex,
                               schnorr_signature_hex=(
                                   args.schnorr_signature_hex),
@@ -8709,11 +8784,10 @@ def _main(argv=None, args=None):
                               lock_unspent_evidence=lock_unspent,
                               require_lock_unspent=True)
         elif args.command == "burn":
-            # Re-ask the chain before destroying supply: a lock
-            # spent since mint means the release can never
-            # confirm, and a clean burn would erase the claim.
-            lock_unspent = _fetch_lock_unspent_or_refuse(
+            _require_chain_checked_lock(
                 ledger, args.vault_id, "burn")
+            # Local inputs first (see mint): a mistyped ML-DSA
+            # path refuses without touching the chain.
             mldsa_hex = _read_hex_cli_file(
                 args.mldsa_signature_hex_file,
                 "ML-DSA signature hex file",
@@ -8721,6 +8795,11 @@ def _main(argv=None, args=None):
             mldsa_pubkey_hex = _read_hex_cli_file(
                 args.mldsa_pubkey_hex_file, "ML-DSA pubkey hex file",
                 2 * ML_DSA_65_PUBLIC_KEY_BYTES)
+            # Re-ask the chain before destroying supply: a lock
+            # spent since mint means the release can never
+            # confirm, and a clean burn would erase the claim.
+            lock_unspent = _fetch_lock_unspent_or_refuse(
+                ledger, args.vault_id, "burn")
             out = ledger.burn(args.vault_id, args.user_pubkey_hex,
                               args.schnorr_signature_hex, mldsa_hex, now,
                               mldsa_pubkey_hex=mldsa_pubkey_hex,
@@ -8980,14 +9059,23 @@ def _main(argv=None, args=None):
             ledger._require_pinned_oracle(args.oracle_pubkey_hex,
                                           "liquidate",
                                           require_pin=True)
+            _require_chain_checked_lock(
+                ledger, args.vault_id, "liquidate")
+            # Local inputs first (see mint): a mistyped
+            # attestation path refuses without touching the
+            # chain.
+            signed_btc_attestation = _load_json_arg(
+                args.btc_attestation_json)
+            signed_asset_attestation = _load_json_arg(
+                args.asset_attestation_json)
             # Re-ask the chain before sizing the draw/haircut:
             # a lock spent since mint is phantom collateral,
             # and liquidating against it understates the loss.
             lock_unspent = _fetch_lock_unspent_or_refuse(
                 ledger, args.vault_id, "liquidate")
             out = ledger.liquidate(
-                args.vault_id, _load_json_arg(args.btc_attestation_json),
-                _load_json_arg(args.asset_attestation_json),
+                args.vault_id, signed_btc_attestation,
+                signed_asset_attestation,
                 args.oracle_pubkey_hex, now,
                 lock_unspent_evidence=lock_unspent,
                 require_lock_unspent=True)
@@ -9171,6 +9259,7 @@ def main(argv=None):
         _require_chain_cli_args(args)
         _require_fund_cli_args(args)
         _require_positional_cli_args(args)
+        _require_hex_cli_args(args)
     except LedgerError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1

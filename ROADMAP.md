@@ -2245,6 +2245,23 @@
   u32 nLockTime. 3 new Python tests (488 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Local-inputs-before-chain gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The numeric
+  gates judged amounts before the lock, but mint/burn/
+  liquidate still fetched live lock-unspent evidence
+  before reading their local attestation JSONs and ML-DSA
+  hex files, and hex shapes (party/oracle keys, nonce,
+  Schnorr signature) were judged only deep in dispatch --
+  so a mistyped local path or a garbage signature still
+  touched the network, and the chain's answer masked the
+  local typo (all reproduced with a stubbed fetch). Hex
+  shapes are now judged first (`_require_hex_cli_args`,
+  before the lock; a refused key/nonce/signature creates
+  nothing), and dispatch reads every local input before
+  the chain fetch, which valid inputs still reach. 2 new
+  Python tests (490 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

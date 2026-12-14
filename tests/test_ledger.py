@@ -6435,6 +6435,113 @@ class TestPositionalCliArgsGate(unittest.TestCase):
                                USER_PUBKEY)
 
 
+class TestLocalInputsBeforeChainGate(unittest.TestCase):
+    """Local refusals never touch the live chain.
+
+    Until 2026-12-14 mint/burn/liquidate fetched lock-unspent
+    evidence before reading their local attestation JSONs and
+    ML-DSA hex files, and hex shapes (keys, nonce, Schnorr
+    signature) were judged only deep in dispatch -- so a
+    mistyped local path or a garbage signature still touched
+    the network, and the chain's answer masked the local typo
+    (all reproduced). Hex shapes are now judged before the
+    lock, and dispatch reads every local input before the
+    fetch.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = L.main(argv)
+        return rc, err.getvalue()
+
+    def _books_with_locked_vault(self, tmp):
+        led = L.Ledger()
+        led.pin_oracle(ORACLE_PUBKEY, NOW)
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            USER_PUBKEY)
+        vault["state"] = "LOCKED"
+        vault["lock_txid"] = TXID
+        vault["locked_sats"] = vault["required_lock_sats"]
+        vault["lock_evidence"] = {"vout_index": 0}
+        path = os.path.join(tmp, "books.json")
+        led.save(path)
+        return path, vault["vault_id"]
+
+    def test_missing_local_inputs_fetch_nothing(self):
+        calls = []
+
+        def fake_fetch(txid, vout_index,
+                       expected_block_hash=None):
+            calls.append(txid)
+            raise L._signet.SignetError("CHAIN FETCHED (stub)")
+
+        original = L._signet.fetch_lock_unspent_evidence
+        L._signet.fetch_lock_unspent_evidence = fake_fetch
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path, vid = self._books_with_locked_vault(tmp)
+                missing = os.path.join(tmp, "nope.json")
+                missing_hex = os.path.join(tmp, "nope.hex")
+                cases = [
+                    ["mint", vid, missing, missing,
+                     ORACLE_PUBKEY, USER_PUBKEY[2:], "ab" * 64,
+                     missing_hex, missing_hex],
+                    ["burn", vid, USER_PUBKEY[2:], "ab" * 64,
+                     missing_hex, missing_hex],
+                    ["liquidate", vid, missing, missing,
+                     ORACLE_PUBKEY],
+                ]
+                for argv in cases:
+                    rc, err = self._run(
+                        ["--ledger", path, "--now", str(NOW)]
+                        + argv)
+                    self.assertEqual(rc, 1, argv)
+                    self.assertNotIn("CHAIN FETCHED", err, argv)
+                self.assertEqual(calls, [])
+                # Valid local inputs still reach the fetch:
+                # the gate reorders, it does not skip the
+                # chain re-ask.
+                att = os.path.join(tmp, "att.json")
+                with open(att, "w") as fh:
+                    fh.write("{}")
+                rc, err = self._run(
+                    ["--ledger", path, "--now", str(NOW),
+                     "liquidate", vid, att, att, ORACLE_PUBKEY])
+                self.assertEqual(rc, 1)
+                self.assertIn("CHAIN FETCHED", err)
+                self.assertEqual(calls, [TXID])
+        finally:
+            L._signet.fetch_lock_unspent_evidence = original
+
+    def test_refused_hex_arguments_create_nothing(self):
+        cases = [
+            ["propose", "mSPY", "1000", str(BTC_CENTS),
+             "zz", USER_PUBKEY, "/nonexistent"],
+            ["propose", "mSPY", "1000", str(BTC_CENTS),
+             USER_PUBKEY, USER_PUBKEY, "/nonexistent",
+             "--nonce", "abcd"],
+            ["pin-oracle", "ab" * 16],
+            ["mint", "x", "/nonexistent", "/nonexistent",
+             ORACLE_PUBKEY, USER_PUBKEY[2:], "zz-not-hex",
+             "/nonexistent", "/nonexistent"],
+            ["burn", "x", "ab" * 16, "ab" * 64,
+             "/nonexistent", "/nonexistent"],
+            ["liquidate", "x", "/nonexistent", "/nonexistent",
+             "not-hex"],
+        ]
+        for argv in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "books.json")
+                rc, err = self._run(["--ledger", path] + argv)
+                created = os.listdir(tmp)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("hex", err, argv)
+            self.assertEqual(created, [], argv)
+
 
 if __name__ == "__main__":
     unittest.main()
