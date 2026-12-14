@@ -2406,6 +2406,25 @@
   tip 335,170). 3 new Python tests (511 total),
   `simulate.py` exit 0. WP5 still blocked only on
   faucet coins.
+- Repeated-option gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Every CLI
+  argument was judged before its side effect, but a
+  repeated value option was not: argparse keeps the last
+  occurrence silently, so `--ledger intended --ledger
+  typo fund 500` booked into the typo books and
+  `oracle_fetch.py --pubkey-only --key intended --key
+  typo` read the typo key (both reproduced) -- the
+  pin-bricking hazard reached by repeating the flag
+  instead of mistyping its value, and a composed command
+  line could likewise override `--now` or raise the
+  `--max-onchain-fee-sats` cap. Every value option in
+  both CLIs now refuses a second occurrence at parse
+  time, in every spelling argparse accepts (prefix
+  abbreviations, `--opt=value`), before any lock, key
+  file or network call; boolean flags stay repeatable.
+  2 new Python tests (513 total), `simulate.py` exit 0.
+  WP5 still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

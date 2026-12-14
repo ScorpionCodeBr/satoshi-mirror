@@ -641,6 +641,38 @@ class TestPubkeyOnly(unittest.TestCase):
                 self.assertIn("--now", err.getvalue())
 
 
+    def test_repeated_key_refuses_and_creates_nothing(self):
+        # argparse keeps the last occurrence silently, so
+        # ``--key intended --key typo`` read the typo key --
+        # the pin-bricking hazard reached by repeating the
+        # flag instead of mistyping its value (reproduced
+        # 2026-12-14). A repeated --key/--now refuses at
+        # parse time, before any key file is read or created.
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            intended = os.path.join(tmp, "key.hex")
+            typo = os.path.join(tmp, "key-typo.hex")
+            O.load_or_create_key(intended)
+            for argv in (
+                    ["--pubkey-only", "--key", intended,
+                     "--key", typo],
+                    ["--pubkey-only", f"--key={intended}",
+                     "--ke", typo],
+                    ["mSPY", "--now", "1700000000",
+                     "--now", "1700000001",
+                     "--key", intended]):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as ctx:
+                        O.main(argv)
+                self.assertEqual(ctx.exception.code, 2, argv)
+                self.assertEqual(out.getvalue(), "", argv)
+                self.assertIn("more than once", err.getvalue(),
+                              argv)
+            self.assertFalse(os.path.exists(typo))
+
+
 class TestNowGate(unittest.TestCase):
     """--now is judged before the key file and the network.
 

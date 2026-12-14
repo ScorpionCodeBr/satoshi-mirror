@@ -1101,9 +1101,11 @@ def main(argv=None):
                              "(the out-of-band value to pin with "
                              "ledger.py pin-oracle; never take "
                              "the pin from an attestation JSON)")
-    parser.add_argument("--key", default=DEFAULT_KEY_PATH,
+    parser.add_argument("--key", action=_ledger._OnceAction,
+                        default=DEFAULT_KEY_PATH,
                         help="oracle test key file (created 0600)")
-    parser.add_argument("--now", type=int, default=None,
+    parser.add_argument("--now", action=_ledger._OnceAction,
+                        type=int, default=None,
                         help="override current Unix time (testing)")
     args = parser.parse_args(argv)
     if args.asset is None and not args.pubkey_only:

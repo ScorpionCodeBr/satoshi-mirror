@@ -6144,6 +6144,44 @@ class TestDryRunRecordsNothingGate(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(os.path.exists(path))
 
+    def test_repeated_value_option_refuses_and_creates_nothing(self):
+        # argparse keeps the last occurrence silently:
+        # ``--ledger intended --ledger typo fund 500`` booked
+        # into the typo books (reproduced 2026-12-14), and a
+        # composed command line could likewise override
+        # --now or raise --max-onchain-fee-sats past the cap
+        # the operator believed was set. Every value option
+        # now refuses a second occurrence, in every spelling
+        # argparse accepts (prefix, --opt=value), before the
+        # lock: nothing is created.
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "intended.json")
+            b = os.path.join(tmp, "typo.json")
+            for argv in (
+                    ["--ledger", a, "--ledger", b, "fund", "500"],
+                    ["--led", a, f"--ledger={b}", "fund", "500"],
+                    ["--ledger", a, "--now", "1700000000",
+                     "--now", "1700000001", "fund", "500"],
+                    ["--ledger", a, "release-broadcast", "00" * 32,
+                     "tb1qexample", "raw.hex",
+                     "--max-onchain-fee-sats", "1110",
+                     "--max-onchain-fee-sats", "999999"],
+                    ["--ledger", a, "lock-chain", "00" * 32,
+                     "00" * 32, "tb1qexample",
+                     "--tx-json", "a.json", "--tx-json", "b.json",
+                     "--tip-height", "1"]):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as ctx:
+                        L.main(argv)
+                self.assertEqual(ctx.exception.code, 2, argv)
+                self.assertIn("more than once", err.getvalue(),
+                              argv)
+            self.assertEqual(os.listdir(tmp), [])
+
     def test_dry_run_missing_ledger_creates_nothing(self):
         # The broadcast dry-run promise is "sends and records
         # nothing"; against a mistyped --ledger path it

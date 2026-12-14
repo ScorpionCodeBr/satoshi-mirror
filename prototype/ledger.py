@@ -8587,12 +8587,45 @@ def _cli_signet_error(exc):
     return LedgerError(str(exc))
 
 
+class _OnceAction(argparse.Action):
+    """A value option given twice refuses; it never last-wins.
+
+    argparse's default keeps the last occurrence silently, so
+    ``--ledger intended.json --ledger typo.json fund 500``
+    booked the fund into the typo books and
+    ``oracle_fetch.py --pubkey-only --key intended --key typo``
+    read the typo key -- the pin-bricking hazard the
+    --pubkey-only gates exist to prevent, reached by repeating
+    the flag instead of mistyping its value (both reproduced
+    2026-12-14). The same silent override applied to --now,
+    --nonce, --tx-json/--tip-height and the
+    --max-onchain-fee-sats cap, where a composed command line
+    could raise the fee cap the operator believed was set.
+    Every spelling argparse accepts for the option (prefix
+    abbreviations, ``--opt=value``) reaches this action, so
+    every spelling is judged. Boolean flags stay repeatable:
+    --dry-run twice means the same as once.
+    """
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = "_seen_once_" + self.dest
+        if getattr(namespace, seen, False):
+            parser.error(
+                f"argument {option_string}: given more than "
+                "once; refusing to let the last value silently "
+                "override the first (drop the duplicate)")
+        setattr(namespace, seen, True)
+        setattr(namespace, self.dest, values)
+
+
 def _build_parser():
     parser = argparse.ArgumentParser(
         description="Satoshi Mirror Phase 1 ledger (Signet prototype, "
                     "accounting only, no real value)")
-    parser.add_argument("--ledger", default="prototype/ledger-state.json")
-    parser.add_argument("--now", type=int, default=None,
+    parser.add_argument("--ledger", action=_OnceAction,
+                        default="prototype/ledger-state.json")
+    parser.add_argument("--now", action=_OnceAction, type=int, default=None,
                         help="override current Unix time (testing)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -8611,7 +8644,7 @@ def _build_parser():
                         "verifying key (hex, mirror-mldsa pubkey); "
                         "its fingerprint is bound to the vault "
                         "and mint/burn refuse any other key")
-    p.add_argument("--nonce", default=None,
+    p.add_argument("--nonce", action=_OnceAction, default=None,
                    help="16-byte vault nonce (hex); random if omitted, "
                         "recorded on the vault either way")
 
@@ -8628,9 +8661,9 @@ def _build_parser():
     p = sub.add_parser("lock-chain")
     p.add_argument("vault_id"); p.add_argument("txid")
     p.add_argument("vault_address")
-    p.add_argument("--tx-json", default=None,
+    p.add_argument("--tx-json", action=_OnceAction, default=None,
                    help="verify this saved API tx JSON instead of fetching")
-    p.add_argument("--tip-height", type=int, default=None,
+    p.add_argument("--tip-height", action=_OnceAction, type=int, default=None,
                    help="chain tip height (required with --tx-json)")
 
     p = sub.add_parser("lock-broadcast")
@@ -8654,7 +8687,7 @@ def _build_parser():
     p.add_argument("raw_tx_hex_file",
                    help="file holding the signed refund tx hex "
                         "(mirror-vault refund-sign)")
-    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
                    help="cap on the refund tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
 
@@ -8692,12 +8725,12 @@ def _build_parser():
     p = sub.add_parser("release-chain")
     p.add_argument("vault_id"); p.add_argument("txid")
     p.add_argument("user_address")
-    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
                    help="cap on the release tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
-    p.add_argument("--tx-json", default=None,
+    p.add_argument("--tx-json", action=_OnceAction, default=None,
                    help="verify this saved API tx JSON instead of fetching")
-    p.add_argument("--tip-height", type=int, default=None,
+    p.add_argument("--tip-height", action=_OnceAction, type=int, default=None,
                    help="chain tip height (required with --tx-json)")
 
     p = sub.add_parser("release-broadcast")
@@ -8705,7 +8738,7 @@ def _build_parser():
     p.add_argument("raw_tx_hex_file",
                    help="file holding the signed release tx hex "
                         "(from the Rust vault signer)")
-    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
                    help="cap on the release tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
     p.add_argument("--dry-run", action="store_true",
@@ -8721,7 +8754,7 @@ def _build_parser():
     p.add_argument("raw_tx_hex_file",
                    help="file holding the signed refund tx hex "
                         "(the refund-tx.hex from refund-record)")
-    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
                    help="cap on the refund tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
     p.add_argument("--dry-run", action="store_true",
@@ -8733,12 +8766,12 @@ def _build_parser():
                      "close a pre-mint vault as REFUNDED")
     p.add_argument("vault_id"); p.add_argument("txid")
     p.add_argument("user_address")
-    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
                    help="cap on the refund tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
-    p.add_argument("--tx-json", default=None,
+    p.add_argument("--tx-json", action=_OnceAction, default=None,
                    help="verify this saved API tx JSON instead of fetching")
-    p.add_argument("--tip-height", type=int, default=None,
+    p.add_argument("--tip-height", action=_OnceAction, type=int, default=None,
                    help="chain tip height (required with --tx-json)")
 
     p = sub.add_parser("seizure-chain")
@@ -8748,12 +8781,12 @@ def _build_parser():
                      "(outputs recorded verbatim; destination "
                      "policy is not judged)")
     p.add_argument("vault_id"); p.add_argument("txid")
-    p.add_argument("--max-onchain-fee-sats", type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
                    help="cap on the seizure tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
-    p.add_argument("--tx-json", default=None,
+    p.add_argument("--tx-json", action=_OnceAction, default=None,
                    help="verify this saved API tx JSON instead of fetching")
-    p.add_argument("--tip-height", type=int, default=None,
+    p.add_argument("--tip-height", action=_OnceAction, type=int, default=None,
                    help="chain tip height (required with --tx-json)")
 
     p = sub.add_parser("seizure-broadcast")
@@ -8765,7 +8798,7 @@ def _build_parser():
     p.add_argument("vault_id")
     p.add_argument("raw_tx_hex_file",
                    help="file holding the signed seizure tx hex")
-    p.add_argument("--max-onchain-fee-sats", type=int, default=None,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=None,
                    help="cap on the seizure tx fee (default: "
                         "10 sat/vB x measured vsize)")
     p.add_argument("--dry-run", action="store_true",
