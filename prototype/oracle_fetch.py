@@ -1108,6 +1108,24 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.asset is None and not args.pubkey_only:
         parser.error("asset is required unless --pubkey-only")
+    if args.pubkey_only and (args.asset is not None
+                             or args.now is not None):
+        # Mode gate: --pubkey-only is a key read, not a fetch.
+        # Until 2026-12-14 an asset and/or --now beside it were
+        # silently ignored (even a refused clock: ``mSPY
+        # --pubkey-only --now -5`` printed the pubkey, exit 0),
+        # so an operator who believed they had fetched an
+        # attestation held only the pin value -- and a script
+        # piping stdout into an attestation file would carry
+        # the wrong artefact downstream. Refuse before the key
+        # file is read or created; name the ignored argument.
+        ignored = ("asset " + args.asset if args.asset is not None
+                   else "--now")
+        print(f"oracle: --pubkey-only reads the key only and "
+              f"takes no {ignored}; drop --pubkey-only to fetch "
+              f"an attestation, or drop the {ignored} to print "
+              f"the pin value", file=sys.stderr)
+        return 1
     now = args.now if args.now is not None else int(time.time())
     try:
         if not args.pubkey_only:

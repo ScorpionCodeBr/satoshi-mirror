@@ -2322,6 +2322,22 @@
   still reaches dispatch. 2 new Python tests (498
   total), `simulate.py` exit 0. WP5 still blocked only
   on faucet coins.
+- Oracle mode gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The ledger
+  gates judged every argument before the lock, but the
+  oracle CLI still silently ignored fetch arguments
+  beside `--pubkey-only`: an asset and/or `--now` next to
+  the pin-value read did nothing (reproduced:
+  `mSPY --pubkey-only --now -5` printed the pubkey,
+  exit 0, the refused clock never judged), so an
+  operator who believed they had fetched an attestation
+  held only the pin value. The mode is now exclusive:
+  `--pubkey-only` with an asset or `--now` refuses by
+  name before the key file is read or created; the plain
+  pin read and the plain fetch are unchanged. 2 new
+  Python tests (500 total), `simulate.py` exit 0. WP5
+  still blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -602,6 +602,44 @@ class TestPubkeyOnly(unittest.TestCase):
             with self.assertRaises(O.OracleError):
                 O.load_existing_key(path)
 
+    def test_pubkey_only_with_asset_refuses_and_creates_nothing(self):
+        # Mode gate: an asset beside --pubkey-only was silently
+        # ignored, so a fetch the operator believed happened
+        # printed only the pin value (reproduced 2026-12-14:
+        # ``mSPY --pubkey-only --now -5`` exited 0).
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "oracle", "key.hex")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = O.main(["mSPY", "--pubkey-only",
+                             "--key", path])
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("asset mSPY", err.getvalue())
+            self.assertFalse(os.path.exists(path))
+            self.assertFalse(os.path.exists(os.path.dirname(path)))
+
+    def test_pubkey_only_with_now_refuses_before_key_read(self):
+        # Same gate, clock half: --now beside --pubkey-only was
+        # never judged, so even a refused clock exited 0. The
+        # refusal precedes the key read, so an existing key
+        # prints nothing and a missing key is not created.
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "key.hex")
+            O.load_or_create_key(path)
+            for now in ("-5", "999999999999999", "1700000000"):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    rc = O.main(["--pubkey-only", "--now", now,
+                                 "--key", path])
+                self.assertEqual(rc, 1, now)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("--now", err.getvalue())
+
 
 class TestNowGate(unittest.TestCase):
     """--now is judged before the key file and the network.
