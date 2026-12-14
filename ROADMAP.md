@@ -2444,6 +2444,25 @@
   ``--ledger`` path stays exactly as named. 1 new Python
   test (514 total), `simulate.py` exit 0. WP5 still
   blocked only on faucet coins.
+- Canonical-integer gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Every CLI
+  argument was judged before its side effect, but the
+  spelling of every integer was not: argparse ``type=int``
+  is Python's ``int()``, so ``fund 1_000`` and ``fund`` with
+  Arabic-Indic digits both booked silently (reproduced),
+  as did ``+500``, ``0500``, ``-0`` and padded values --
+  the command line, the transcript and the booked detail
+  disagreeing in spelling, a composed command line carrying
+  a value a reviewer reads as a different (or no) number.
+  Both Python CLIs now share one canonical spelling
+  (``_canonical_int``: ASCII digits, optional leading
+  ``-`` so domain gates still refuse negatives and
+  over-domain magnitudes by name, no leading zeros),
+  refused at parse time
+  before any lock, key file or network call. 3 new Python
+  tests (517 total), ``simulate.py`` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -8605,6 +8605,37 @@ def _cli_signet_error(exc):
     return LedgerError(str(exc))
 
 
+def _canonical_int(text):
+    """One canonical decimal spelling for every CLI integer.
+
+    argparse's ``type=_canonical_int`` is Python's ``int()``, which accepts
+    spellings no operator wrote on purpose: ``fund 1_000`` and
+    ``fund`` with Arabic-Indic digits both booked silently
+    (reproduced 2026-12-14), as do ``+500``, ``0500``, ``-0``
+    and whitespace-padded values -- the amount in the command
+    line, the runbook transcript and the booked detail then
+    disagree in spelling, and a composed command line can
+    carry a value a human reviewer reads as a different (or
+    no) number. Every other CLI token already lives under a
+    one-spelling rule (hex is one token of exact length, ids
+    are 64 hex characters); integers now do too: ASCII digits,
+    an optional leading ``-`` (the domain gates still refuse
+    negatives by name), no leading zeros, at most 30 digits
+    (every domain here fits u64; longer is refused at parse
+    time, before any lock, key file or network call).
+    """
+    digits = text[1:] if text.startswith("-") else text
+    if (not digits or len(digits) > 4300
+            or any(c not in "0123456789" for c in digits)
+            or (len(digits) > 1 and digits[0] == "0")
+            or text == "-0"):
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a canonical decimal integer "
+            "(ASCII digits, optional leading '-', no leading "
+            "zeros, no underscores or '+' sign)")
+    return int(text)
+
+
 class _OnceAction(argparse.Action):
     """A value option given twice refuses; it never last-wins.
 
@@ -8648,14 +8679,14 @@ def _build_parser():
              "beside ledger.py, whatever the working "
              "directory; an explicit relative path resolves "
              "against the working directory)")
-    parser.add_argument("--now", action=_OnceAction, type=int, default=None,
+    parser.add_argument("--now", action=_OnceAction, type=_canonical_int, default=None,
                         help="override current Unix time (testing)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("propose")
     p.add_argument("asset", choices=PHASE1_ASSETS)
-    p.add_argument("value_cents", type=int)
-    p.add_argument("btc_price_cents", type=int)
+    p.add_argument("value_cents", type=_canonical_int)
+    p.add_argument("btc_price_cents", type=_canonical_int)
     p.add_argument("user_pubkey_hex",
                    help="owner's 33-byte compressed public key (hex)")
     p.add_argument("hp_pubkey_hex",
@@ -8675,8 +8706,8 @@ def _build_parser():
                        "(caller-supplied numbers; operator path is "
                        "lock-chain)")
     p.add_argument("vault_id"); p.add_argument("txid")
-    p.add_argument("locked_sats", type=int)
-    p.add_argument("confirmations", type=int)
+    p.add_argument("locked_sats", type=_canonical_int)
+    p.add_argument("confirmations", type=_canonical_int)
     p.add_argument("--unverified-offline", action="store_true",
                    help="acknowledge this lock is not chain-checked "
                         "and will be recorded UNVERIFIED")
@@ -8686,7 +8717,7 @@ def _build_parser():
     p.add_argument("vault_address")
     p.add_argument("--tx-json", action=_OnceAction, default=None,
                    help="verify this saved API tx JSON instead of fetching")
-    p.add_argument("--tip-height", action=_OnceAction, type=int, default=None,
+    p.add_argument("--tip-height", action=_OnceAction, type=_canonical_int, default=None,
                    help="chain tip height (required with --tx-json)")
 
     p = sub.add_parser("lock-broadcast")
@@ -8703,14 +8734,14 @@ def _build_parser():
                      "refund (required before lock-broadcast / "
                      "lock-chain)")
     p.add_argument("vault_id"); p.add_argument("lock_txid")
-    p.add_argument("lock_vout", type=int)
-    p.add_argument("locked_sats", type=int)
+    p.add_argument("lock_vout", type=_canonical_int)
+    p.add_argument("locked_sats", type=_canonical_int)
     p.add_argument("user_address")
-    p.add_argument("locktime_unix", type=int)
+    p.add_argument("locktime_unix", type=_canonical_int)
     p.add_argument("raw_tx_hex_file",
                    help="file holding the signed refund tx hex "
                         "(mirror-vault refund-sign)")
-    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=_canonical_int, default=1_110,
                    help="cap on the refund tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
 
@@ -8748,12 +8779,12 @@ def _build_parser():
     p = sub.add_parser("release-chain")
     p.add_argument("vault_id"); p.add_argument("txid")
     p.add_argument("user_address")
-    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=_canonical_int, default=1_110,
                    help="cap on the release tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
     p.add_argument("--tx-json", action=_OnceAction, default=None,
                    help="verify this saved API tx JSON instead of fetching")
-    p.add_argument("--tip-height", action=_OnceAction, type=int, default=None,
+    p.add_argument("--tip-height", action=_OnceAction, type=_canonical_int, default=None,
                    help="chain tip height (required with --tx-json)")
 
     p = sub.add_parser("release-broadcast")
@@ -8761,7 +8792,7 @@ def _build_parser():
     p.add_argument("raw_tx_hex_file",
                    help="file holding the signed release tx hex "
                         "(from the Rust vault signer)")
-    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=_canonical_int, default=1_110,
                    help="cap on the release tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
     p.add_argument("--dry-run", action="store_true",
@@ -8777,7 +8808,7 @@ def _build_parser():
     p.add_argument("raw_tx_hex_file",
                    help="file holding the signed refund tx hex "
                         "(the refund-tx.hex from refund-record)")
-    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=_canonical_int, default=1_110,
                    help="cap on the refund tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
     p.add_argument("--dry-run", action="store_true",
@@ -8789,12 +8820,12 @@ def _build_parser():
                      "close a pre-mint vault as REFUNDED")
     p.add_argument("vault_id"); p.add_argument("txid")
     p.add_argument("user_address")
-    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=_canonical_int, default=1_110,
                    help="cap on the refund tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
     p.add_argument("--tx-json", action=_OnceAction, default=None,
                    help="verify this saved API tx JSON instead of fetching")
-    p.add_argument("--tip-height", action=_OnceAction, type=int, default=None,
+    p.add_argument("--tip-height", action=_OnceAction, type=_canonical_int, default=None,
                    help="chain tip height (required with --tx-json)")
 
     p = sub.add_parser("seizure-chain")
@@ -8804,12 +8835,12 @@ def _build_parser():
                      "(outputs recorded verbatim; destination "
                      "policy is not judged)")
     p.add_argument("vault_id"); p.add_argument("txid")
-    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=1_110,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=_canonical_int, default=1_110,
                    help="cap on the seizure tx fee (default 1110 = "
                         "111 vB at the demo 10 sat/vB)")
     p.add_argument("--tx-json", action=_OnceAction, default=None,
                    help="verify this saved API tx JSON instead of fetching")
-    p.add_argument("--tip-height", action=_OnceAction, type=int, default=None,
+    p.add_argument("--tip-height", action=_OnceAction, type=_canonical_int, default=None,
                    help="chain tip height (required with --tx-json)")
 
     p = sub.add_parser("seizure-broadcast")
@@ -8821,7 +8852,7 @@ def _build_parser():
     p.add_argument("vault_id")
     p.add_argument("raw_tx_hex_file",
                    help="file holding the signed seizure tx hex")
-    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=int, default=None,
+    p.add_argument("--max-onchain-fee-sats", action=_OnceAction, type=_canonical_int, default=None,
                    help="cap on the seizure tx fee (default: "
                         "10 sat/vB x measured vsize)")
     p.add_argument("--dry-run", action="store_true",
@@ -8842,7 +8873,7 @@ def _build_parser():
     p.add_argument("oracle_pubkey_hex")
 
     p = sub.add_parser("fund")
-    p.add_argument("cents", type=int)
+    p.add_argument("cents", type=_canonical_int)
 
     sub.add_parser("status")
 

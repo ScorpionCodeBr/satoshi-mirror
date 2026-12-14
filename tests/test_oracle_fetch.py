@@ -705,6 +705,27 @@ class TestNowGate(unittest.TestCase):
                 self.assertFalse(
                     os.path.exists(os.path.dirname(path)))
 
+    def test_noncanonical_now_spelling_creates_no_key(self):
+        # --now shares ledger.py's canonical-integer rule:
+        # int() spellings (+100, 0100, 1_00, non-ASCII digits)
+        # refuse at parse time, before the key file exists.
+        import contextlib
+        for now in ("+100", "0100", "1_00",
+                    "\u0661\u0660\u0660"):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "oracle", "key.hex")
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as ctx:
+                        O.main(["mSPY", "--now", now,
+                                "--key", path])
+                self.assertEqual(ctx.exception.code, 2, now)
+                self.assertIn("canonical decimal integer",
+                              err.getvalue(), now)
+                self.assertFalse(os.path.exists(
+                    os.path.dirname(path)), now)
+
     def test_fetch_refuses_bad_now_before_network(self):
         def no_network(request, timeout=None):
             raise AssertionError("network touched")

@@ -6915,6 +6915,66 @@ class TestLedgerPathShapeGate(unittest.TestCase):
             rc, _ = self._run(["--ledger", path, "status"])
             self.assertEqual(rc, 0)
 
+class TestCanonicalIntCliGate(unittest.TestCase):
+    """CLI integers have one canonical decimal spelling.
+
+    argparse's type=int is Python's int(): ``fund 1_000`` and
+    ``fund`` with Arabic-Indic digits both booked silently
+    (reproduced 2026-12-14), as did ``+500``, ``0500`` and
+    ``-0``. A refused spelling now fails at parse time,
+    creating no books and no lock; canonical values --
+    including a negative, which the domain gate refuses by
+    name -- behave exactly as before.
+    """
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            try:
+                rc = L.main(argv)
+            except SystemExit as exc:
+                return exc.code, err.getvalue()
+        return rc, err.getvalue()
+
+    def test_noncanonical_spellings_create_nothing(self):
+        spellings = ["1_000", "\u0665\u0660\u0660", "+500",
+                     "0500", "-0", " 500", "500 ", "5.0",
+                     "1" * 5000]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            for text in spellings:
+                rc, err = self._run(
+                    ["--ledger", path, "fund", text])
+                self.assertEqual(rc, 2, text)
+                self.assertIn("canonical decimal integer",
+                              err, text)
+                self.assertEqual(os.listdir(tmp), [], text)
+            # Option values live under the same rule.
+            rc, err = self._run(
+                ["--ledger", path, "--now", "+100", "status"])
+            self.assertEqual(rc, 2)
+            self.assertIn("canonical decimal integer", err)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_canonical_values_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "books.json")
+            rc, _ = self._run(["--ledger", path, "fund", "500"])
+            self.assertEqual(rc, 0)
+            # "0" is canonical: it parses, and the domain
+            # gate refuses a zero seeding by name.
+            rc, err = self._run(["--ledger", path, "fund", "0"])
+            self.assertEqual(rc, 1)
+            self.assertNotIn("canonical", err)
+            # A canonical negative reaches the domain gate,
+            # which refuses it by name (rc 1, not a parse error).
+            rc, err = self._run(["--ledger", path, "fund", "-5"])
+            self.assertEqual(rc, 1)
+            self.assertNotIn("canonical", err)
+
 
 if __name__ == "__main__":
     unittest.main()

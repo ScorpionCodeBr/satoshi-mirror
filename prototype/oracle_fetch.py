@@ -1105,7 +1105,7 @@ def main(argv=None):
                         default=DEFAULT_KEY_PATH,
                         help="oracle test key file (created 0600)")
     parser.add_argument("--now", action=_ledger._OnceAction,
-                        type=int, default=None,
+                        type=_ledger._canonical_int, default=None,
                         help="override current Unix time (testing)")
     args = parser.parse_args(argv)
     if args.asset is None and not args.pubkey_only:
