@@ -2338,6 +2338,20 @@
   pin read and the plain fetch are unchanged. 2 new
   Python tests (500 total), `simulate.py` exit 0. WP5
   still blocked only on faucet coins.
+- No-argument entry-point gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Every ledger,
+  oracle, ML-DSA and Rust CLI argument was judged, but the
+  two no-argument entry points silently ignored theirs:
+  `simulate.py --help` and `wp6_shock_demo.py --help` ran
+  the full simulation/demo and exited 0 (both reproduced),
+  so a script passing a flag it believed selected a
+  scenario, a rehearsal or a ledger path held the default
+  run instead. Both now refuse any argument by name
+  (exit 2, nothing run) and print usage for `-h`/`--help`;
+  the plain runs are unchanged. 4 new Python tests
+  (504 total), `simulate.py` exit 0. WP5 still blocked
+  only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

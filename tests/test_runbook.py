@@ -112,5 +112,50 @@ class TestMldsaDigestCli(unittest.TestCase):
             self.assertEqual(proc.stdout, "")
 
 
+class TestNoArgumentEntryPoints(unittest.TestCase):
+    """simulate.py and the WP6 demo take no arguments.
+
+    Until 2026-12-14 both silently ignored every argument:
+    ``--help`` ran the full simulation/demo and exited 0, and a
+    script passing a flag it believed selected a scenario, a
+    rehearsal or a ledger path held the default run instead.
+    """
+
+    def run_script(self, relpath, args):
+        return subprocess.run(
+            [sys.executable, os.path.join(ROOT, relpath)] + args,
+            capture_output=True, text=True, timeout=30)
+
+    def test_simulate_help_prints_usage_only(self):
+        proc = self.run_script("simulate.py", ["--help"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("usage: simulate.py (no arguments)",
+                      proc.stdout)
+        self.assertNotIn("survival table", proc.stdout)
+
+    def test_simulate_refuses_arguments(self):
+        proc = self.run_script("simulate.py", ["--scenario", "crash"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("takes no arguments", proc.stderr)
+
+    def test_wp6_help_prints_usage_only(self):
+        proc = self.run_script(
+            os.path.join("prototype", "wp6_shock_demo.py"),
+            ["--help"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("usage: wp6_shock_demo.py (no arguments)",
+                      proc.stdout)
+        self.assertNotIn("after mint", proc.stdout)
+
+    def test_wp6_refuses_arguments(self):
+        proc = self.run_script(
+            os.path.join("prototype", "wp6_shock_demo.py"),
+            ["--dry-run"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("takes no arguments", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

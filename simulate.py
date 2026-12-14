@@ -114,6 +114,8 @@ print IS the adjusted print, and the adjustment gap is 0.00,
 as with mBOVA11.
 """
 
+import sys
+
 # ---------------------------------------------------------------- rates
 BTC_USD = 47_500.0
 USD_BRL = 5.68
@@ -403,6 +405,20 @@ def review_class(prints, current="A"):
 
 
 if __name__ == "__main__":
+    # No-argument gate: until 2026-12-14 every argument was
+    # silently ignored -- ``--help`` ran the full simulation
+    # and exited 0, so a script passing a flag it believed
+    # selected a scenario or an output file held the default
+    # tables instead. Refuse by name; --help prints usage.
+    if sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: simulate.py (no arguments)")
+        raise SystemExit(0)
+    if sys.argv[1:]:
+        print(f"simulate: takes no arguments, got "
+              f"{' '.join(sys.argv[1:])!r}; "
+              "usage: simulate.py (no arguments)",
+              file=sys.stderr)
+        raise SystemExit(2)
     print("== Satoshi Mirror v0.1 — rates (illustrative, dated 8 Dec 2026) ==")
     print(f"BTC/USD {BTC_USD:,.0f} | USD/BRL {USD_BRL} | PETR4 R$ {PETR4_BRL:.2f} | "
           f"AAPL US$ {AAPL_USD:.2f} | SPY US$ {SPY_USD:.2f} | MXRF11 R$ {MXRF11_BRL:.2f}\n")

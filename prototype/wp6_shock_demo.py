@@ -79,7 +79,24 @@ def signed_attestation(asset, price_cents):
     return {"attestation": att, "oracle_pubkey": pubkey, "signature": sig}
 
 
-def main():
+USAGE = "usage: wp6_shock_demo.py (no arguments)"
+
+
+def main(argv=None):
+    # No-argument gate: until 2026-12-14 every argument was
+    # silently ignored -- ``--help`` ran the full demo and
+    # exited 0, and a script passing e.g. ``--dry-run`` or a
+    # ledger path believed it had rehearsed or recorded
+    # something the in-memory demo never touched. Refuse by
+    # name before any key or ledger work; --help prints usage.
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    if args:
+        print(f"wp6 demo: takes no arguments, got "
+              f"{' '.join(args)!r}; {USAGE}", file=sys.stderr)
+        return 2
     oracle_pubkey = signed_attestation("mSPY", SPY_CENTS)["oracle_pubkey"]
     owner_point = L._point_mul(L._G, 7)
     owner_pubkey = (bytes([0x02 | (owner_point[1] & 1)])
@@ -151,4 +168,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
