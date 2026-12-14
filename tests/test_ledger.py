@@ -5595,5 +5595,115 @@ class TestStateSaveDurabilityReportGate(unittest.TestCase):
                 500)
 
 
+class TestLandedBroadcastReportGate(unittest.TestCase):
+    """A broadcast that landed never reports as a plain refusal.
+
+    The POST is the one CLI side effect a later failure cannot
+    take back, yet until 2026-12-14 a save failure after an
+    accepted lock broadcast reported a plain "refused: cannot
+    save ..." with no txid and nothing recorded (reproduced),
+    so an operator could sign and broadcast a second, different
+    spend believing the first never left. The CLI now names the
+    landed txid and the chain command that books it; a
+    saved-but-durability-unconfirmed save still reports saved,
+    because there the record IS on disk.
+    """
+
+    HP_PUBKEY = TestVaultAddressBinding.HP_PUBKEY
+
+    def _run_lock_broadcast(self, tmp, fail):
+        import contextlib
+        import io
+        from unittest import mock
+        led = L.Ledger()
+        vault = led.propose("mSPY", 1_000, BTC_CENTS, NOW,
+                            GENERATOR_PUBKEY,
+                            hp_pubkey_hex=self.HP_PUBKEY)
+        record_refund_for(led, vault)
+        evidence = {"txid": TXID, "vout_index": 1,
+                    "vault_address": vault["vault_address"],
+                    "locked_sats": vault["required_lock_sats"],
+                    "required_sats": vault["required_lock_sats"],
+                    "rbf_signaling": False, "broadcast": False}
+        path = os.path.join(tmp, "ledger.json")
+        led.save(path)
+        raw = os.path.join(tmp, "tx.hex")
+        with open(raw, "w") as fh:
+            fh.write("00")
+        posts = []
+
+        def fake_broadcast(*a, **k):
+            posts.append(True)
+            return dict(evidence, broadcast=True)
+
+        patches = [
+            mock.patch.object(L._signet, "validate_raw_lock_tx",
+                              lambda *a, **k: dict(evidence)),
+            mock.patch.object(L._signet, "broadcast_lock_tx",
+                              fake_broadcast),
+        ]
+        if fail == "save":
+            patches.append(mock.patch.object(
+                L.Ledger, "save",
+                side_effect=L.LedgerError(
+                    "cannot save ledger state: No space left")))
+        elif fail == "record":
+            patches.append(mock.patch.object(
+                L.Ledger, "record_lock_broadcast",
+                side_effect=L.LedgerError("record refused")))
+        elif fail == "durability":
+            patches.append(
+                TestStateSaveDurabilityReportGate()
+                ._fail_directory_fsync())
+        err = io.StringIO()
+        for patch in patches:
+            patch.start()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = L.main(["--ledger", path, "--now", str(NOW),
+                             "lock-broadcast", vault["vault_id"],
+                             vault["vault_address"], raw])
+        finally:
+            for patch in patches:
+                patch.stop()
+        booked = L.Ledger.load(path).state["vaults"][
+            vault["vault_id"]].get("lock_broadcast")
+        return rc, len(posts), err.getvalue(), booked
+
+    def test_save_failure_after_post_names_landed_txid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, posts, err, booked = self._run_lock_broadcast(
+                tmp, "save")
+        self.assertEqual(rc, 1)
+        self.assertEqual(posts, 1)
+        self.assertIn("broadcast landed", err)
+        self.assertIn(TXID, err)
+        self.assertIn("lock-chain", err)
+        self.assertIn("do not sign", err)
+        self.assertIsNone(booked)
+
+    def test_record_failure_after_post_names_landed_txid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, posts, err, booked = self._run_lock_broadcast(
+                tmp, "record")
+        self.assertEqual(rc, 1)
+        self.assertEqual(posts, 1)
+        self.assertIn("broadcast landed", err)
+        self.assertIn(TXID, err)
+        self.assertIsNone(booked)
+
+    def test_durability_failure_reports_saved_not_unrecorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, posts, err, booked = self._run_lock_broadcast(
+                tmp, "durability")
+        self.assertEqual(rc, 1)
+        self.assertEqual(posts, 1)
+        self.assertIn("was saved", err)
+        self.assertIn("do not re-run", err)
+        self.assertNotIn("does not record it", err)
+        self.assertEqual(booked["txid"], TXID)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -725,6 +725,17 @@ class LedgerError(Exception):
     """Any refused transition or invalid input. State is unchanged."""
 
 
+class LedgerSavedDurabilityError(LedgerError):
+    """Save landed; only the directory fsync after it failed.
+
+    Distinct from every other LedgerError because the books on
+    disk ARE the new ones: a caller that treats it as a plain
+    refusal and re-runs the command books twice (the CLI's
+    landed-broadcast report keys off this type, never off the
+    message text).
+    """
+
+
 def _exact_shape_violations(record, shape):
     """Extra fields in ``record`` (and its Merkle-proof /
     raw-tx / seizure-output sub-records) beyond ``shape``.
@@ -4902,7 +4913,7 @@ class Ledger:
             finally:
                 os.close(dir_fd)
         except OSError as exc:
-            raise LedgerError(
+            raise LedgerSavedDurabilityError(
                 f"ledger state {path} was saved at generation "
                 f"{seq + 1}, but fsyncing its directory "
                 f"failed: {exc}; the new books are on disk -- "
@@ -7966,6 +7977,16 @@ def _main(argv=None):
     args = parser.parse_args(argv)
     now = args.now if args.now is not None else int(time.time())
     ledger = Ledger.load(args.ledger)
+    # A broadcast POST is the one CLI side effect a later refusal
+    # cannot take back: the sats have moved even if recording the
+    # broadcast (or saving the books) then fails. Until
+    # 2026-12-14 that failure reported as a plain "refused: cannot
+    # save ..." with no txid (reproduced: lock POST accepted,
+    # save failed, nothing recorded), so an operator could sign
+    # and broadcast a second, different spend believing the first
+    # never left. Each broadcast branch records what landed here
+    # the moment the POST returns; any later failure reports it.
+    landed_broadcast = None
     try:
         if args.command == "propose":
             mldsa_pubkey_hex = _read_hex_cli_file(
@@ -8029,6 +8050,8 @@ def _main(argv=None):
                     evidence = _signet.broadcast_lock_tx(
                         raw_hex, args.vault_address,
                         vault["required_lock_sats"])
+                    landed_broadcast = (
+                        "lock", evidence["txid"], "lock-chain")
                     out = ledger.record_lock_broadcast(
                         args.vault_id, evidence, now)
             except _signet.SignetError as exc:
@@ -8172,6 +8195,8 @@ def _main(argv=None):
                     evidence = _signet.broadcast_release_tx(
                         raw_hex, *common,
                         schnorr_verifier=bip340_verify)
+                    landed_broadcast = (
+                        "release", evidence["txid"], "release-chain")
                     out = ledger.record_release_broadcast(
                         args.vault_id, evidence, now)
             except _signet.SignetError as exc:
@@ -8216,6 +8241,8 @@ def _main(argv=None):
                     evidence = _signet.broadcast_refund_tx(
                         raw_hex, *common, now,
                         schnorr_verifier=bip340_verify)
+                    landed_broadcast = (
+                        "refund", evidence["txid"], "refund-chain")
                     out = ledger.record_refund_broadcast(
                         args.vault_id, evidence, now)
             except _signet.SignetError as exc:
@@ -8316,6 +8343,8 @@ def _main(argv=None):
                     evidence = _signet.broadcast_seizure_tx(
                         raw_hex, *common,
                         schnorr_verifier=bip340_verify)
+                    landed_broadcast = (
+                        "seizure", evidence["txid"], "seizure-chain")
                     out = ledger.record_seizure_broadcast(
                         args.vault_id, evidence, now)
             except _signet.SignetError as exc:
@@ -8341,9 +8370,39 @@ def _main(argv=None):
         else:
             out = ledger.status(now_unix=now)
     except LedgerError as exc:
+        if landed_broadcast is not None:
+            kind, txid, chain_command = landed_broadcast
+            print(f"broadcast landed: the {kind} transaction "
+                  f"{txid} was POSTed and accepted, but recording "
+                  f"it failed: {exc}; the sats have moved and "
+                  "this ledger does not record it -- do not sign "
+                  f"or broadcast a different {kind}; book this "
+                  f"txid with {chain_command} once it confirms",
+                  file=sys.stderr)
+        else:
+            print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    try:
+        ledger.save(args.ledger)
+    except LedgerSavedDurabilityError as exc:
+        # The books (broadcast record included) are on disk;
+        # only rename durability is unconfirmed. The message
+        # already says saved / do not re-run.
         print(f"refused: {exc}", file=sys.stderr)
         return 1
-    ledger.save(args.ledger)
+    except LedgerError as exc:
+        if landed_broadcast is not None:
+            kind, txid, chain_command = landed_broadcast
+            print(f"broadcast landed: the {kind} transaction "
+                  f"{txid} was POSTed and accepted, but saving "
+                  f"its record failed: {exc}; the sats have "
+                  "moved and this ledger does not record it -- "
+                  f"do not sign or broadcast a different {kind}; "
+                  f"book this txid with {chain_command} once it "
+                  "confirms", file=sys.stderr)
+        else:
+            print(f"refused: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0
 

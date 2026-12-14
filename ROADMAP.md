@@ -1992,6 +1992,25 @@
   to reload instead. 3 new Python tests (451 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet
   coins.
+- Landed-broadcast report gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). Every refusal that can be
+  decided locally runs before the broadcast POST, but a failure
+  AFTER an accepted POST -- recording the broadcast, or saving
+  the books -- reported as a plain "refused: cannot save ..."
+  with no txid and nothing recorded (reproduced: lock POST
+  accepted, save failed), so an operator could sign and
+  broadcast a second, different spend believing the first
+  never left. Each broadcast branch now records what landed
+  the moment the POST returns, and any later failure reports
+  the landed kind/txid, that the sats moved unrecorded, and
+  the *-chain command that books it. The saved-but-durability-
+  unconfirmed save is now a distinct error type
+  (`LedgerSavedDurabilityError`), so that path still reports
+  saved / do not re-run -- there the record is on disk.
+  3 new Python tests (454 total), `simulate.py` exit 0.
+  WP5 still blocked only on faucet coins (both Signet wallets
+  re-checked this run: 0 sats).
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
