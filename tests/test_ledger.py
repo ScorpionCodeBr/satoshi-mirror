@@ -5021,6 +5021,48 @@ class TestStrictStateLoad(unittest.TestCase):
                 L._load_json_arg(path), {"price_usd_cents": 2})
 
 
+class TestParserTotalityGate(unittest.TestCase):
+    """Deeply nested JSON refuses as LedgerError, never crashes.
+
+    The strict loader promised malformed JSON refuses as
+    LedgerError, not a traceback -- but a file nesting arrays
+    past the interpreter limit raised RecursionError out of
+    Ledger.load, and a hand-built state nested that deep did
+    the same out of save() (both reproduced 14 Dec 2026).
+    """
+
+    def test_deeply_nested_state_file_refused(self):
+        deep = "[" * 100_000 + "]" * 100_000
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            with open(path, "w") as fh:
+                fh.write(deep)
+            with self.assertRaises(L.LedgerError):
+                L.Ledger.load(path)
+            with self.assertRaises(L.LedgerError):
+                L._load_json_arg(path)
+
+    def test_deeply_nested_state_refuses_to_save(self):
+        deep = current = []
+        for _ in range(100_000):
+            nxt = []
+            current.append(nxt)
+            current = nxt
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            led = L.Ledger()
+            led.save(path)
+            with open(path) as fh:
+                before = fh.read()
+            seq = led.state["seq"]
+            led.state["log"] = deep
+            with self.assertRaises(L.LedgerError):
+                led.save(path)
+            self.assertEqual(led.state["seq"], seq)
+            with open(path) as fh:
+                self.assertEqual(fh.read(), before)
+
+
 class TestStaleWriterGate(unittest.TestCase):
     """A save may only replace the bytes its ledger loaded.
 

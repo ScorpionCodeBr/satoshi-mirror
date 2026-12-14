@@ -1449,6 +1449,18 @@ class TestLockUnspentRecheck(unittest.TestCase):
                 S.fetch_lock_unspent_evidence(TXID, 1, opener=opener)
 
 
+    def test_deeply_nested_payload_refused_not_crash(self):
+        # Regression (2026-12-14): a body inside the 8 MiB cap
+        # can nest arrays millions deep; the JSON scanner's
+        # RecursionError escaped fetch_lock_unspent_evidence as
+        # a traceback on the mint recheck instead of the
+        # fail-closed SignetError every other refusal raises.
+        deep = ("[" * 100_000 + "]" * 100_000).encode()
+        with self.assertRaises(S.SignetError):
+            S.fetch_lock_unspent_evidence(
+                TXID, 1,
+                opener=lambda req, timeout=None: io.BytesIO(deep))
+
     def test_api_base_must_be_exact_canonical_signet_base(self):
         # Regression (2026-12-13): the base check accepted any
         # string ending in /signet/api, so a query/fragment suffix

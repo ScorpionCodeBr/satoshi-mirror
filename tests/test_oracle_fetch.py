@@ -142,6 +142,44 @@ class TestParse(unittest.TestCase):
                     "47500.0", "NaN", 1), BTC_NOW)
 
 
+class TestParserTotalityGate(unittest.TestCase):
+    """Malformed venue bytes refuse; they never crash the producer.
+
+    A body inside the 1 MiB cap can nest arrays ~500k deep, and
+    the JSON scanner's RecursionError escaped as a traceback;
+    a finite-but-astronomical string price ("1e999999") crashed
+    the cents quantize with decimal.Overflow. Both reproduced
+    14 Dec 2026 -- a crash is not fail-closed, it is an operator
+    staring at a traceback with no attestation either way.
+    """
+
+    def test_deeply_nested_payload_refused_not_crash(self):
+        deep = "[" * 100_000 + "]" * 100_000
+        with self.assertRaises(O.OracleError):
+            O.parse_btc_ohlc_json(deep, BTC_NOW)
+        with self.assertRaises(O.OracleError):
+            O.parse_nasdaq_json(deep, "mSPY", NOW)
+
+    def test_astronomical_price_refused_not_crash(self):
+        with self.assertRaises(O.OracleError):  # Kraken string VWAP
+            O.parse_btc_ohlc_json(
+                btc_ohlc_json(["1e999999"] * 5), BTC_NOW)
+        with self.assertRaises(O.OracleError):  # Nasdaq string close
+            O.parse_nasdaq_json(
+                nasdaq_json([("12/08/2026", "$1e999999")]),
+                "mSPY", NOW)
+        with self.assertRaises(O.OracleError):  # Yahoo numeric close
+            O.parse_yahoo_json(
+                YAHOO_FIXTURE.replace("724.3599853515625", "1e308"),
+                "mSPY", date(2026, 12, 8))
+        # The bound is headroom, not a fit: a trillion-dollar
+        # print still parses (the spread cap judges it next).
+        _, cents = O.parse_nasdaq_json(
+            nasdaq_json([("12/08/2026", "$1000000000000.00")]),
+            "mSPY", NOW)
+        self.assertEqual(cents, 100_000_000_000_000)
+
+
 class TestSignedAttestation(unittest.TestCase):
     def fetch(self, fixture=FIXTURE, yahoo=YAHOO_FIXTURE, now=NOW):
         def opener(request, timeout=None):

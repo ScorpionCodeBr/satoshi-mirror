@@ -149,6 +149,13 @@ BTC_MAX_DISAGREEMENT_BPS = 100  # ORACLE_SPEC.md sections 2/5: 1%
 # timeout) could hold the producer -- and therefore minting --
 # open indefinitely. The deadline bounds the whole body read.
 MAX_VENUE_RESPONSE_BYTES = 1_048_576
+# Largest venue price this producer will attest, USD: a trillion
+# dollars per share/coin is absurd headroom over every Phase 1
+# print (SPY ~US$ 724, BTC ~US$ 47k), and the bound exists so a
+# finite-but-astronomical print ("1e999999" is a finite Decimal)
+# refuses here instead of crashing the cents quantize with an
+# uncaught decimal.Overflow (reproduced 14 Dec 2026).
+MAX_VENUE_PRICE_USD = Decimal("1000000000000")
 FETCH_TIMEOUT_SECS = 30
 FETCH_DEADLINE_SECS = 60
 CLOSE_TZ = ZoneInfo("America/New_York")
@@ -195,6 +202,15 @@ def _strict_json_loads(text, label):
                           parse_constant=no_constants)
     except OracleError:
         raise
+    except RecursionError:
+        # A body inside the size cap can still nest arrays/objects
+        # ~500k deep; the C scanner recurses and raises
+        # RecursionError, which escaped as a traceback instead of
+        # a refusal (reproduced 14 Dec 2026). No venue payload
+        # nests anywhere near the interpreter limit.
+        raise OracleError(
+            f"{label} nests too deeply to be a venue payload; "
+            "refusing it")
     except (ValueError, UnicodeDecodeError) as exc:
         raise OracleError(f"{label} is not JSON: {exc}")
 
@@ -235,6 +251,11 @@ def _finite_decimal(value, label, currency=False):
         raise OracleError(f"{label} {value!r} is not a price")
     if not number.is_finite():
         raise OracleError(f"{label} {value!r} is not finite")
+    if number.copy_abs() > MAX_VENUE_PRICE_USD:
+        raise OracleError(
+            f"{label} {value!r} exceeds the "
+            f"US$ {MAX_VENUE_PRICE_USD} venue-price bound; "
+            "refusing an astronomical print")
     return number
 
 

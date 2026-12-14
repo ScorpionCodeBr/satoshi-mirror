@@ -245,6 +245,14 @@ def _strict_json_loads(raw, label):
                           parse_constant=no_constants)
     except SignetError:
         raise
+    except RecursionError:
+        # A body inside the size cap can still nest ~4M deep; the
+        # C scanner recurses and RecursionError escaped as a
+        # traceback on the mint/burn/liquidate recheck instead of
+        # a fail-closed refusal (reproduced 14 Dec 2026).
+        raise SignetError(
+            f"{label} nests too deeply to be API evidence; "
+            "refusing it")
     except (ValueError, UnicodeDecodeError) as exc:
         raise SignetError(f"{label} is not valid JSON: {exc}")
 

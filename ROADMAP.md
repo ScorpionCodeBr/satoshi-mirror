@@ -1798,6 +1798,27 @@
   from a venue refuses instead of being replacement-decoded
   into a parseable print. 8 new Python tests (419 total),
   `simulate.py` exit 0. WP5 still blocked only on faucet coins.
+- Parser-totality gate DONE 2026-12-14 (Mirror loop, auto-upload
+  regime): premise check on the WP5 bottleneck (width frozen, no
+  new asset). The response-bounds gate capped body size and time,
+  but a body inside the cap could still crash every parser
+  instead of refusing: arrays nested ~100k deep raised the JSON
+  scanner's ``RecursionError`` out of the venue parsers, the
+  Signet evidence fetch (the mint/burn/liquidate lock-unspent
+  recheck), ``Ledger.load`` and even ``Ledger.save`` on a
+  hand-built state, and a finite-but-astronomical venue price
+  (``"1e999999"`` is a finite ``Decimal``) crashed the cents
+  quantize with ``decimal.Overflow`` (all reproduced). A crash is
+  not fail-closed -- it is a traceback with nothing attested,
+  recorded or booked either way, and on the recheck path it
+  bypasses the refusal the operator is trained to read. All
+  three strict JSON loaders now refuse over-deep nesting as
+  their domain error, ``save`` refuses an over-deep state with
+  seq restored and the previous file untouched, and venue prices
+  are bounded at US$ 1 trillion (absurd headroom over SPY ~US$ 724
+  / BTC ~US$ 47k; the spread cap still judges plausibility).
+  5 new Python tests (424 total), `simulate.py` exit 0. WP5 still
+  blocked only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

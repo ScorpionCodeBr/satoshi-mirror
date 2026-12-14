@@ -1531,6 +1531,16 @@ def _strict_json_load(fh, label):
                          parse_constant=no_constants)
     except LedgerError:
         raise
+    except RecursionError:
+        # A state/evidence file can nest arrays/objects past the
+        # interpreter limit; the C scanner recurses and
+        # RecursionError escaped as a traceback instead of the
+        # documented LedgerError refusal (reproduced
+        # 14 Dec 2026). No record this ledger writes nests
+        # anywhere near that deep.
+        raise LedgerError(
+            f"{label} nests too deeply to be a ledger record; "
+            "refusing it")
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise LedgerError(f"{label} is not valid JSON: {exc}")
 
@@ -4615,7 +4625,7 @@ class Ledger:
             data = json.dumps(
                 self.state, indent=2, sort_keys=True,
                 allow_nan=False).encode("utf-8")
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             self.state["seq"] = seq
             raise LedgerError(
                 f"ledger state is not strict JSON ({exc}); "
