@@ -1927,6 +1927,23 @@
   0600 and must be regular or the command refuses by name.
   3 new Python tests (439 total), `simulate.py` exit 0.
   WP5 still blocked only on faucet coins.
+- State-path symlink gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). The lock file refused a
+  symlink, but the state path itself still followed one on
+  read while `save()`'s atomic replace swapped the link
+  itself for a regular file -- the target's books stayed
+  stale beside the new ones, two divergent individually
+  valid ledgers with a booking made through one invisible
+  in the other, and a dangling link loaded as a fresh
+  ledger and was silently replaced the same way (all
+  reproduced: fund 700 via the link, 500 via the target).
+  The state file now opens `O_NOFOLLOW` and `save()`
+  refuses a symlinked path before the generation bumps,
+  link and target untouched; a symlinked parent directory
+  is unaffected. 3 new Python tests (442 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

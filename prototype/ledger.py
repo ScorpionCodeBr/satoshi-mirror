@@ -398,6 +398,7 @@ section 3.5 / simulate.py INSURANCE_TARGET). ``fund`` seeds it
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import io
@@ -1576,15 +1577,33 @@ def _open_state_file(path):
     O_NONBLOCK makes opening a FIFO return at once so the
     regular-file check can refuse it by name instead of the
     command hanging on a writer that may never come; it has
-    no effect on reads from a regular file. Raises
+    no effect on reads from a regular file. O_NOFOLLOW
+    refuses a symlinked state path: load() used to read the
+    link target's books while save()'s atomic replace swapped
+    the link itself for a regular file, leaving the target
+    stale -- two divergent, individually valid ledgers, a
+    mint booked through one invisible in the other
+    (reproduced 2026-12-14: fund 700 via the link, 500 via
+    the target; a dangling link loaded as a fresh ledger and
+    was silently replaced the same way). The books live at
+    the path named or the command refuses by name; a
+    symlinked parent directory is unaffected. Raises
     FileNotFoundError for a missing file (a fresh ledger) and
     LedgerError for anything else unreadable.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK
+                     | os.O_NOFOLLOW)
     except FileNotFoundError:
         raise
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise LedgerError(
+                f"ledger state {path} is a symlink; "
+                "refusing to read the books through it "
+                "(save() would replace the link, not its "
+                "target, and the two copies would diverge "
+                "-- name the real state file)")
         raise LedgerError(
             f"cannot read ledger state {path}: {exc}")
     try:
@@ -4683,6 +4702,25 @@ class Ledger:
         # racing inside the same instant; the CLI lock is
         # that defence, this gate catches the sequential
         # stale writer the lock cannot see.
+        # Symlink gate, the write half of _open_state_file's
+        # O_NOFOLLOW: a ledger that was never loaded from
+        # ``path`` (fresh, or loaded from the target) reaches
+        # save() without load() refusing the link, and the
+        # atomic replace below would swap the link itself for
+        # a regular file, stranding the target's books stale
+        # beside the new ones (reproduced 2026-12-14). Refuse
+        # before the generation bumps, link and target both
+        # untouched. Honest limit, as with the stale gate: a
+        # link swapped in after this check is replaced as a
+        # link, never written through, so no target is
+        # truncated -- the path simply becomes the books.
+        if os.path.islink(path):
+            raise LedgerError(
+                f"ledger state {path} is a symlink; "
+                "refusing to save through it (the atomic "
+                "replace would swap the link, not its "
+                "target, and the two copies would diverge "
+                "-- name the real state file)")
         key = os.path.abspath(path)
         if key in self._loaded_hashes:
             current = _state_file_hash(path)

@@ -5312,5 +5312,80 @@ class TestOperatorFileRegularGate(unittest.TestCase):
                     0o600)
 
 
+class TestStatePathSymlinkGate(unittest.TestCase):
+    """The books live at the path named, never through a link.
+
+    load() read a symlinked state path's target while
+    save()'s atomic replace swapped the link itself for a
+    regular file, leaving the target stale: two divergent,
+    individually valid ledgers, a booking made through one
+    invisible in the other (reproduced 2026-12-14: fund 700
+    via the link, 500 via the target). A dangling link
+    loaded as a fresh ledger and was replaced the same way.
+    """
+
+    def test_load_symlink_and_dangling_link_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real.json")
+            led = L.Ledger()
+            led.state["insurance_fund_cents"] = 500
+            led.save(real)
+            with open(real, "rb") as fh:
+                before = fh.read()
+            link = os.path.join(tmp, "link.json")
+            os.symlink(real, link)
+            with self.assertRaises(L.LedgerError):
+                L.Ledger.load(link)
+            dangling = os.path.join(tmp, "dangling.json")
+            os.symlink(os.path.join(tmp, "absent.json"), dangling)
+            with self.assertRaises(L.LedgerError):
+                L.Ledger.load(dangling)
+            with open(real, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+            self.assertTrue(os.path.islink(link))
+            # The real path still loads its books.
+            self.assertEqual(
+                L.Ledger.load(real).state["insurance_fund_cents"],
+                500)
+
+    def test_save_to_symlink_refuses_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real.json")
+            led = L.Ledger()
+            led.state["insurance_fund_cents"] = 500
+            led.save(real)
+            link = os.path.join(tmp, "link.json")
+            os.symlink(real, link)
+            # Fresh ledger, never loaded from the link.
+            fresh = L.Ledger()
+            fresh.state["insurance_fund_cents"] = 700
+            with self.assertRaises(L.LedgerError):
+                fresh.save(link)
+            self.assertEqual(fresh.state["seq"], 0)
+            # Ledger loaded from the real path, saved via link.
+            loaded = L.Ledger.load(real)
+            loaded.state["insurance_fund_cents"] = 700
+            seq = loaded.state["seq"]
+            with self.assertRaises(L.LedgerError):
+                loaded.save(link)
+            self.assertEqual(loaded.state["seq"], seq)
+            self.assertTrue(os.path.islink(link))
+            self.assertEqual(
+                L.Ledger.load(real).state["insurance_fund_cents"],
+                500)
+
+    def test_cli_refuses_symlinked_ledger_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real.json")
+            L.Ledger().save(real)
+            link = os.path.join(tmp, "link.json")
+            os.symlink(real, link)
+            self.assertEqual(
+                L.main(["--ledger", link, "status"]), 1)
+            self.assertTrue(os.path.islink(link))
+            self.assertEqual(
+                L.main(["--ledger", real, "status"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
