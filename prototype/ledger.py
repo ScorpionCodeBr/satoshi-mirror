@@ -8774,6 +8774,20 @@ def _main(argv=None):
             out = {"insurance_fund_cents":
                    ledger.fund_insurance(args.cents, now)}
         else:
+            # status is a read, so a missing state file is a
+            # refusal, not a fresh ledger: until 2026-12-14 a
+            # mistyped --ledger path reported healthy empty
+            # books and the final save then created that file,
+            # so the typo looked like a real, empty ledger
+            # (reproduced). Only a writing command may start
+            # the books.
+            if ledger._loaded_hashes.get(
+                    os.path.abspath(args.ledger)) is None:
+                raise LedgerError(
+                    f"ledger state {args.ledger} does not exist; "
+                    "status reads existing books only (check the "
+                    "--ledger path -- a writing command such as "
+                    "propose/fund starts a fresh ledger)")
             out = ledger.status(now_unix=now)
     except LedgerError as exc:
         if landed_broadcast is not None:
@@ -8799,7 +8813,8 @@ def _main(argv=None):
         else:
             print(f"refused: {exc}", file=sys.stderr)
         return 1
-    if getattr(args, "dry_run", False):
+    if getattr(args, "dry_run", False) \
+            or args.command == "status":
         # A broadcast dry-run sends and records nothing (the
         # runbook's promise), so it must not run the final
         # save either: until 2026-12-14 every rehearsal
@@ -8807,8 +8822,11 @@ def _main(argv=None):
         # generation (reproduced), mutating the WP5 evidence
         # books it was only validating against -- and a save
         # failure could turn a passed validation into a
-        # refusal. Nothing in a dry-run dispatch mutates the
-        # ledger, so there is nothing to persist.
+        # refusal. status is the same shape: a pure read
+        # whose final save rewrote the books and bumped seq
+        # on every look (reproduced the same day). Nothing
+        # in either dispatch mutates the ledger, so there is
+        # nothing to persist.
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
     try:
@@ -8847,8 +8865,9 @@ def _ledger_file_lock(ledger_path, blocking=True):
     (reproduced 2026-12-12: a stale save took a funded insurance
     balance from 500 cents back to 0; the same shape erases a
     mint, a broadcast record, or a refund booking while the sats
-    have already moved). ``status`` saves too, so even a read
-    could clobber a concurrent write. The lock is held for the
+    have already moved). ``status``/dry-runs no longer save, but
+    they still take the lock so a read never races a writer's
+    load->save window. The lock is held for the
     whole command, broadcast POST included -- serialising the
     operator is the point. Advisory only: a writer that ignores
     the lock (hand-editing the JSON) is still possible, which is

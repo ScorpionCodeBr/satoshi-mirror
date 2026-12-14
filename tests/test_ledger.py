@@ -6056,6 +6056,55 @@ class TestDryRunRecordsNothingGate(unittest.TestCase):
         self.assertEqual(posts, [])
         self.assertEqual(after, before)
 
+    def test_status_is_read_only(self):
+        # status is a pure read, but the CLI's unconditional
+        # final save rewrote the state file and bumped the
+        # seq generation on every look (reproduced
+        # 2026-12-14: fund -> seq 1, one status -> seq 2,
+        # bytes changed) -- mutating the WP5 evidence books
+        # it was only auditing.
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.json")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    L.main(["--ledger", path, "fund", "500"]), 0)
+            with open(path, "rb") as fh:
+                before = fh.read()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = L.main(["--ledger", path, "status"])
+            with open(path, "rb") as fh:
+                after = fh.read()
+        self.assertEqual(rc, 0)
+        self.assertIn('"insurance_fund_cents": 500',
+                      out.getvalue())
+        self.assertEqual(after, before)
+
+    def test_status_missing_ledger_refuses_and_creates_nothing(self):
+        # A mistyped --ledger path loaded as a fresh empty
+        # ledger, reported healthy empty books, and the final
+        # save created that file -- the typo then looked like
+        # a real, empty ledger (reproduced 2026-12-14). Only
+        # a writing command may start the books.
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "typo.json")
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = L.main(["--ledger", path, "status"])
+            created = os.path.exists(path)
+            # A writing command still starts fresh books there.
+            with contextlib.redirect_stdout(io.StringIO()):
+                fund_rc = L.main(["--ledger", path, "fund", "500"])
+        self.assertEqual(rc, 1)
+        self.assertIn("does not exist", err.getvalue())
+        self.assertFalse(created)
+        self.assertEqual(fund_rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

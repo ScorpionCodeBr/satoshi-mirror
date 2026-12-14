@@ -2093,6 +2093,22 @@
   broadcast still records and saves. 2 new Python tests
   (464 total), `simulate.py` exit 0. WP5 still blocked
   only on faucet coins.
+- Status read-only gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). `status` is a pure read,
+  but the CLI's unconditional final save rewrote the state
+  file and bumped the `seq` generation on every look
+  (reproduced: fund -> `seq` 1, one `status` -> `seq` 2,
+  bytes changed) -- mutating the WP5 evidence books it was
+  only auditing. Worse, a mistyped `--ledger` path loaded
+  as a fresh empty ledger, reported healthy empty books,
+  and the save created that file, so the typo looked like
+  a real, empty ledger. `status` now skips the save
+  (books byte-identical) and refuses a missing state file
+  by name, creating nothing; only a writing command
+  starts the books. 2 new Python tests (466 total),
+  `simulate.py` exit 0. WP5 still blocked only on faucet
+  coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
