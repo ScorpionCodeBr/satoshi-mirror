@@ -99,9 +99,12 @@ Taproot output key over the BIP 341 key-path sighash computed
 here. Only then is the hex POSTed, and only to a Signet API base —
 a mainnet base is refused before any network call. Broadcast does
 not close the vault: the ledger records it while staying BURNED,
-and ``release-chain`` still has to confirm it on chain. Scope:
-the Taproot key-path release; the WP2b P2WSH variant's 2-of-2
-witness is a different shape and is not broadcast by this code.
+and ``release-chain`` still has to confirm it on chain. The WP2b
+P2WSH variant's 2-of-2 ECDSA witness is the sibling shape:
+``validate_raw_p2wsh_release_tx`` / ``broadcast_p2wsh_release_tx``
+judge it the same way (exact shape, script hashes to the vault
+address, both signatures ECDSA-verified here over BIP 143)
+before the same checked POST.
 
 Lock broadcast (WP4 slice 2e) is the funding-side mirror. Until
 now the operator broadcast the lock transaction from their wallet
@@ -2326,7 +2329,7 @@ def _validate_raw_vault_spend(raw_hex, lock_txid, lock_vout_index,
     if vault_version != 1:
         raise SignetError(
             f"raw {kind} broadcast covers the Taproot (v1) vault only; "
-            "the WP2b P2WSH witness shape is not broadcast here")
+            "the WP2b P2WSH release is broadcast_p2wsh_release_tx")
     user_script = script_pubkey_for_address(user_address)
     if not isinstance(raw_hex, str):
         raise SignetError("raw tx must be a hex string")
@@ -2485,6 +2488,351 @@ def validate_raw_refund_tx(raw_hex, lock_txid, lock_vout_index,
         max_onchain_fee_sats, schnorr_verifier=schnorr_verifier,
         kind="refund", expected_sequence=REFUND_SEQUENCE,
         expected_locktime=expected_locktime_unix)
+
+
+# ------------------------------------------- WP2b P2WSH release
+#
+# The P2WSH backing-gap variant (keys hidden behind a hash until
+# the spend) signs via ``mirror-vault p2wsh-release-sign``, but
+# until 2026-12-15 nothing here could judge or broadcast that
+# witness: ``_validate_raw_vault_spend`` refuses v0 vaults by
+# name, so the WP2b on-Signet acceptance run had no checked
+# broadcast path. The validator below is the exact-shape mirror
+# for the 2-of-2 ECDSA multisig: witness [dummy, sig, sig,
+# script], script OP_2 <33-byte key> <33-byte key> OP_2
+# OP_CHECKMULTISIG with BIP 67 key order, SHA-256(script) equal
+# to the vault address program, strict-DER low-S SIGHASH_ALL
+# signatures, both ECDSA-verified here in pure Python over the
+# BIP 143 sighash computed from the raw bytes. No verifier
+# callback: unlike the Taproot path (whose Schnorr verifier
+# lives in ledger.py), ECDSA verification needs nothing outside
+# this file, so it is unconditional -- a P2WSH release whose
+# signatures were not checked is never broadcast.
+
+_EC_P = int("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE"
+            "FFFFFC2F", 16)
+_EC_N = int("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8C"
+            "D0364141", 16)
+_EC_G = (int("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815"
+             "B16F81798", 16),
+         int("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08F"
+             "FB10D4B8", 16))
+
+
+def _ec_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % _EC_P == 0:
+        return None
+    if p1 == p2:
+        slope = 3 * x1 * x1 * pow(2 * y1, _EC_P - 2, _EC_P) % _EC_P
+    else:
+        slope = (y2 - y1) * pow(x2 - x1, _EC_P - 2, _EC_P) % _EC_P
+    x3 = (slope * slope - x1 - x2) % _EC_P
+    return (x3, (slope * (x1 - x3) - y1) % _EC_P)
+
+
+def _ec_mul(point, scalar):
+    result = None
+    addend = point
+    while scalar:
+        if scalar & 1:
+            result = _ec_add(result, addend)
+        addend = _ec_add(addend, addend)
+        scalar >>= 1
+    return result
+
+
+def _parse_compressed_pubkey(raw, label):
+    """A 33-byte compressed secp256k1 point, on-curve or refused."""
+    if len(raw) != 33 or raw[0] not in (0x02, 0x03):
+        raise SignetError(
+            f"{label} is not a 33-byte compressed public key")
+    x = int.from_bytes(raw[1:], "big")
+    if x >= _EC_P:
+        raise SignetError(f"{label} x-coordinate is outside the field")
+    y_sq = (pow(x, 3, _EC_P) + 7) % _EC_P
+    y = pow(y_sq, (_EC_P + 1) // 4, _EC_P)
+    if y * y % _EC_P != y_sq:
+        raise SignetError(f"{label} is not a secp256k1 point")
+    if (y & 1) != (raw[0] & 1):
+        y = _EC_P - y
+    return (x, y)
+
+
+def _parse_der_signature(raw, label):
+    """Strict BIP 66 DER (r, s), low-S, or refused.
+
+    ``raw`` excludes the trailing sighash byte. Non-canonical
+    encodings and high-S are consensus/policy failures at relay,
+    so they are refused here instead of broadcast to die.
+    """
+    if len(raw) < 8 or raw[0] != 0x30 or raw[1] != len(raw) - 2:
+        raise SignetError(f"{label} is not a strict-DER signature")
+    pos = 2
+    values = []
+    for _ in range(2):
+        if pos + 2 > len(raw) or raw[pos] != 0x02:
+            raise SignetError(f"{label} is not a strict-DER signature")
+        size = raw[pos + 1]
+        chunk = raw[pos + 2:pos + 2 + size]
+        if size == 0 or len(chunk) != size:
+            raise SignetError(f"{label} is not a strict-DER signature")
+        if chunk[0] & 0x80:
+            raise SignetError(
+                f"{label} has a negative DER integer (BIP 66)")
+        if size > 1 and chunk[0] == 0 and not chunk[1] & 0x80:
+            raise SignetError(
+                f"{label} has a non-minimal DER integer (BIP 66)")
+        values.append(int.from_bytes(chunk, "big"))
+        pos += 2 + size
+    if pos != len(raw):
+        raise SignetError(f"{label} has trailing DER bytes")
+    r, s = values
+    if not 1 <= r < _EC_N or not 1 <= s < _EC_N:
+        raise SignetError(f"{label} r/s outside 1..n-1")
+    if s > _EC_N // 2:
+        raise SignetError(
+            f"{label} is high-S; standardness requires low-S")
+    return r, s
+
+
+def _ecdsa_verify(point, r, s, sighash):
+    z = int.from_bytes(sighash, "big")
+    w = pow(s, _EC_N - 2, _EC_N)
+    result = _ec_add(_ec_mul(_EC_G, z * w % _EC_N),
+                     _ec_mul(point, r * w % _EC_N))
+    return result is not None and result[0] % _EC_N == r
+
+
+def p2wsh_release_sighash(version, prev_txid_le, prev_vout, sequence,
+                          paid, output_script, locktime, locked_sats,
+                          witness_script):
+    """BIP 143 SIGHASH_ALL for the 1-in/1-out P2WSH release."""
+    dsha = lambda b: hashlib.sha256(  # noqa: E731
+        hashlib.sha256(b).digest()).digest()
+    outpoint = prev_txid_le + prev_vout.to_bytes(4, "little")
+    output = (paid.to_bytes(8, "little")
+              + bytes([len(output_script)]) + output_script)
+    preimage = (
+        version.to_bytes(4, "little")
+        + dsha(outpoint)
+        + dsha(sequence.to_bytes(4, "little"))
+        + outpoint
+        + bytes([len(witness_script)]) + witness_script
+        + locked_sats.to_bytes(8, "little")
+        + sequence.to_bytes(4, "little")
+        + dsha(output)
+        + locktime.to_bytes(4, "little")
+        + (1).to_bytes(4, "little"))  # SIGHASH_ALL
+    return dsha(preimage)
+
+
+def validate_raw_p2wsh_release_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, user_address, expected_release_sats,
+        max_onchain_fee_sats, expected_pubkeys=None):
+    """Parse + fully check a signed WP2b P2WSH release, offline.
+
+    Exact ``p2wsh-release-sign`` shape: version 2, locktime 0,
+    sequence MAX, 1-in/1-out, empty scriptSig, witness exactly
+    [empty dummy, sig, sig, 2-of-2 witness script]. The script
+    must hash to the vault address, carry two distinct BIP
+    67-ordered compressed keys (equal to ``expected_pubkeys``
+    -- two 33-byte hex strings, any order -- when the caller
+    names the vault's user/HP keys), and both signatures must
+    ECDSA-verify against those keys in script order over the
+    BIP 143 sighash. Amount decomposes exactly under the fee
+    cap, same accounting as the Taproot release.
+    """
+    _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
+    if not _is_int(expected_release_sats) or not (
+            0 < expected_release_sats <= locked_sats):
+        raise SignetError(
+            "expected release must be positive and no more than "
+            "the lock")
+    _require_fee_cap(max_onchain_fee_sats)
+    vault_version, vault_program = decode_signet_address(vault_address)
+    if vault_version != 0 or len(vault_program) != 32:
+        raise SignetError(
+            "P2WSH release covers the v0_p2wsh vault only; the "
+            "Taproot release is validate_raw_release_tx")
+    user_script = script_pubkey_for_address(user_address)
+    if not isinstance(raw_hex, str):
+        raise SignetError("raw tx must be a hex string")
+    cleaned = raw_hex.strip().lower()
+    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
+                                for c in cleaned):
+        raise SignetError("raw tx is not valid hex")
+    raw = bytes.fromhex(cleaned)
+    if not 0 < len(raw) <= 10_000:
+        raise SignetError(f"raw tx is {len(raw)} bytes; a release "
+                          "is ~260")
+
+    reader = _Reader(raw)
+    version = reader.u32("version")
+    if version != 2:
+        raise SignetError(
+            f"release version is {version}, p2wsh.rs builds 2")
+    if reader.take(2, "segwit marker/flag") != b"\x00\x01":
+        raise SignetError("release is not a SegWit transaction")
+    vin_start = reader.pos
+    if reader.varint("input count") != 1:
+        raise SignetError(
+            "release must have exactly one input (the vault UTXO)")
+    prev_txid_le = reader.take(32, "prev txid")
+    prev_vout = reader.u32("prev vout")
+    if prev_txid_le[::-1].hex() != lock_txid.lower() or \
+            prev_vout != lock_vout_index:
+        raise SignetError(
+            f"release spends {prev_txid_le[::-1].hex()}:{prev_vout}, "
+            f"not this vault's lock UTXO "
+            f"{lock_txid}:{lock_vout_index}")
+    if reader.varbytes("scriptSig"):
+        raise SignetError("release scriptSig must be empty "
+                          "(SegWit spend)")
+    sequence = reader.u32("sequence")
+    if sequence != 0xFFFFFFFF:
+        raise SignetError(
+            f"release sequence is {sequence:#010x}, not 0xffffffff; "
+            "p2wsh.rs builds Sequence::MAX (no RBF replacement of "
+            "a broadcast release)")
+    if reader.varint("output count") != 1:
+        raise SignetError("release must have exactly one output "
+                          "(no change)")
+    paid = reader.u64("output value")
+    output_script = reader.varbytes("output script")
+    vin_vout_end = reader.pos
+    if output_script != user_script:
+        raise SignetError(
+            f"release output script does not pay the user address "
+            f"{user_address}")
+    if paid <= 0 or paid > expected_release_sats:
+        raise SignetError(
+            f"release pays {paid} sats, outside "
+            f"1..{expected_release_sats} (above the nominal amount "
+            "pays out more than agreed)")
+    if paid < MIN_VAULT_OUTPUT_SATS:
+        raise SignetError(
+            f"release pays {paid} sats, below the "
+            f"{MIN_VAULT_OUTPUT_SATS}-sat dust floor; the output "
+            "would be non-standard to relay")
+    onchain_fee = expected_release_sats - paid
+    if onchain_fee > max_onchain_fee_sats:
+        raise SignetError(
+            f"on-chain fee {onchain_fee} sats exceeds the cap "
+            f"{max_onchain_fee_sats} sats; the user would be "
+            "short-changed")
+    witness = [reader.varbytes("witness item")
+               for _ in range(reader.varint("witness item count"))]
+    locktime = reader.u32("locktime")
+    if locktime != 0:
+        raise SignetError(
+            f"release locktime is {locktime}, not 0; p2wsh.rs "
+            "builds ZERO")
+    if reader.pos != len(raw):
+        raise SignetError("raw tx has trailing bytes after locktime")
+    if len(witness) != 4:
+        raise SignetError(
+            "P2WSH 2-of-2 witness must be exactly [dummy, sig, "
+            f"sig, script], got {len(witness)} items")
+    dummy, sig_a, sig_b, script = witness
+    if dummy:
+        raise SignetError(
+            "P2WSH witness dummy (CHECKMULTISIG off-by-one) must "
+            "be empty")
+    if len(script) != 71 or script[0] != 0x52 or script[1] != 0x21 \
+            or script[35] != 0x21 or script[69] != 0x52 \
+            or script[70] != 0xAE:
+        raise SignetError(
+            "witness script is not OP_2 <key> <key> OP_2 "
+            "OP_CHECKMULTISIG")
+    key_a, key_b = script[2:35], script[36:69]
+    if key_a >= key_b:
+        raise SignetError(
+            "witness script keys are not distinct BIP 67-ordered "
+            "compressed keys")
+    if hashlib.sha256(script).digest() != vault_program:
+        raise SignetError(
+            "witness script does not hash to the vault address; "
+            "this spend does not open this vault")
+    if expected_pubkeys is not None:
+        try:
+            named = sorted(bytes.fromhex(k) for k in expected_pubkeys)
+        except (TypeError, ValueError) as exc:
+            raise SignetError(
+                "expected_pubkeys must be two 33-byte hex keys") \
+                from exc
+        if named != [key_a, key_b]:
+            raise SignetError(
+                "witness script keys are not the vault's named "
+                "user/HP keys")
+    sighash = p2wsh_release_sighash(
+        version, prev_txid_le, prev_vout, sequence, paid,
+        output_script, locktime, locked_sats, script)
+    for label, key, sig in (("first", key_a, sig_a),
+                            ("second", key_b, sig_b)):
+        if not sig or sig[-1] != 0x01:
+            raise SignetError(
+                f"{label} witness signature lacks SIGHASH_ALL")
+        r, s = _parse_der_signature(sig[:-1], f"{label} signature")
+        point = _parse_compressed_pubkey(key, f"{label} script key")
+        if not _ecdsa_verify(point, r, s, sighash):
+            raise SignetError(
+                f"{label} witness signature does not ECDSA-verify "
+                "against its script key over the BIP 143 sighash; "
+                "refusing to broadcast an invalid spend")
+
+    stripped = raw[:4] + raw[vin_start:vin_vout_end] + raw[-4:]
+    txid = hashlib.sha256(hashlib.sha256(stripped).digest()) \
+        .digest()[::-1].hex()
+    weight = 3 * len(stripped) + len(raw)
+    return {
+        "kind": "p2wsh_release",
+        "locktime_unix": locktime,
+        "txid": txid,
+        "lock_txid": lock_txid.lower(),
+        "lock_vout_index": lock_vout_index,
+        "vault_address": vault_address,
+        "user_address": user_address,
+        "locked_sats": locked_sats,
+        "expected_release_sats": expected_release_sats,
+        "paid_sats": paid,
+        "redeem_fee_sats": locked_sats - expected_release_sats,
+        "onchain_fee_sats": onchain_fee,
+        "miner_fee_sats": locked_sats - paid,
+        "vsize": (weight + 3) // 4,
+        "witness_script_sha256": vault_program.hex(),
+        "script_pubkeys": [key_a.hex(), key_b.hex()],
+        "signature_verified": True,
+        "broadcast": False,
+        "source": "local-raw-tx-validation",
+    }
+
+
+def broadcast_p2wsh_release_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, user_address, expected_release_sats,
+        max_onchain_fee_sats, expected_pubkeys=None, opener=None,
+        api_base=SIGNET_API_BASE):
+    """Validate, then POST the WP2b P2WSH release to Signet.
+
+    Fail-closed like the Taproot broadcast, except the ECDSA
+    check is unconditional inside the validator (no verifier
+    callback to forget). A non-Signet base is refused before
+    any network call; the API must echo exactly the locally
+    computed txid.
+    """
+    _check_signet_api_base(api_base)
+    evidence = validate_raw_p2wsh_release_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, user_address, expected_release_sats,
+        max_onchain_fee_sats, expected_pubkeys=expected_pubkeys)
+    return _post_broadcast(evidence, raw_hex, opener, api_base)
 
 
 def broadcast_release_tx(raw_hex, lock_txid, lock_vout_index,

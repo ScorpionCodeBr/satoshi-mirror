@@ -2961,6 +2961,31 @@
   step, not done here: fund the P2WSH vault on Signet and
   release it on chain; making P2WSH the default vault stays
   the owner's decision.
+- WP2b P2WSH acceptance DONE on Signet 2026-12-15 (Mirror
+  loop, auto-upload regime): the checked broadcast path the
+  acceptance needed did not exist -- the raw-spend validator
+  refused v0 vaults by name -- so `signet.py` gained
+  `validate_raw_p2wsh_release_tx` / `broadcast_p2wsh_release_tx`:
+  exact witness [dummy, sig, sig, script], script OP_2 <key>
+  <key> OP_2 OP_CHECKMULTISIG in BIP 67 order hashing to the
+  vault address, optional named user/HP key binding, strict-DER
+  low-S SIGHASH_ALL signatures both ECDSA-verified in pure
+  Python over the BIP 143 sighash, same fee decomposition as
+  the Taproot release, no verifier callback to forget. With it,
+  a fresh-key P2WSH vault (tb1qaavpd4...) was funded with
+  20,000 sats (lock e689355a..., change 13,882, fee 765 at
+  5 sat/vB) and released back to the user (494b4822..., paid
+  19,290 = 20,000 - 20 redeem fee - 690 on-chain fee, exact);
+  both confirmed in Signet block 335295 and re-verified from
+  chain evidence (Merkle proof + raw-content binding, lock
+  outspend names the release). 6 new Python tests (567 total),
+  `simulate.py` exit 0. Honest limits: this was a vault
+  fund/release round trip, not a mint/burn -- the ledger still
+  books Taproot vaults only, so P2WSH has no ledger lifecycle
+  yet; making P2WSH the default vault stays the owner's
+  decision. Phase 1 remainder: the emergency-pause trigger
+  decision (owner's) and BitVM2 PQC-gated vault research, then
+  Phase 2 behind the owner's rollup choice.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

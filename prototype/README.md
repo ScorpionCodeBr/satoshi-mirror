@@ -147,8 +147,13 @@ cd .. && python3 simulate.py && python3 -m unittest discover -s tests
   (two secret hex lines on stdin; stdout raw_tx_hex, txid,
   paid_sats, onchain_fee_sats), signing with both ECDSA keys in
   BIP 67 script order and self-verifying the finished witness
-  before emitting. Its on-Signet funding/release is still pending
-  -- the next WP2b step, not done yet -- and making it the default
+  before emitting. Its on-Signet fund/release round trip closed
+  2026-12-15 (20,000 sats locked, e689355a...; 19,290 paid back,
+  494b4822...; both confirmed in block 335295) through
+  `signet.broadcast_p2wsh_release_tx`, which judges the exact
+  [dummy, sig, sig, script] witness and ECDSA-verifies both
+  signatures over BIP 143 before the checked POST. The ledger
+  still books Taproot vaults only, and making P2WSH the default
   vault is the project owner's decision (R1 in the same memo),
   not taken here.
 - **ML-DSA-65 hybrid authorisation (WP2 step 4): the RustCrypto

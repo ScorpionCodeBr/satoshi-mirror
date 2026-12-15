@@ -955,6 +955,154 @@ class TestRawReleaseBroadcast(unittest.TestCase):
             ledger.record_release_broadcast(vid, other, NOW)
 
 
+# -------------------------------------- WP2b: P2WSH release broadcast
+
+P2WSH_KEYS = sorted([bytes.fromhex(USER_PUBKEY),
+                     bytes.fromhex(HP_PUBKEY)])
+P2WSH_SCRIPT = (b"\x52\x21" + P2WSH_KEYS[0] + b"\x21" + P2WSH_KEYS[1]
+                + b"\x52\xae")
+P2WSH_VAULT = _bech32_encode(
+    "tb", 0, hashlib.sha256(P2WSH_SCRIPT).digest())
+P2WSH_PAID = 36_477   # 37,857 nominal - 1,380 fee (138 vB at 10)
+
+
+def _der_int(value):
+    chunk = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    if chunk[0] & 0x80:
+        chunk = b"\x00" + chunk
+    return b"\x02" + bytes([len(chunk)]) + chunk
+
+
+def _ecdsa_sign(secret, sighash, k=0xC0FFEE):
+    """Test-only ECDSA sign (fixed k, secrets 1/2 fixtures)."""
+    r = S._ec_mul(S._EC_G, k)[0] % S._EC_N
+    z = int.from_bytes(sighash, "big")
+    s = pow(k, S._EC_N - 2, S._EC_N) * (z + r * secret) % S._EC_N
+    if s > S._EC_N // 2:
+        s = S._EC_N - s
+    body = _der_int(r) + _der_int(s)
+    return b"\x30" + bytes([len(body)]) + body + b"\x01"
+
+
+def raw_p2wsh_release(paid=P2WSH_PAID, dummy=b"", script=P2WSH_SCRIPT,
+                      sequence=0xFFFFFFFF, locktime=0, sigs=None,
+                      prev_txid=TXID, prev_vout=1):
+    user_script = S.script_pubkey_for_address(OWNER_PAYOUT_P2WPKH)
+    sighash = S.p2wsh_release_sighash(
+        2, bytes.fromhex(prev_txid)[::-1], prev_vout, sequence,
+        paid, user_script, locktime, REQUIRED, script)
+    if sigs is None:
+        secret_of = {bytes.fromhex(USER_PUBKEY): 1,
+                     bytes.fromhex(HP_PUBKEY): 2}
+        sigs = [_ecdsa_sign(secret_of[script[2:35]], sighash),
+                _ecdsa_sign(secret_of[script[36:69]], sighash,
+                            k=0xBADDCAFE)]
+    witness = [dummy, sigs[0], sigs[1], script]
+    raw = (2).to_bytes(4, "little") + b"\x00\x01"
+    raw += (b"\x01" + bytes.fromhex(prev_txid)[::-1]
+            + prev_vout.to_bytes(4, "little") + b"\x00"
+            + sequence.to_bytes(4, "little"))
+    raw += (b"\x01" + paid.to_bytes(8, "little")
+            + bytes([len(user_script)]) + user_script)
+    raw += bytes([len(witness)])
+    for item in witness:
+        raw += bytes([len(item)]) + item
+    raw += locktime.to_bytes(4, "little")
+    return raw.hex()
+
+
+def validate_p2wsh(raw, **overrides):
+    args = dict(lock_txid=TXID, lock_vout_index=1,
+                vault_address=P2WSH_VAULT, locked_sats=REQUIRED,
+                user_address=OWNER_PAYOUT_P2WPKH,
+                expected_release_sats=NOMINAL,
+                max_onchain_fee_sats=1_380,
+                expected_pubkeys=[USER_PUBKEY, HP_PUBKEY])
+    args.update(overrides)
+    return S.validate_raw_p2wsh_release_tx(raw, **args)
+
+
+class TestRawP2wshReleaseBroadcast(unittest.TestCase):
+    def test_demo_release_validates_both_signatures(self):
+        ev = validate_p2wsh(raw_p2wsh_release())
+        self.assertEqual(ev["kind"], "p2wsh_release")
+        self.assertEqual(ev["paid_sats"], P2WSH_PAID)
+        self.assertEqual(ev["onchain_fee_sats"], 1_380)
+        self.assertEqual(ev["miner_fee_sats"], 1_418)
+        self.assertTrue(ev["signature_verified"])
+        self.assertFalse(ev["broadcast"])
+        self.assertEqual(ev["script_pubkeys"],
+                         [k.hex() for k in P2WSH_KEYS])
+
+    def test_wrong_prevout_fee_and_destination_refused(self):
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(prev_txid="cd" * 32))
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(paid=P2WSH_PAID - 1))
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(),
+                           user_address=OTHER)
+
+    def test_taproot_vault_and_wrong_named_keys_refused(self):
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(),
+                           vault_address=VAULT_TAPROOT)
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(),
+                           expected_pubkeys=[USER_PUBKEY, USER_PUBKEY])
+
+    def test_dummy_script_and_signature_tampering_refused(self):
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(dummy=b"\x00"))
+        # Same keys, swapped (non-BIP-67) script order: the
+        # script no longer hashes to the vault and is refused.
+        swapped = (b"\x52\x21" + P2WSH_KEYS[1] + b"\x21"
+                   + P2WSH_KEYS[0] + b"\x52\xae")
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(script=swapped))
+        raw = raw_p2wsh_release()
+        # Flip the last sighash byte of the second signature:
+        # witness layout ends ... sig2 || 0x47 script || locktime.
+        pos = len(raw) - 8 - 2 * 71 - 2 - 2
+        tampered = raw[:pos] + "02" + raw[pos + 2:]
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(tampered)
+
+    def test_rbf_sequence_locktime_trailing_refused(self):
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(sequence=0xFFFFFFFD))
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release(locktime=1))
+        with self.assertRaises(S.SignetError):
+            validate_p2wsh(raw_p2wsh_release() + "00")
+
+    def test_broadcast_posts_once_and_refuses_mainnet_base(self):
+        raw = raw_p2wsh_release()
+        seen = {}
+
+        def opener(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["body"] = request.data.decode()
+            return io.BytesIO(validate_p2wsh(raw)["txid"].encode())
+
+        ev = S.broadcast_p2wsh_release_tx(
+            raw, TXID, 1, P2WSH_VAULT, REQUIRED,
+            OWNER_PAYOUT_P2WPKH, NOMINAL, 1_380,
+            expected_pubkeys=[HP_PUBKEY, USER_PUBKEY], opener=opener)
+        self.assertTrue(ev["broadcast"])
+        self.assertEqual(seen["url"],
+                         "https://mempool.space/signet/api/tx")
+        self.assertEqual(seen["body"], raw)
+        calls = []
+        with self.assertRaises(S.SignetError):
+            S.broadcast_p2wsh_release_tx(
+                raw, TXID, 1, P2WSH_VAULT, REQUIRED,
+                OWNER_PAYOUT_P2WPKH, NOMINAL, 1_380,
+                opener=lambda *a, **k: calls.append(a),
+                api_base="https://mempool.space/api")
+        self.assertEqual(calls, [])
+
+
 # ------------------------------------------------- WP4 slice 2e: lock broadcast
 
 def raw_lock(locked=REQUIRED, vault_address=VAULT_TAPROOT,

@@ -103,9 +103,14 @@ is an open decision, not an operator choice. Its release is
 signable since 2026-12-15 (`mirror-vault p2wsh-release-sign
 <lock_txid> <vout> <locked_sats> <user_signet_address>
 <fee_rate_sat_vb>`, user + HP secret hex lines on stdin, same
-stdout shape as `release-sign`), but the on-Signet WP2b
-fund/release acceptance run has not happened yet -- do not
-treat a signed P2WSH release as chain-verified.
+stdout shape as `release-sign`), and its fund/release round
+trip is chain-verified since 2026-12-15: 20,000 sats locked
+(e689355a...) and 19,290 paid back (494b4822...), both
+confirmed in Signet block 335295, broadcast through the
+checked `signet.broadcast_p2wsh_release_tx` path (both ECDSA
+signatures verified locally over BIP 143 before sending).
+The ledger still books Taproot vaults only; P2WSH has no
+ledger lifecycle yet.
 
 ## 3. One mint/burn round trip (run for mSPY, then mAAPL)
 
