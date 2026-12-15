@@ -214,6 +214,33 @@ class TestVerifyLockTx(unittest.TestCase):
                 lock_tx(block_height=S.MAX_TIP_HEIGHT + 1),
                 S.MAX_TIP_HEIGHT + 1, VAULT, REQUIRED)
 
+    def test_tip_height_one_canonical_spelling(self):
+        # The plain-text tip was converted with a bare int():
+        # "+334714", "0334714" and "334_714" all parsed silently
+        # (reproduced), and a 5000-digit body crashed int()
+        # itself past Python's conversion limit, surfacing as a
+        # generic fetch failure. One canonical spelling now,
+        # digit count bounded before conversion; a trailing
+        # newline (the endpoint's own framing) still parses.
+        def opener_for(body):
+            def opener(request, timeout=None):
+                if request.full_url.endswith("/blocks/tip/height"):
+                    return io.BytesIO(body)
+                return io.BytesIO(json.dumps(lock_tx()).encode())
+            return opener
+        for body in (b"+334714", b"0334714", b"334_714", b"-5",
+                     b"", b"9" * 5000):
+            with self.assertRaisesRegex(
+                    S.SignetError, "not a canonical decimal"):
+                S.fetch_lock_evidence(
+                    TXID, VAULT, REQUIRED, opener=opener_for(body),
+                    require_merkle_proof=False, require_raw_tx=False)
+        ev = S.fetch_lock_evidence(
+            TXID, VAULT, REQUIRED,
+            opener=opener_for(b"334714\n"),
+            require_merkle_proof=False, require_raw_tx=False)
+        self.assertEqual(ev["confirmations"], 3)
+
     def test_fee_cap_judged_before_fetch(self):
         # A negative/huge fee cap must refuse before the
         # network is touched, not after live evidence arrives.

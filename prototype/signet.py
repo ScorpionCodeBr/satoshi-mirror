@@ -1102,6 +1102,37 @@ def _fetch_known_tx(url, txid, opener, advice):
         raise
 
 
+def _parse_tip_height(body):
+    """Canonical tip height from the plain-text tip endpoint.
+
+    The tip is the one plain-text number evidence derives
+    confirmations from, and it was converted with a bare
+    ``int(body)``: ``+335210``, ``0335210`` and ``335_210`` all
+    parsed silently (reproduced), so the transcript could spell
+    the height confirmations were derived from differently from
+    the height itself, and a body past Python's 4300-digit
+    conversion limit crashed ``int()`` itself, surfacing as a
+    generic fetch failure instead of a malformed tip. The body
+    must now be the one canonical decimal spelling (surrounding
+    ASCII whitespace tolerated, as the raw-hex leg tolerates
+    it), with the digit count bounded by ``MAX_TIP_HEIGHT``
+    before conversion; the value ceiling itself stays
+    ``_confirmed``'s judgement. Still fail-closed: no evidence
+    is derived from a refused spelling.
+    """
+    text = body.strip()
+    if not text or len(text) > len(str(MAX_TIP_HEIGHT)) \
+            or not text.isdigit() \
+            or (len(text) > 1 and text.startswith(b"0")):
+        raise SignetError(
+            "Signet API tip height is not a canonical decimal "
+            f"height of at most {len(str(MAX_TIP_HEIGHT))} "
+            "digits; refusing to derive confirmations from it "
+            "-- retry or check the other canonical base "
+            "(--signet-api)")
+    return int(text)
+
+
 def _fetch_tx_tip_raw(txid, opener, api_base, require_raw_tx):
     """(tx JSON, tip height, raw hex or None) from the Signet API.
 
@@ -1120,7 +1151,8 @@ def _fetch_tx_tip_raw(txid, opener, api_base, require_raw_tx):
                 "same signed transaction or check the other "
                 "canonical base (--signet-api)"),
             "tx payload")
-        tip_height = int(_fetch(f"{base}/blocks/tip/height", opener))
+        tip_height = _parse_tip_height(
+            _fetch(f"{base}/blocks/tip/height", opener))
         raw_hex = (_fetch_known_tx(
             f"{base}/tx/{txid.lower()}/hex", txid, opener,
             "the tx JSON answered but its raw hex did not -- "

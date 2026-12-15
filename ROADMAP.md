@@ -2704,6 +2704,25 @@
   the generic message. 1 new Python test (536 total),
   `simulate.py` exit 0. Next unchanged: broadcast +
   lock-chain, mint, burn, release for mSPY, then mAAPL.
+- Tip-height canonical-spelling gate DONE 2026-12-15 (Mirror
+  loop, auto-upload regime): premise check on the WP5 bottleneck
+  while the mSPY lock broadcast still waits on operator-machine
+  approval (re-attempted this round: the POST was not performed,
+  and `lock-chain` via blockstream.info again confirms the signed
+  lock txid is not on chain yet; width frozen, no new asset).
+  Every amount and id now has one spelling, but the plain-text
+  tip height confirmations are derived from was still converted
+  with a bare `int()`: `+335210`, `0335210` and `335_210` all
+  parsed silently, and a 5000-digit body crashed `int()` itself
+  past Python's conversion limit, surfacing as a generic fetch
+  failure instead of a malformed tip (all reproduced). The tip
+  body must now be the one canonical decimal spelling
+  (`_parse_tip_height`; surrounding whitespace tolerated, digit
+  count bounded by `MAX_TIP_HEIGHT` before conversion, the value
+  ceiling still `_confirmed`'s judgement), still fail-closed.
+  1 new Python test (537 total), `simulate.py` exit 0. Next
+  unchanged: broadcast + lock-chain, mint, burn, release for
+  mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
