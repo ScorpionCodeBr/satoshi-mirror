@@ -2686,6 +2686,24 @@
   test (535 total), `simulate.py` exit 0. Next unchanged:
   broadcast + lock-chain, mint, burn, release for mSPY, then
   mAAPL.
+- Later-lookup 404 naming DONE 2026-12-15 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  while the mSPY lock broadcast still waits on operator-machine
+  approval (card pending since 2026-12-14 23:49 -03;
+  `lock-chain` via blockstream.info again confirms the signed
+  lock txid is not on chain yet; width frozen, no new asset).
+  The unknown-tx naming covered only the first lookup of each
+  flow: a 404 on the raw-hex leg after the tx JSON answered,
+  on the status leg after the outspend answered, or on the
+  Merkle-proof leg after confirmation surfaced as the same
+  bare "HTTP Error 404" (all three reproduced) -- mid-
+  resolution, an inconsistent API view was indistinguishable
+  from a broken endpoint. Every tx-scoped lookup now goes
+  through `_fetch_known_tx` and names the state with advice
+  fitted to the leg, still fail-closed; tip/block 404s keep
+  the generic message. 1 new Python test (536 total),
+  `simulate.py` exit 0. Next unchanged: broadcast +
+  lock-chain, mint, burn, release for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

@@ -1026,7 +1026,12 @@ def fetch_merkle_proof_evidence(txid, expected_block_hash=None,
     base = api_base.rstrip("/")
     try:
         proof = _strict_json_loads(
-            _fetch(f"{base}/tx/{txid.lower()}/merkle-proof", opener),
+            _fetch_known_tx(
+                f"{base}/tx/{txid.lower()}/merkle-proof", txid,
+                opener,
+                "the confirmation cannot be proven on this API "
+                "yet, so nothing may settle on it; retry or "
+                "check the other canonical base (--signet-api)"),
             "merkle proof payload")
         if not isinstance(proof, dict) or \
                 not _is_int(proof.get("block_height")):
@@ -1077,9 +1082,13 @@ def _fetch_known_tx(url, txid, opener, advice):
     "HTTP Error 404" leaves the operator unable to tell those
     apart -- and guessing "endpoint broken, sign a replacement"
     is exactly the dangerous move. Still fail-closed: no
-    evidence is recorded either way. A 404 on any other path
-    (tip height, block header) keeps the generic message, so a
-    broken endpoint is never mislabelled as an unknown tx.
+    evidence is recorded either way. Every tx-scoped lookup goes
+    through here -- the tx JSON, its raw hex, the outspend and
+    status legs, the Merkle proof -- because a 404 on a later
+    leg (the JSON answered, the hex did not) is the same state
+    and must not fall back to the bare error. A 404 on any other
+    path (tip height, block header) keeps the generic message,
+    so a broken endpoint is never mislabelled as an unknown tx.
     """
     try:
         return _fetch(url, opener)
@@ -1112,8 +1121,13 @@ def _fetch_tx_tip_raw(txid, opener, api_base, require_raw_tx):
                 "canonical base (--signet-api)"),
             "tx payload")
         tip_height = int(_fetch(f"{base}/blocks/tip/height", opener))
-        raw_hex = (_fetch(f"{base}/tx/{txid.lower()}/hex", opener)
-                   .decode().strip() if require_raw_tx else None)
+        raw_hex = (_fetch_known_tx(
+            f"{base}/tx/{txid.lower()}/hex", txid, opener,
+            "the tx JSON answered but its raw hex did not -- "
+            "inconsistent API views; do not sign a replacement, "
+            "retry or check the other canonical base "
+            "(--signet-api)").decode().strip()
+            if require_raw_tx else None)
     except SignetError:
         raise
     except Exception as exc:  # network, HTTP, malformed JSON
@@ -1339,8 +1353,14 @@ def fetch_lock_unspent_evidence(lock_txid, vout_index,
             "so nothing may proceed on it; check the other "
             "canonical base (--signet-api)"),
             "outspend payload")
-        tx_status = _strict_json_loads(_fetch(
-            f"{base}/tx/{lock_txid.lower()}/status", opener),
+        tx_status = _strict_json_loads(_fetch_known_tx(
+            f"{base}/tx/{lock_txid.lower()}/status", lock_txid,
+            opener,
+            "the outspend lookup answered but the status lookup "
+            "did not -- inconsistent API views, so the booked "
+            "lock cannot be re-checked and nothing may proceed "
+            "on it; check the other canonical base "
+            "(--signet-api)"),
             "tx status payload")
     except SignetError:
         raise

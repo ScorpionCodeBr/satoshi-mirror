@@ -1265,6 +1265,61 @@ class TestRawLockBroadcast(unittest.TestCase):
         self.assertNotIn("does not know tx",
                          str(caught.exception))
 
+    def test_later_tx_lookups_404_name_the_state_too(self):
+        # The first lookup naming the state is not enough: each
+        # flow asks the API about the same tx again (raw hex
+        # after the tx JSON, status after the outspend, the
+        # Merkle proof after confirmation), and a 404 on those
+        # later legs surfaced as the same bare "HTTP Error 404"
+        # (reproduced) -- the operator mid-resolution could not
+        # tell an inconsistent API view from a broken endpoint.
+        # Every tx-scoped lookup now names the state, with
+        # advice that fits the leg, still fail-closed.
+        txid = "ab" * 32
+
+        def hex_404(request, timeout=None):
+            url = request.full_url
+            if url.endswith("/blocks/tip/height"):
+                return io.BytesIO(str(TIP).encode())
+            if url.endswith("/hex"):
+                raise urllib.error.HTTPError(
+                    url, 404, "Not Found", {},
+                    io.BytesIO(b"Transaction not found"))
+            return io.BytesIO(b"{}")
+
+        with self.assertRaises(S.SignetError) as caught:
+            S.fetch_lock_evidence(
+                txid, VAULT_TAPROOT, REQUIRED, opener=hex_404)
+        message = str(caught.exception)
+        self.assertIn("does not know tx " + txid, message)
+        self.assertIn("inconsistent API views", message)
+        self.assertIn("do not sign a replacement", message)
+
+        def status_404(request, timeout=None):
+            url = request.full_url
+            if "/outspend/" in url:
+                return io.BytesIO(
+                    json.dumps({"spent": False}).encode())
+            raise urllib.error.HTTPError(
+                url, 404, "Not Found", {},
+                io.BytesIO(b"Transaction not found"))
+
+        with self.assertRaises(S.SignetError) as caught:
+            S.fetch_lock_unspent_evidence(
+                txid, 0, opener=status_404)
+        message = str(caught.exception)
+        self.assertIn("does not know tx " + txid, message)
+        self.assertIn("cannot be re-checked", message)
+
+        with self.assertRaises(S.SignetError) as caught:
+            S.fetch_merkle_proof_evidence(
+                txid,
+                opener=self._http_error_opener(
+                    404, b"Transaction not found"))
+        message = str(caught.exception)
+        self.assertIn("does not know tx " + txid, message)
+        self.assertIn("cannot be proven", message)
+
     def _proposed(self):
         ledger = L.Ledger()
         vault = ledger.propose("mSPY", 1_000, 4_750_000, NOW,

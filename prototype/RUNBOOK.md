@@ -283,7 +283,10 @@ acceptance evidence.
    yet propagated to this API, or wrong txid) — that is not an
    endpoint failure and never a reason to sign a replacement:
    re-broadcast the same signed lock (step 4) or check the
-   other canonical base. Evidence
+   other canonical base. The same naming covers every later
+   lookup about the same tx (raw hex, status, Merkle proof),
+   so a 404 mid-confirmation reads as an inconsistent API
+   view to retry, never as a bare HTTP error. Evidence
    includes a Merkle inclusion proof folded locally to the block
    header and a raw-content binding (the raw transaction parsed
    locally, txid recomputed, every consumed JSON field matched
