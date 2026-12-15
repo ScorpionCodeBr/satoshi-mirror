@@ -1534,6 +1534,55 @@ class TestLockUnspentRecheck(unittest.TestCase):
             u.startswith("https://mempool.space/signet/api/tx/")
             for u in urls))
 
+    def test_blockstream_second_canonical_base_labelled(self):
+        # 2026-12-14: mempool.space was unreachable on WP5
+        # acceptance night; blockstream.info is the second
+        # canonical Esplora-shaped base. Evidence must name the
+        # channel that answered, and lookalikes still refuse
+        # before any network call.
+        urls = []
+
+        def opener(request, timeout=None):
+            urls.append(request.full_url)
+            if "/outspend/" in request.full_url:
+                return io.BytesIO(b'{"spent": false}')
+            return io.BytesIO(json.dumps(self.STATUS).encode())
+
+        ev = S.fetch_lock_unspent_evidence(
+            TXID, 1, opener=opener,
+            api_base="https://blockstream.info/signet/api")
+        self.assertEqual(ev["source"], "blockstream.info-signet")
+        self.assertTrue(all(
+            u.startswith("https://blockstream.info/signet/api/tx/")
+            for u in urls))
+        calls = []
+        for base in (
+                "http://blockstream.info/signet/api",
+                "https://blockstream.info/api",
+                "https://blockstream.info@attacker.example/signet/api",
+                "https://blockstream.info/signet/api?x=1",
+                "https://blockstream.info:8443/signet/api"):
+            with self.assertRaises(S.SignetError, msg=base):
+                S.fetch_lock_unspent_evidence(
+                    TXID, 1, opener=lambda *a, **k: calls.append(a),
+                    api_base=base)
+        self.assertEqual(calls, [])
+        # A source label naming no canonical channel refuses.
+        with self.assertRaises(S.SignetError):
+            S.verify_lock_unspent(
+                {"spent": False}, self.STATUS, TXID, 1,
+                source="attacker.example-signet")
+        # Broadcast evidence names its channel too.
+        raw = raw_lock()
+        txid = S.validate_raw_lock_tx(
+            raw, VAULT_TAPROOT, REQUIRED)["txid"]
+        ev = S.broadcast_lock_tx(
+            raw, VAULT_TAPROOT, REQUIRED,
+            opener=lambda *a, **k: io.BytesIO(txid.encode()),
+            api_base="https://blockstream.info/signet/api/")
+        self.assertEqual(ev["source"], "blockstream.info-signet")
+        self.assertTrue(ev["broadcast"])
+
     def test_redirected_response_refused_fetch_and_broadcast(self):
         # A redirect must not move evidence or a broadcast off the
         # pinned Signet endpoint (mainnet API, plain HTTP, other

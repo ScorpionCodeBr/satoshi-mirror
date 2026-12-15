@@ -6,24 +6,38 @@ never mainnet. Every command below is checked against the real
 CLIs by `tests/test_runbook.py`, so this file cannot silently
 drift from the tools it describes.
 
-**Status: pre-acceptance, coins landed.** The full sequence is
-built and tested offline. The Signet coins arrived 2026-12-14
-(block 335210): `mirror-user` and `mirror-hp` hold 37,895 sats
-each, and the section 2 keys are prepared outside the repo. The
-transaction-id table in section 6 is filled in during the
-acceptance run, not before. The remaining wait is the equity
-oracle leg: `oracle_fetch.py` refuses while Yahoo's close for
-Nasdaq's latest session is still null (uncorroborated), by
-design — re-run the fetch when Yahoo prints. The lock
-transaction is built and signed by `mirror-vault lock-sign`
-(section 3, step 3), because the shared local node is unsynced
-and knows no UTXOs.
+**Status: acceptance started, lock broadcast pending.** The full
+sequence is built and tested offline. The Signet coins arrived
+2026-12-14 (block 335210): `mirror-user` and `mirror-hp` hold
+37,895 sats each, and the section 2 keys are prepared outside the
+repo. On 2026-12-14 night Yahoo printed the session close
+(mSPY US$ 697.43, corroborated), the mSPY vault was proposed at
+US$ 9 (BTCUSD TWAP US$ 45,411.95, lock 35,673 sats), its refund
+pre-signed and recorded, and the lock transaction signed
+(txid `5400ac14252539af7c8bd05ac41d35cb99d1c49d11e360d8559fc493bd2b8f34`,
+vault `tb1p62vgy7vqyxc3xkefysuvw0qypgtqduu2v78v5nzjcv68rmv7c89sf76raw`).
+Broadcast is the pending step: mempool.space was unreachable from
+the operator machine that night, so a second canonical
+Esplora-shaped base was added (`--signet-api blockstream`, see
+section 1) and the broadcast waits on the operator machine's
+approval for that endpoint; the ledger's write-ahead
+`broadcast_attempt` names the same txid, and re-running
+`lock-broadcast` with the same signed lock resolves it — never
+sign a replacement. The transaction-id table in section 6 is
+filled in as each leg confirms. The lock transaction is built
+and signed by `mirror-vault lock-sign` (section 3, step 3),
+because the shared local node is unsynced and knows no UTXOs.
 
 ## 1. Prerequisites
 
 - Python 3.12+, Rust/cargo (versions verified in PHASE1_PLAN.md
-  section 9), network access to the public Signet API and to the
-  Nasdaq historical-quote API (oracle closes).
+  section 9), network access to a public Signet API and to the
+  Nasdaq historical-quote API (oracle closes). Chain evidence and
+  broadcasts use one canonical Esplora-shaped base per command:
+  `ledger.py` defaults to mempool.space; pass the global
+  `--signet-api blockstream` (before the subcommand) to use
+  blockstream.info instead — the evidence `source` records which
+  channel answered, and no other base is accepted.
 - Signet test coins: each US$ 10 demo mint locks 37,895 sats at
   the reference BTC price of US$ 47,500 (the exact lock depends on
   the BTC price passed to `propose`, section 3). The funded

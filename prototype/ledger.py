@@ -8573,7 +8573,16 @@ def _require_chain_checked_lock(ledger, vault_id, action):
     return vault, lock_ev
 
 
-def _fetch_lock_unspent_or_refuse(ledger, vault_id, action):
+def _signet_api_base(args):
+    return _signet.SIGNET_API_BASES[args.signet_api][0]
+
+
+def _signet_source(args):
+    return _signet.SIGNET_API_BASES[args.signet_api][1]
+
+
+def _fetch_lock_unspent_or_refuse(ledger, vault_id, action,
+                                  api_base=_signet.SIGNET_API_BASE):
     """Fresh lock-unspent evidence for an operator transition.
 
     Re-asks the chain at ``action`` time: lock-chain proved the
@@ -8588,7 +8597,8 @@ def _fetch_lock_unspent_or_refuse(ledger, vault_id, action):
     try:
         return _signet.fetch_lock_unspent_evidence(
             vault["lock_txid"], lock_ev["vout_index"],
-            expected_block_hash=lock_ev.get("block_hash"))
+            expected_block_hash=lock_ev.get("block_hash"),
+            api_base=api_base)
     except _signet.SignetError as exc:
         raise LedgerError(str(exc))
 
@@ -8681,6 +8691,13 @@ def _build_parser():
              "against the working directory)")
     parser.add_argument("--now", action=_OnceAction, type=_canonical_int, default=None,
                         help="override current Unix time (testing)")
+    parser.add_argument(
+        "--signet-api", action=_OnceAction,
+        choices=tuple(_signet.SIGNET_API_BASES), default="mempool",
+        help="canonical Signet API channel for chain evidence and "
+             "broadcasts (default mempool; blockstream is the second "
+             "canonical Esplora-shaped base -- one channel per "
+             "command, recorded as the evidence source)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("propose")
@@ -8969,11 +8986,13 @@ def _main(argv=None, args=None):
                         _cli_file_content(args, "tx_json"),
                         args.tip_height,
                         args.vault_address, vault["required_lock_sats"],
-                        expected_txid=args.txid)
+                        expected_txid=args.txid,
+                        source=_signet_source(args))
                 else:
                     evidence = _signet.fetch_lock_evidence(
                         args.txid, args.vault_address,
-                        vault["required_lock_sats"])
+                        vault["required_lock_sats"],
+                        api_base=_signet_api_base(args))
             except _signet.SignetError as exc:
                 raise _cli_signet_error(exc)
             out = ledger.lock_verified(args.vault_id, evidence, now)
@@ -9000,7 +9019,8 @@ def _main(argv=None, args=None):
                         "lock", checked["txid"], "lock-chain")
                     evidence = _signet.broadcast_lock_tx(
                         raw_hex, args.vault_address,
-                        vault["required_lock_sats"])
+                        vault["required_lock_sats"],
+                        api_base=_signet_api_base(args))
                     landed_broadcast = (
                         "lock", evidence["txid"], "lock-chain")
                     out = ledger.record_lock_broadcast(
@@ -9052,7 +9072,8 @@ def _main(argv=None, args=None):
 
                 args, "mldsa_pubkey_hex_file")
             lock_unspent = _fetch_lock_unspent_or_refuse(
-                ledger, args.vault_id, "mint")
+                ledger, args.vault_id, "mint",
+                api_base=_signet_api_base(args))
             out = ledger.mint(args.vault_id,
                               signed_attestation,
                               args.oracle_pubkey_hex, now,
@@ -9081,7 +9102,8 @@ def _main(argv=None, args=None):
             # spent since mint means the release can never
             # confirm, and a clean burn would erase the claim.
             lock_unspent = _fetch_lock_unspent_or_refuse(
-                ledger, args.vault_id, "burn")
+                ledger, args.vault_id, "burn",
+                api_base=_signet_api_base(args))
             out = ledger.burn(args.vault_id, args.user_pubkey_hex,
                               args.schnorr_signature_hex, mldsa_hex, now,
                               mldsa_pubkey_hex=mldsa_pubkey_hex,
@@ -9118,10 +9140,12 @@ def _main(argv=None, args=None):
                     evidence = _signet.verify_release_tx(
                         _cli_file_content(args, "tx_json"),
                         args.tip_height,
-                        *common, expected_txid=args.txid)
+                        *common, expected_txid=args.txid,
+                        source=_signet_source(args))
                 else:
                     evidence = _signet.fetch_release_evidence(
-                        args.txid, *common)
+                        args.txid, *common,
+                        api_base=_signet_api_base(args))
             except _signet.SignetError as exc:
                 raise _cli_signet_error(exc)
             out = ledger.release_verified(args.vault_id, evidence, now)
@@ -9162,7 +9186,8 @@ def _main(argv=None, args=None):
                         "release", checked["txid"], "release-chain")
                     evidence = _signet.broadcast_release_tx(
                         raw_hex, *common,
-                        schnorr_verifier=bip340_verify)
+                        schnorr_verifier=bip340_verify,
+                        api_base=_signet_api_base(args))
                     landed_broadcast = (
                         "release", evidence["txid"], "release-chain")
                     out = ledger.record_release_broadcast(
@@ -9223,7 +9248,8 @@ def _main(argv=None, args=None):
                         "refund", checked["txid"], "refund-chain")
                     evidence = _signet.broadcast_refund_tx(
                         raw_hex, *common, now,
-                        schnorr_verifier=bip340_verify)
+                        schnorr_verifier=bip340_verify,
+                        api_base=_signet_api_base(args))
                     landed_broadcast = (
                         "refund", evidence["txid"], "refund-chain")
                     out = ledger.record_refund_broadcast(
@@ -9258,10 +9284,12 @@ def _main(argv=None, args=None):
                     evidence = _signet.verify_refund_tx(
                         _cli_file_content(args, "tx_json"),
                         args.tip_height,
-                        *common, expected_txid=args.txid)
+                        *common, expected_txid=args.txid,
+                        source=_signet_source(args))
                 else:
                     evidence = _signet.fetch_refund_evidence(
-                        args.txid, *common)
+                        args.txid, *common,
+                        api_base=_signet_api_base(args))
             except _signet.SignetError as exc:
                 raise _cli_signet_error(exc)
             out = ledger.refund_verified(args.vault_id, evidence, now)
@@ -9295,10 +9323,12 @@ def _main(argv=None, args=None):
                     evidence = _signet.verify_seizure_tx(
                         _cli_file_content(args, "tx_json"),
                         args.tip_height,
-                        *common, expected_txid=args.txid)
+                        *common, expected_txid=args.txid,
+                        source=_signet_source(args))
                 else:
                     evidence = _signet.fetch_seizure_evidence(
-                        args.txid, *common)
+                        args.txid, *common,
+                        api_base=_signet_api_base(args))
             except _signet.SignetError as exc:
                 raise _cli_signet_error(exc)
             out = ledger.seizure_verified(args.vault_id, evidence, now)
@@ -9327,7 +9357,8 @@ def _main(argv=None, args=None):
                         "seizure", checked["txid"], "seizure-chain")
                     evidence = _signet.broadcast_seizure_tx(
                         raw_hex, *common,
-                        schnorr_verifier=bip340_verify)
+                        schnorr_verifier=bip340_verify,
+                        api_base=_signet_api_base(args))
                     landed_broadcast = (
                         "seizure", evidence["txid"], "seizure-chain")
                     out = ledger.record_seizure_broadcast(
@@ -9353,7 +9384,8 @@ def _main(argv=None, args=None):
             # a lock spent since mint is phantom collateral,
             # and liquidating against it understates the loss.
             lock_unspent = _fetch_lock_unspent_or_refuse(
-                ledger, args.vault_id, "liquidate")
+                ledger, args.vault_id, "liquidate",
+                api_base=_signet_api_base(args))
             out = ledger.liquidate(
                 args.vault_id, signed_btc_attestation,
                 signed_asset_attestation,

@@ -2604,6 +2604,29 @@
   close by design rather than attesting the older session
   -- re-run the fetch when Yahoo prints, then execute
   RUNBOOK.md section 3 for mSPY, then mAAPL.
+- WP5 acceptance started + second Signet API base DONE
+  2026-12-14 (Mirror loop, auto-upload regime): Yahoo printed
+  the 2026-12-14 close (mSPY US$ 697.43 corroborated,
+  confidence_bps=1), so the mSPY round trip began: oracle pinned,
+  US$ 9 proposed at BTCUSD TWAP US$ 45,411.95 (lock 35,673 sats,
+  vault `tb1p62vgy7vqyxc3xkefysuvw0qypgtqduu2v78v5nzjcv68rmv7c89sf76raw`),
+  refund pre-signed (7-day locktime) and recorded, lock signed
+  (txid `5400ac14252539af7c8bd05ac41d35cb99d1c49d11e360d8559fc493bd2b8f34`,
+  fee 1,530 sats, change 692). Premise finding: the single
+  canonical evidence/broadcast endpoint is a single point of
+  failure -- mempool.space timed out repeatedly from the operator
+  machine that night while blockstream.info answered the same
+  Esplora endpoints in the same shape. `signet.py` now has two
+  canonical bases (`SIGNET_API_BASES`), the operator picks one
+  per command (`ledger.py --signet-api {mempool,blockstream}`,
+  default mempool, never mixed within a command), evidence
+  `source` names the channel that answered, lookalike bases and
+  non-canonical source labels refuse before any network call.
+  Broadcast itself is pending operator-machine approval for the
+  blockstream.info endpoint; the ledger write-ahead attempt
+  names the signed lock txid and re-running `lock-broadcast`
+  with the same lock resolves it. Next: broadcast + lock-chain,
+  mint, burn, release for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

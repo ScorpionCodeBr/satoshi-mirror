@@ -6562,8 +6562,8 @@ class TestLocalInputsBeforeChainGate(unittest.TestCase):
         calls = []
 
         def fake_fetch(txid, vout_index,
-                       expected_block_hash=None):
-            calls.append(txid)
+                       expected_block_hash=None, api_base=None):
+            calls.append((txid, api_base))
             raise L._signet.SignetError("CHAIN FETCHED (stub)")
 
         original = L._signet.fetch_lock_unspent_evidence
@@ -6600,7 +6600,8 @@ class TestLocalInputsBeforeChainGate(unittest.TestCase):
                      "liquidate", vid, att, att, ORACLE_PUBKEY])
                 self.assertEqual(rc, 1)
                 self.assertIn("CHAIN FETCHED", err)
-                self.assertEqual(calls, [TXID])
+                self.assertEqual(
+                    calls, [(TXID, L._signet.SIGNET_API_BASE)])
         finally:
             L._signet.fetch_lock_unspent_evidence = original
 

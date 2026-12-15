@@ -160,9 +160,9 @@ path was the mainnet ``/api`` (the suffix sat in the query/fragment),
 ``http://`` downgraded the evidence channel to a MITM, userinfo
 (``https://mempool.space@attacker.example/signet/api``) and even
 ``file:///signet/api`` passed, and every answer was still recorded
-as ``source: mempool.space-signet`` (all reproduced). Phase 1 has
-exactly one API, so the base must now be that canonical HTTPS base
-(one trailing slash allowed) and nothing else; the default opener
+as ``source: mempool.space-signet`` (all reproduced). The base must
+now be a canonical HTTPS base (one trailing slash allowed) and
+nothing else; the default opener
 also refuses redirects, and a response whose final URL is not the
 requested Signet URL is refused, so a redirect cannot move a fetch
 or broadcast to mainnet, plain HTTP, or another host either.
@@ -174,6 +174,23 @@ import time
 import urllib.request
 
 SIGNET_API_BASE = "https://mempool.space/signet/api"
+# Two canonical Esplora-shaped Signet APIs (2026-12-14): mempool.space
+# was unreachable from the operator machine on WP5 acceptance night
+# (repeated 45-60s timeouts) while blockstream.info answered the same
+# endpoints (/tx, /tx/:txid/merkle-proof, /tx/:txid/outspend/:vout,
+# /block-height, /block/:hash/header, POST /tx) in the same shape.
+# One endpoint is a single point of failure for evidence and
+# broadcast; the operator picks the channel explicitly
+# (ledger.py --signet-api), every fetch/broadcast in one command uses
+# that one base (never mixed), and the evidence ``source`` names the
+# channel that actually answered. No other base is accepted: the
+# exactness gate above is unchanged, it now has two canonical values.
+SIGNET_API_BASES = {
+    "mempool": (SIGNET_API_BASE, "mempool.space-signet"),
+    "blockstream": ("https://blockstream.info/signet/api",
+                    "blockstream.info-signet"),
+}
+SIGNET_API_SOURCES = tuple(src for _base, src in SIGNET_API_BASES.values())
 # Response-size / total-time bounds for API reads. Evidence
 # answers are small (tip height, outspend, Merkle proof, header)
 # except a transaction JSON / raw hex, whose size follows the
@@ -296,6 +313,16 @@ def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _require_api_source(source):
+    """Evidence source must name a canonical Signet API channel."""
+    if source not in SIGNET_API_SOURCES:
+        raise SignetError(
+            f"evidence source {source!r} is not a canonical Signet "
+            f"API channel {SIGNET_API_SOURCES}; refusing to record "
+            "evidence under a channel that did not answer")
+    return source
+
+
 def _require_fee_cap(max_onchain_fee_sats, allow_none=False):
     """The caller's on-chain fee cap, judged before any fetch.
 
@@ -350,7 +377,8 @@ def _confirmed(tx, tip_height, min_confirmations, label):
 
 
 def verify_lock_tx(tx, tip_height, vault_address, required_sats,
-                   expected_txid=None, min_confirmations=1):
+                   expected_txid=None, min_confirmations=1,
+                   source="mempool.space-signet"):
     """Verify a mempool.space-shaped tx JSON as this vault's lock.
 
     Returns the evidence dict the ledger records. Raises SignetError
@@ -412,14 +440,15 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
         "block_height": block_height,
         "block_hash": status.get("block_hash"),
         "confirmations": confirmations,
-        "source": "mempool.space-signet",
+        "source": _require_api_source(source),
     }
 
 
 def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
                       vault_address, locked_sats, user_address,
                       expected_release_sats, max_onchain_fee_sats,
-                      expected_txid=None, min_confirmations=1):
+                      expected_txid=None, min_confirmations=1,
+                   source="mempool.space-signet"):
     """Verify a mempool.space-shaped tx JSON as this vault's release.
 
     ``expected_release_sats`` is the nominal release after the
@@ -529,14 +558,15 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
         "block_height": block_height,
         "block_hash": status.get("block_hash"),
         "confirmations": confirmations,
-        "source": "mempool.space-signet",
+        "source": _require_api_source(source),
     }
 
 
 def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
                      vault_address, locked_sats, user_address,
                      expected_locktime_unix, max_onchain_fee_sats,
-                     expected_txid=None, min_confirmations=1):
+                     expected_txid=None, min_confirmations=1,
+                   source="mempool.space-signet"):
     """Verify a mempool.space-shaped tx JSON as this vault's refund.
 
     The chain-side mirror of ``validate_raw_refund_tx``: exact
@@ -660,13 +690,14 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
         "block_height": block_height,
         "block_hash": status.get("block_hash"),
         "confirmations": confirmations,
-        "source": "mempool.space-signet",
+        "source": _require_api_source(source),
     }
 
 
 def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
                       vault_address, locked_sats, max_onchain_fee_sats,
-                      expected_txid=None, min_confirmations=1):
+                      expected_txid=None, min_confirmations=1,
+                   source="mempool.space-signet"):
     """Verify a mempool.space-shaped tx JSON as a seized-collateral
     disposition: the confirmed spend that moves a liquidated or
     defaulted vault's lock UTXO out of the 2-of-2 vault.
@@ -792,7 +823,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
         "block_height": block_height,
         "block_hash": status.get("block_hash"),
         "confirmations": confirmations,
-        "source": "mempool.space-signet",
+        "source": _require_api_source(source),
     }
 
 
@@ -1091,7 +1122,8 @@ def fetch_lock_evidence(txid, vault_address, required_sats,
         txid, opener, api_base, require_raw_tx)
     evidence = verify_lock_tx(tx, tip_height, vault_address,
                               required_sats, expected_txid=txid,
-                              min_confirmations=min_confirmations)
+                              min_confirmations=min_confirmations,
+                              source=_check_signet_api_base(api_base))
     _bind_fetched_tx(evidence, tx, raw_hex)
     if require_merkle_proof:
         _attach_merkle_proof(evidence, opener, api_base)
@@ -1120,7 +1152,8 @@ def fetch_release_evidence(txid, lock_txid, lock_vout_index,
         tx, tip_height, lock_txid, lock_vout_index, vault_address,
         locked_sats, user_address, expected_release_sats,
         max_onchain_fee_sats, expected_txid=txid,
-        min_confirmations=min_confirmations)
+        min_confirmations=min_confirmations,
+        source=_check_signet_api_base(api_base))
     _bind_fetched_tx(evidence, tx, raw_hex)
     if require_merkle_proof:
         _attach_merkle_proof(evidence, opener, api_base)
@@ -1149,7 +1182,8 @@ def fetch_refund_evidence(txid, lock_txid, lock_vout_index,
         tx, tip_height, lock_txid, lock_vout_index, vault_address,
         locked_sats, user_address, expected_locktime_unix,
         max_onchain_fee_sats, expected_txid=txid,
-        min_confirmations=min_confirmations)
+        min_confirmations=min_confirmations,
+        source=_check_signet_api_base(api_base))
     _bind_fetched_tx(evidence, tx, raw_hex)
     if require_merkle_proof:
         _attach_merkle_proof(evidence, opener, api_base)
@@ -1175,7 +1209,8 @@ def fetch_seizure_evidence(txid, lock_txid, lock_vout_index,
     evidence = verify_seizure_tx(
         tx, tip_height, lock_txid, lock_vout_index, vault_address,
         locked_sats, max_onchain_fee_sats, expected_txid=txid,
-        min_confirmations=min_confirmations)
+        min_confirmations=min_confirmations,
+        source=_check_signet_api_base(api_base))
     _bind_fetched_tx(evidence, tx, raw_hex)
     if require_merkle_proof:
         _attach_merkle_proof(evidence, opener, api_base)
@@ -1183,7 +1218,8 @@ def fetch_seizure_evidence(txid, lock_txid, lock_vout_index,
 
 
 def verify_lock_unspent(outspend, tx_status, lock_txid, vout_index,
-                        expected_block_hash=None):
+                        expected_block_hash=None,
+                        source="mempool.space-signet"):
     """Verify the lock UTXO still exists and is still unspent.
 
     ``lock-chain`` proves the lock UTXO was confirmed at booking
@@ -1244,7 +1280,7 @@ def verify_lock_unspent(outspend, tx_status, lock_txid, vout_index,
         "confirmed": True,
         "block_height": block_height,
         "block_hash": block_hash.lower(),
-        "source": "mempool.space-signet",
+        "source": _require_api_source(source),
     }
 
 
@@ -1277,7 +1313,8 @@ def fetch_lock_unspent_evidence(lock_txid, vout_index,
         raise SignetError(f"Signet API fetch failed: {exc}") from exc
     return verify_lock_unspent(
         outspend, tx_status, lock_txid, vout_index,
-        expected_block_hash=expected_block_hash)
+        expected_block_hash=expected_block_hash,
+        source=_check_signet_api_base(api_base))
 
 
 # ------------------------------------------------- raw release broadcast
@@ -2163,20 +2200,25 @@ def broadcast_seizure_tx(raw_hex, lock_txid, lock_vout_index,
 
 
 def _check_signet_api_base(api_base):
-    """Only the canonical Phase 1 Signet API base, exactly.
+    """Only a canonical Phase 1 Signet API base, exactly.
 
     A suffix check is not a destination check: query/fragment
     suffixes leave the request path on the mainnet ``/api``,
-    ``http://`` is a MITM channel for evidence, userinfo hides
-    the real host, and another host's answers would still be
-    recorded as ``source: mempool.space-signet``. One trailing
-    slash is the only tolerated spelling difference.
+    ``http://`` is a MITM channel for evidence, and userinfo hides
+    the real host. Phase 1 has two canonical bases
+    (``SIGNET_API_BASES``); one trailing slash is the only
+    tolerated spelling difference. Returns the evidence ``source``
+    label for the base, so recorded evidence names the channel
+    that actually answered.
     """
-    if api_base not in (SIGNET_API_BASE, SIGNET_API_BASE + "/"):
-        raise SignetError(
-            f"API base {api_base!r} is not the Signet API base "
-            f"{SIGNET_API_BASE!r}; this prototype never fetches "
-            "from or broadcasts to any other endpoint")
+    for base, source in SIGNET_API_BASES.values():
+        if api_base in (base, base + "/"):
+            return source
+    raise SignetError(
+        f"API base {api_base!r} is not a canonical Signet API "
+        f"base {[b for b, _s in SIGNET_API_BASES.values()]!r}; "
+        "this prototype never fetches from or broadcasts to any "
+        "other endpoint")
 
 
 def _post_broadcast(evidence, raw_hex, opener, api_base):
@@ -2205,7 +2247,7 @@ def _post_broadcast(evidence, raw_hex, opener, api_base):
             f"{evidence['txid']}; outcome unknown — check that txid "
             "before retrying", evidence["txid"])
     evidence["broadcast"] = True
-    evidence["source"] = "mempool.space-signet"
+    evidence["source"] = _check_signet_api_base(api_base)
     return evidence
 
 
