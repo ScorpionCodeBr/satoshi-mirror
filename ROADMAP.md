@@ -2518,6 +2518,25 @@
   branch re-judges as the second judge. 2 new Python tests
   (524 total), ``simulate.py`` exit 0. WP5 still blocked
   only on faucet coins.
+- Digest-CLI asset-spelling gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). The signed vault
+  id now has one spelling in the Schnorr signer, but the
+  other text field entering a signed message -- the asset
+  in the ML-DSA mint digest -- had no gate in the digest
+  CLI the runbook signs from: ``mint-digest <id> mspy ...``
+  printed a digest silently (reproduced), as did ``MSPY``
+  and later-phase ``mPETR4``, so the post-quantum half
+  could be signed over a message the ledger, rebuilding
+  from the vault's stored ``mSPY``, must refuse -- while
+  ``mirror-vault`` already refuses every non-Phase-1
+  spelling for the Schnorr half. The digest CLI now speaks
+  Phase 1 only (``mSPY``/``mAAPL``, same refusal wording);
+  the library encoding stays general, as ``pqc.rs`` is.
+  2 new Python tests (526 total), ``simulate.py`` exit 0.
+  WP5 faucet gate resolved 2026-12-14 (Babylon drip;
+  distribution to the Mirror wallets scheduled the same
+  evening), so the Signet mint/burn round trip is next.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

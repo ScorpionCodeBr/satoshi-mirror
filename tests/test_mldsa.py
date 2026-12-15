@@ -358,6 +358,31 @@ class TestDigestCliCanonicalIntGate(unittest.TestCase):
             self.assertEqual(out, "", bad)
             self.assertIn("canonical decimal integer", err, bad)
 
+    def test_non_phase1_asset_spellings_print_no_digest(self):
+        # The asset is signed text: mspy/MSPY/mAapl would digest
+        # a different message than the ledger rebuilds from the
+        # vault's stored asset, and a later-phase asset (mPETR4)
+        # names no Phase 1 vault at all. mirror-vault already
+        # refuses all of these for the Schnorr half.
+        terms = ["1000", "18000", "4750000", "37895", "1766000000"]
+        for asset in ("mspy", "MSPY", "mAapl", "mPETR4", " mSPY",
+                      "mSPY ", ""):
+            rc, out, err = self._run(
+                ["mint-digest", VAULT_ID, asset] + terms)
+            self.assertEqual(rc, 2, asset)
+            self.assertEqual(out, "", asset)
+            self.assertIn("Phase 1 assets are mSPY/mAAPL", err, asset)
+
+    def test_maapl_digest_unchanged(self):
+        rc, out, _ = self._run(
+            ["mint-digest", VAULT_ID, "mAAPL", "1000", "18000",
+             "4750000", "37895", "1766000000"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            out.strip(),
+            mldsa.mint_digest(VAULT_ID, "mAAPL", 1_000, 18_000,
+                              4_750_000, 37_895, 1_766_000_000).hex())
+
     def test_canonical_values_unchanged(self):
         rc, out, _ = self._run(
             ["burn-digest", VAULT_ID, str(RELEASE_SATS)])

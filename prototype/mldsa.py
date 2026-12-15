@@ -419,6 +419,20 @@ def main(argv=None):
                 args[1], _canonical_cli_int(args[2])).hex())
             return 0
         if len(args) == 8 and args[0] == "mint-digest":
+            # The asset enters the digest as text, exactly as it
+            # enters the Schnorr message mirror-vault signs, and
+            # that binary refuses anything but the Phase 1 pair.
+            # This CLI accepted any spelling -- ``mspy`` printed a
+            # digest silently (reproduced 2026-12-14) -- so the
+            # ML-DSA half could be signed over a message the
+            # ledger, rebuilding from the vault's stored ``mSPY``,
+            # must refuse: a valid signature indistinguishable in
+            # the transcript from the real authorisation. The
+            # library encoding stays general (pqc.rs is); the
+            # operator CLI speaks Phase 1 only.
+            if args[2] not in ("mSPY", "mAAPL"):
+                raise ValueError(
+                    f"Phase 1 assets are mSPY/mAAPL, got {args[2]}")
             print(mint_digest(
                 args[1], args[2],
                 *[_canonical_cli_int(arg) for arg in args[3:]]).hex())
