@@ -2910,6 +2910,31 @@
   1 new Python test (558 total), `simulate.py` exit 0. Next
   unchanged: broadcast + lock-chain, mint, burn, release for
   mSPY, then mAAPL.
+- WP5 round trips CLOSED on Signet DONE 2026-12-15 (Mirror
+  loop, auto-upload regime): the operator-machine approval
+  cleared and both prepared locks broadcast via
+  blockstream.info, confirming in block 335285 (mSPY
+  5400ac14..., 35,673 sats; mAAPL f357cea7..., 35,408 sats;
+  US$ 9 each at the 180% Class A target). Mint and burn ran
+  the full hybrid authorisation (Schnorr + ML-DSA-65
+  verified, lock-unspent re-checked on chain at both
+  transitions) against live attestations (official closes
+  mSPY US$ 697.43 / mAAPL US$ 332.67; fresh BTCUSD TWAP
+  US$ 45,198.90 / US$ 45,178.30 at mint), and both releases
+  confirmed in block 335286 (mSPY 49163633..., paid 34,647
+  sats; mAAPL 5d85eabc..., paid 34,383 sats; release =
+  lock minus 10 bps redeem fee minus 990-sat on-chain fee,
+  exact). Both vaults RELEASED, every `status` audit list
+  empty except `thin_mint_vaults`: BTC drift between propose
+  and mint put mint-time CR at 179.11% / 177.78%, below the
+  180% target and above the 150% liquidation line — recorded
+  honestly, not topped up (Phase 1 has no top-up). RUNBOOK
+  status + section 6 evidence table filled. 558 Python tests
+  pass, `simulate.py` exit 0. Phase 1 WP5 is complete; next
+  Phase 1 remainder is the emergency-pause trigger decision
+  (owner's) and the L1 backing-gap research, then Phase 2
+  (threshold oracle + Mirror Chain testnet) behind the
+  owner's rollup choice.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

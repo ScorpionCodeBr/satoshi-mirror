@@ -6,27 +6,28 @@ never mainnet. Every command below is checked against the real
 CLIs by `tests/test_runbook.py`, so this file cannot silently
 drift from the tools it describes.
 
-**Status: acceptance started, lock broadcast pending.** The full
-sequence is built and tested offline. The Signet coins arrived
-2026-12-14 (block 335210): `mirror-user` and `mirror-hp` hold
-37,895 sats each, and the section 2 keys are prepared outside the
-repo. On 2026-12-14 night Yahoo printed the session close
-(mSPY US$ 697.43, corroborated), the mSPY vault was proposed at
-US$ 9 (BTCUSD TWAP US$ 45,411.95, lock 35,673 sats), its refund
-pre-signed and recorded, and the lock transaction signed
-(txid `5400ac14252539af7c8bd05ac41d35cb99d1c49d11e360d8559fc493bd2b8f34`,
-vault `tb1p62vgy7vqyxc3xkefysuvw0qypgtqduu2v78v5nzjcv68rmv7c89sf76raw`).
-Broadcast is the pending step: mempool.space was unreachable from
-the operator machine that night, so a second canonical
-Esplora-shaped base was added (`--signet-api blockstream`, see
-section 1) and the broadcast waits on the operator machine's
-approval for that endpoint; the ledger's write-ahead
-`broadcast_attempt` names the same txid, and re-running
-`lock-broadcast` with the same signed lock resolves it — never
-sign a replacement. The transaction-id table in section 6 is
-filled in as each leg confirms. The lock transaction is built
-and signed by `mirror-vault lock-sign` (section 3, step 3),
-because the shared local node is unsynced and knows no UTXOs.
+**Status: WP5 acceptance DONE 2026-12-15 — both round trips
+closed on Signet.** The Signet coins arrived 2026-12-14 (block
+335210): `mirror-user` and `mirror-hp` held 37,895 sats each.
+Each leg minted US$ 9 at the 180% Class A target (the US$ 10
+demo lock no longer fit either balance at the live BTC price),
+with a pre-signed timelocked refund recorded before broadcast.
+Both locks confirmed in block 335285 and both releases in
+block 335286 (section 6): mSPY locked 35,673 sats and paid
+34,647 sats back (release 35,637 after the 10 bps redeem fee,
+minus the 990-sat on-chain fee); mAAPL locked 35,408 sats and
+paid 34,383 sats (release 35,373, same fees). Mint/burn ran
+the full hybrid authorisation (Schnorr + ML-DSA-65 verified)
+against live oracle attestations (official closes mSPY
+US$ 697.43 / mAAPL US$ 332.67, fresh BTCUSD TWAP at mint).
+Honest limit: BTC drifted between propose and mint, so the
+mint-time collateral ratios were 179.11% (mSPY) and 177.78%
+(mAAPL) — below the 180% target, above the 150% liquidation
+line, flagged `thin_mint_vaults` in `status`; every other
+audit list was empty and both vaults closed RELEASED. The
+lock transaction is built and signed by `mirror-vault
+lock-sign` (section 3, step 3), because the shared local node
+is unsynced and knows no UTXOs.
 
 ## 1. Prerequisites
 
@@ -537,8 +538,8 @@ here touches a chain.
 
 | Asset | Vault address | Lock txid | Locked (expected/actual) | Release txid | Paid (expected/actual) |
 |---|---|---|---|---|---|
-| mSPY | TBD | TBD | TBD | TBD | TBD |
-| mAAPL | TBD | TBD | TBD | TBD | TBD |
+| mSPY | `tb1p62vgy7vqyxc3xkefysuvw0qypgtqduu2v78v5nzjcv68rmv7c89sf76raw` | `5400ac14252539af7c8bd05ac41d35cb99d1c49d11e360d8559fc493bd2b8f34` (block 335285) | 35,673 / 35,673 | `491636331450898a9e77b46e064f5947b6caa2a1130bbd5ec7095b4178d34f15` (block 335286) | 34,647 / 34,647 |
+| mAAPL | `tb1p4d0fjmspl3tmafnatk2s9zd4ejyschvpl42n6f2g0zkrjrxlfj6sve0al4` | `f357cea72e4900cfbbe407654aca86afc0a111d8ed1048985fc820111a263fff` (block 335285) | 35,408 / 35,408 | `5d85eabcdf2254d1658fe370dbd8c90e25c095e9a1c5b4bceb2c3ce28c3b8044` (block 335286) | 34,383 / 34,383 |
 
 ## 7. Phase 2 handover
 
