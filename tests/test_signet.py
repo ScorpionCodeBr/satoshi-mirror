@@ -2246,6 +2246,80 @@ class TestJsonWholePayloadJudged(unittest.TestCase):
             with self.assertRaises(S.SignetError):
                 S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
 
+    def test_lock_prevouts_and_sibling_outputs_judged(self):
+        # The vault output was judged, but the change output
+        # and every input prevout were not: inputs holding
+        # 1 satoshi beside 100,000 sats of outputs, a prevout
+        # above MAX_MONEY, an OP_RETURN script beside the
+        # change address, and a mainnet change label all
+        # verified cleanly (reproduced 2026-12-15).
+        impossible = lock_tx()
+        impossible.update(fee=1_530)
+        impossible["vin"] = [{
+            "txid": "cd" * 32, "vout": 0, "is_coinbase": False,
+            "prevout": {"scriptpubkey_address": OTHER,
+                        "scriptpubkey_type": "v0_p2wpkh",
+                        "value": 1}}]
+        absurd_prevout = lock_tx()
+        absurd_prevout["vin"] = [{
+            "txid": "cd" * 32, "vout": 0, "is_coinbase": False,
+            "prevout": {"scriptpubkey_address": OTHER,
+                        "scriptpubkey_type": "v1_p2tr",
+                        "scriptpubkey": "6a04deadbeef",
+                        "value": 10**30}}]
+        sibling_script = lock_tx()
+        sibling_script["vout"][0]["scriptpubkey"] = "6a04deadbeef"
+        sibling_script["vout"][0]["scriptpubkey_type"] = "v1_p2tr"
+        sibling_mainnet = lock_tx()
+        sibling_mainnet["vout"][0]["scriptpubkey_address"] = \
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        fee_lie = lock_tx()
+        fee_lie.update(fee=0)
+        fee_lie["vin"] = [{
+            "txid": "cd" * 32, "vout": 0, "is_coinbase": False,
+            "prevout": {"scriptpubkey_address": OTHER,
+                        "scriptpubkey_type": "v0_p2wpkh",
+                        "value": 101_530}}]
+        for tx in (impossible, absurd_prevout, sibling_script,
+                   sibling_mainnet, fee_lie):
+            with self.assertRaises(S.SignetError):
+                S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        # The honest full payload closes: 101,530 in =
+        # 100,000 out + 1,530 fee, scripts naming addresses.
+        honest = lock_tx()
+        honest.update(version=2, locktime=0, fee=1_530,
+                      size=153, weight=612)
+        honest["vin"] = [{
+            "txid": "cd" * 32, "vout": 0,
+            "sequence": 0xFFFFFFFF, "is_coinbase": False,
+            "prevout": {
+                "scriptpubkey_address": OTHER,
+                "scriptpubkey_type": "v0_p2wpkh",
+                "scriptpubkey":
+                    S.script_pubkey_for_address(OTHER).hex(),
+                "value": 101_530}}]
+        honest["vout"][0]["scriptpubkey"] = \
+            S.script_pubkey_for_address(OTHER).hex()
+        honest["vout"][1]["scriptpubkey"] = \
+            S.script_pubkey_for_address(VAULT).hex()
+        self.assertEqual(
+            S.verify_lock_tx(honest, TIP, VAULT, REQUIRED)
+            ["locked_sats"], REQUIRED)
+        # A legacy Signet change address stays legal: the
+        # funding wallet's shape is its own choice.
+        legacy = lock_tx()
+        legacy["vout"][0] = {
+            "scriptpubkey_address":
+                S._base58check_encode(b"\x6f" + b"\x22" * 20),
+            "scriptpubkey_type": "p2pkh",
+            "scriptpubkey":
+                (b"\x76\xa9\x14" + b"\x22" * 20
+                 + b"\x88\xac").hex(),
+            "value": 62_105}
+        self.assertEqual(
+            S.verify_lock_tx(legacy, TIP, VAULT, REQUIRED)
+            ["locked_sats"], REQUIRED)
+
     def test_release_refuses_refund_shape_and_fee_lie(self):
         timelocked = release_tx()
         timelocked["locktime"] = NOW + 7 * 86_400

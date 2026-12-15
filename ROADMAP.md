@@ -2844,6 +2844,29 @@
   7 new Python tests (555 total), `simulate.py` exit 0. Next
   unchanged: broadcast + lock-chain, mint, burn, release for
   mSPY, then mAAPL.
+- Lock prevouts + sibling outputs judged DONE 2026-12-15
+  (Mirror loop, auto-upload regime): premise check on the WP5
+  bottleneck while the mSPY lock broadcast still waits on
+  operator-machine approval (re-attempted this round: HTTP 403
+  policy_denied, action not performed, and `lock-chain` via
+  blockstream.info confirms the signed lock is still not on
+  chain; width frozen, no new asset). The whole-payload round
+  judged sibling output values and input outpoints, but not
+  the prevout each input spends or the sibling outputs'
+  address/script claims: inputs holding 1 satoshi beside
+  100,000 sats of outputs with a 1,530-sat fee field, a
+  prevout above MAX_MONEY carrying an OP_RETURN script beside
+  a P2WPKH address, a change output with that same script
+  mismatch, and a mainnet change label all verified cleanly
+  (all reproduced). A present prevout is now judged like any
+  output (value in 1..MAX_MONEY, address/script/type in
+  agreement, legacy Signet change still legal), every lock
+  output's present fields must agree, and when every input
+  carries a prevout the amounts must close: inputs within
+  MAX_MONEY, at least the outputs, and a present `fee` equal
+  to inputs minus outputs. 1 new Python test (556 total),
+  `simulate.py` exit 0. Next unchanged: broadcast +
+  lock-chain, mint, burn, release for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

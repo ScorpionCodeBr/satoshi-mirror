@@ -464,6 +464,94 @@ def _require_output_script(vout, address, label):
             f"for address {address}")
 
 
+def _legacy_signet_address_type(address):
+    """p2pkh/p2sh for a checksum-valid Signet base58 address."""
+    alphabet = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+                "abcdefghijkmnopqrstuvwxyz")
+    if not isinstance(address, str) or not address or \
+            any(c not in alphabet for c in address):
+        return None
+    number = 0
+    for char in address:
+        number = number * 58 + alphabet.index(char)
+    body = number.to_bytes((number.bit_length() + 7) // 8, "big") \
+        if number else b""
+    checked = b"\x00" * (len(address) - len(address.lstrip("1"))) + body
+    if len(checked) != 25:
+        return None
+    payload, checksum = checked[:21], checked[21:]
+    if hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4] \
+            != checksum:
+        return None
+    return {0x6F: "p2pkh", 0xC4: "p2sh"}.get(payload[0])
+
+
+def _require_payload_output_fields(vout, label):
+    """Address/script/type claims on one JSON output must agree.
+
+    The vault output was judged this way, but a lock's change
+    output and every input ``prevout`` were not: until
+    2026-12-15 a change output labelled with a mainnet address,
+    or carrying an OP_RETURN script beside a P2WPKH address and
+    a ``v1_p2tr`` type, verified cleanly (all reproduced) -- a
+    payload describing no single Signet transaction. Present
+    fields must now agree with each other; a legacy Signet
+    change address stays legal (the funding wallet's shape is
+    its own choice), and absent fields stay absent (saved
+    fixtures), exactly as in ``verify_raw_tx_matches``.
+    """
+    address = vout.get("scriptpubkey_address")
+    script_hex = vout.get("scriptpubkey")
+    script_type = vout.get("scriptpubkey_type")
+    if script_type is not None and not isinstance(script_type, str):
+        raise SignetError(
+            f"{label} script type is {script_type!r}, not a string")
+    if script_hex is not None:
+        if not isinstance(script_hex, str) or not script_hex or \
+                len(script_hex) % 2 or any(
+                    c not in "0123456789abcdefABCDEF"
+                    for c in script_hex):
+            raise SignetError(
+                f"{label} scriptpubkey is {script_hex!r}, "
+                "not nonempty hex")
+        derived_type, derived_address = _script_type_and_address(
+            bytes.fromhex(script_hex))
+        if script_type is not None and (
+                (derived_type is not None
+                 and script_type != derived_type)
+                or (derived_type is None
+                    and script_type != "unknown")):
+            raise SignetError(
+                f"{label} script type {script_type!r} does not "
+                f"match its scriptpubkey ({derived_type or 'unknown'})")
+        if address is not None and address != derived_address:
+            raise SignetError(
+                f"{label} address {address!r} does not match "
+                f"its scriptpubkey ("
+                f"{derived_address or 'no derivable address'})")
+        return
+    if address is None:
+        return
+    if isinstance(address, str) and address.startswith("tb1"):
+        version, program = decode_signet_address(address)
+        derived_type = _script_type_for(version, program)
+        if script_type is not None and derived_type is not None \
+                and script_type != derived_type:
+            raise SignetError(
+                f"{label} script type {script_type!r} does not "
+                f"match address {address} ({derived_type})")
+        return
+    legacy_type = _legacy_signet_address_type(address)
+    if legacy_type is None:
+        raise SignetError(
+            f"{label} address {address!r} is not a valid Signet "
+            "address; this prototype never touches mainnet")
+    if script_type is not None and script_type != legacy_type:
+        raise SignetError(
+            f"{label} script type {script_type!r} does not "
+            f"match address {address} ({legacy_type})")
+
+
 def _require_spend_vin(vin, label, lock_txid, lock_vout_index,
                        vault_address, locked_sats):
     """The single vault-spend input, judged in raw-tx types.
@@ -562,14 +650,16 @@ def _require_tx_fee(tx, label, miner_fee_sats):
     paid and cap it, but never compared it with the payload's
     own ``fee`` field: a saved payload could claim ``fee: 0``
     beside amounts burning the whole cap to miners and book
-    cleanly (reproduced 2026-12-15). Two spellings of one
-    number must agree, or the payload is not one transaction.
+    cleanly (reproduced 2026-12-15). The lock verifier derives
+    it from prevouts minus outputs the same way. Two spellings
+    of one number must agree, or the payload is not one
+    transaction.
     """
     fee = tx.get("fee")
     if fee is not None and fee != miner_fee_sats:
         raise SignetError(
-            f"{label} fee field claims {fee} sats, but the "
-            f"lock minus paid amounts leave {miner_fee_sats} "
+            f"{label} fee field claims {fee} sats, but its "
+            f"input and output amounts leave {miner_fee_sats} "
             "sats to miners; refusing a payload that does "
             "not agree with itself")
 
@@ -676,10 +766,12 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
     # MAX_MONEY (zero-value/OP_RETURN outputs have no place in
     # a funding tx, as validate_raw_lock_tx already holds).
     vins = tx.get("vin")
+    total_in = None
     if vins is not None:
         if not isinstance(vins, list) or not vins:
             raise SignetError("lock payload has no vin list")
         seen_prevouts = set()
+        prevout_values = []
         for vin in vins:
             vin = vin if isinstance(vin, dict) else {}
             if vin.get("is_coinbase") is True or \
@@ -710,6 +802,32 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
                     "lock spends the same prevout twice; the "
                     "tx is invalid and would never confirm")
             seen_prevouts.add(prevout)
+            # The prevout each input spends is part of the
+            # payload Esplora sends, and it was read by nobody:
+            # a lock whose inputs held 1 satoshi beside 100,000
+            # sats of outputs and a 1,530-sat fee field verified
+            # cleanly (reproduced 2026-12-15), as did a prevout
+            # above MAX_MONEY with an OP_RETURN script beside a
+            # P2WPKH address. A present prevout is judged like
+            # any output; when every input carries one, the
+            # amounts must close (inputs = outputs + fee).
+            prevout_txo = vin.get("prevout")
+            if prevout_txo is not None:
+                if not isinstance(prevout_txo, dict):
+                    raise SignetError(
+                        "lock input prevout is not an object")
+                prevout_value = prevout_txo.get("value")
+                if not _is_int(prevout_value) or \
+                        not 0 < prevout_value <= MAX_MONEY_SATS:
+                    raise SignetError(
+                        f"lock input prevout holds "
+                        f"{prevout_value!r} sats, outside "
+                        f"1..MAX_MONEY ({MAX_MONEY_SATS} sats)")
+                _require_payload_output_fields(
+                    prevout_txo, "lock input prevout")
+                prevout_values.append(prevout_value)
+        if len(prevout_values) == len(vins):
+            total_in = sum(prevout_values)
 
     vouts = tx.get("vout")
     if not isinstance(vouts, list) or not vouts:
@@ -725,12 +843,25 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
                 f"outside 1..MAX_MONEY ({MAX_MONEY_SATS} "
                 "sats); refusing (zero-value/OP_RETURN "
                 "outputs have no place in a funding tx)")
+        _require_payload_output_fields(out, "lock output")
         total_out += out_value
     if total_out > MAX_MONEY_SATS:
         raise SignetError(
             f"lock outputs sum to {total_out} sats, above "
             f"Bitcoin's MAX_MONEY ({MAX_MONEY_SATS} sats); "
             "no such transaction exists to book")
+    if total_in is not None:
+        if total_in > MAX_MONEY_SATS:
+            raise SignetError(
+                f"lock inputs sum to {total_in} sats, above "
+                f"Bitcoin's MAX_MONEY ({MAX_MONEY_SATS} sats); "
+                "no such transaction exists to book")
+        if total_in < total_out:
+            raise SignetError(
+                f"lock inputs hold {total_in} sats but its "
+                f"outputs pay {total_out} sats; the payload "
+                "creates money and describes no transaction")
+        _require_tx_fee(tx, "lock", total_in - total_out)
     paying = [(i, v) for i, v in enumerate(vouts)
               if isinstance(v, dict)
               and v.get("scriptpubkey_address") == vault_address]
