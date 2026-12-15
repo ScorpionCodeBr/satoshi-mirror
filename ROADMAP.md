@@ -2537,6 +2537,25 @@
   WP5 faucet gate resolved 2026-12-14 (Babylon drip;
   distribution to the Mirror wallets scheduled the same
   evening), so the Signet mint/burn round trip is next.
+- Rust argv-values-before-stdin gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Mode/arity,
+  integer spelling and the vault id were judged before the
+  secret channel, but every other ``mirror-vault`` argv
+  value was judged only inside its branch, after stdin had
+  been read: a mistyped asset (``mint-sign <id> mspy ...``),
+  a mainnet vault/user/residual/fixed-output address, a
+  garbage txid, a zero/dust lock and a past refund locktime
+  all blocked on stdin and consumed a piped secret before
+  refusing (all reproduced). Every argv value decidable
+  without the secret is now judged first
+  (``require_argv_values``, same refusal wording; branches
+  re-judge as second judge), so a refused invocation never
+  touches the secret channel. 2 new Python tests (528
+  total), ``simulate.py`` exit 0. WP5 faucet gate resolved
+  2026-12-14 (Babylon drip; distribution to the Mirror
+  wallets scheduled the same evening), so the Signet
+  mint/burn round trip is next.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

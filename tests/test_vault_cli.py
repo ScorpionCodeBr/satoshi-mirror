@@ -512,6 +512,69 @@ class TestMirrorVaultCli(unittest.TestCase):
         self.assertEqual(proc.stdout.read(), "")
         self.assertIn("lowercase hex", proc.stderr.read())
 
+    def test_refused_argv_values_never_read_stdin(self):
+        # Mode/arity, integer spelling and the vault id were
+        # judged before stdin, but every other argv value was
+        # judged only inside the branches, after the secret
+        # channel had been read: a mistyped asset, a mainnet
+        # address, a garbage txid, a zero/dust lock and a past
+        # refund locktime all blocked on stdin and consumed a
+        # piped secret before refusing (all reproduced
+        # 2026-12-14). With the pipe held open, each must now
+        # refuse at once, by the branch's own wording.
+        cases = (
+            (["mint-sign", "ab" * 32, "mspy", "1000",
+              str(LOCKED_SATS)], "Phase 1 assets"),
+            (["burn-sign", "ab" * 32, "mPETR4", "1000",
+              str(LOCKED_SATS)], "Phase 1 assets"),
+            (["lock-sign", "nothex", "0", "102000", VAULT_P2TR,
+              str(LOCKED_SATS), "10"], "invalid UTXO txid"),
+            (["lock-sign", UTXO_TXID, "0", "102000",
+              MAINNET_ADDRESS, str(LOCKED_SATS), "10"],
+             "not a Signet address"),
+            (["lock-sign", UTXO_TXID, "0", "102000", VAULT_P2TR,
+              "0", "10"], "must be positive"),
+            (["lock-sign", UTXO_TXID, "0", "102000", VAULT_P2TR,
+              "100", "10"], "dust floor"),
+            (["release-sign", "nothex", "0", str(LOCKED_SATS),
+              USER_ADDRESS, "10"], "invalid lock txid"),
+            (["release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              MAINNET_ADDRESS, "10"], "not a Signet address"),
+            (["refund-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              USER_ADDRESS, "10", "1700000000"],
+             "refund locktime"),
+            (["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              "10", MAINNET_ADDRESS], "not a Signet address"),
+            (["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              "10", USER_ADDRESS, f"{MAINNET_ADDRESS}:5000"],
+             "not a Signet address"),
+        )
+        for args, wording in cases:
+            proc = subprocess.Popen(
+                [_binary_or_none()] + args, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.fail(f"{args} blocked reading stdin")
+            proc.stdin.close()
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertEqual(proc.stdout.read(), "", args)
+            self.assertIn(wording, proc.stderr.read(), args)
+
+    def test_valid_argv_values_still_reach_signing(self):
+        # The pre-stdin gate must not refuse the happy path:
+        # a Phase 1 mint-sign with canonical values still
+        # signs once the secret arrives.
+        proc = self.run_cli(
+            ["mint-sign", "ab" * 32, "mAAPL", "1000",
+             str(LOCKED_SATS)], SK1 + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(proc.stdout.split()), 1)
+
     def test_lock_sign_refuses_lock_to_self(self):
         proc = self.run_cli(
             ["lock-sign", UTXO_TXID, "0", "102000", FUNDING_ADDRESS,

@@ -211,11 +211,27 @@ fn require_canonical_vault_id(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Judge every integer argument's spelling before stdin is
-/// read, like mode/arity already are: a refused spelling must
-/// not consume the secret channel. The branches re-parse with
-/// the same helper as the second judge.
-fn require_canonical_argv_ints(args: &[String]) -> Result<(), String> {
+fn require_signet_address(text: &str, what: &str) -> Result<(), String> {
+    Address::<NetworkUnchecked>::from_str(text)
+        .map_err(|e| format!("invalid {what} address: {e}"))?
+        .require_network(Network::Signet)
+        .map_err(|e| format!("{what} address is not a Signet address: {e}"))?;
+    Ok(())
+}
+
+/// Judge every argv value that can be judged without the
+/// secret before stdin is read, like mode/arity already are:
+/// integer spelling/range, the vault id, and -- until
+/// 2026-12-14 judged only inside the branches, after
+/// `stdin_lines()` had already consumed the secret channel --
+/// the Phase 1 asset, both txids, every Signet address
+/// (vault/user/residual/fixed-output), lock-sign's positive
+/// lock/fee and dust floor, and the refund locktime window.
+/// A mistyped asset, a mainnet address or a past locktime
+/// blocked on stdin and ate a piped secret before refusing
+/// (all reproduced). The branches re-judge as second judge;
+/// this gate only moves the same refusals ahead of the read.
+fn require_argv_values(args: &[String]) -> Result<(), String> {
     let mode = args.first().map(String::as_str).unwrap_or("");
     let uints: &[(usize, &str, bool)] = match mode {
         "lock-sign" => &[
@@ -255,13 +271,53 @@ fn require_canonical_argv_ints(args: &[String]) -> Result<(), String> {
     }
     if mode == "mint-sign" || mode == "burn-sign" {
         require_canonical_vault_id(&args[1])?;
+        if args[2] != "mSPY" && args[2] != "mAAPL" {
+            return Err(format!("Phase 1 assets are mSPY/mAAPL, got {}", args[2]));
+        }
+    }
+    if mode == "lock-sign" {
+        Txid::from_str(&args[1]).map_err(|e| format!("invalid UTXO txid: {e}"))?;
+        require_signet_address(&args[4], "vault")?;
+        let lock_sats: u64 = parse_canonical_uint(&args[5], "lock_sats")?;
+        let fee_rate: u64 = parse_canonical_uint(&args[6], "fee_rate_sat_vb")?;
+        if lock_sats == 0 || fee_rate == 0 {
+            return Err("lock_sats and fee_rate_sat_vb must be positive".into());
+        }
+        if lock_sats < MIN_VAULT_LOCK_SATS {
+            return Err(format!(
+                "lock_sats {lock_sats} is below the {MIN_VAULT_LOCK_SATS}-sat P2TR/P2WSH dust floor; the funding output would be non-standard to relay"
+            ));
+        }
+    }
+    if matches!(mode, "release-sign" | "refund-sign" | "seizure-sign") {
+        Txid::from_str(&args[1]).map_err(|e| format!("invalid lock txid: {e}"))?;
+        if mode == "seizure-sign" {
+            require_signet_address(&args[5], "residual")?;
+        } else {
+            require_signet_address(&args[4], "user")?;
+        }
+    }
+    if mode == "refund-sign" {
+        let parsed: u32 = parse_canonical_uint(&args[6], "locktime_unix")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("system clock before epoch: {e}"))?
+            .as_secs();
+        if (parsed as u64) < now + MIN_REFUND_DELAY_SECS {
+            return Err(format!(
+                "refund locktime {parsed} is less than {MIN_REFUND_DELAY_SECS}s \
+                 ahead of now ({now}); the refund must leave a real \
+                 window for the cooperative release first"
+            ));
+        }
     }
     if mode == "seizure-sign" {
         for spec in &args[6..] {
-            let (_, sats_text) = spec
+            let (addr_text, sats_text) = spec
                 .rsplit_once(':')
                 .ok_or_else(|| format!("fixed output {spec:?} is not <address>:<sats>"))?;
             parse_canonical_uint::<u64>(sats_text, &format!("fixed output {spec:?} sats"))?;
+            require_signet_address(addr_text, "fixed output")?;
         }
     }
     Ok(())
@@ -320,13 +376,11 @@ fn require_argv_shape(args: &[String]) -> Result<(), String> {
         }
     };
     if arity_ok {
-        return require_canonical_argv_ints(args);
+        return require_argv_values(args);
     }
     Err(match mode {
         "pubkey" => "usage: mirror-vault pubkey (secret key hex on stdin)".into(),
-        "address" => {
-            "usage: mirror-vault address (two pubkey hex lines on stdin)".into()
-        }
+        "address" => "usage: mirror-vault address (two pubkey hex lines on stdin)".into(),
         "lock-sign" => "usage: mirror-vault lock-sign <utxo_txid> <vout> \
              <utxo_sats> <vault_signet_address> <lock_sats> \
              <fee_rate_sat_vb> (funding secret key hex on stdin)"
