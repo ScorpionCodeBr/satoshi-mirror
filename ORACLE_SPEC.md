@@ -17,9 +17,16 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   with binding factors and identifiable aborts, aggregating to a
   plain BIP 340 signature that the existing attestation verifier
   accepts pinned to the group x-only key. Emulation limits,
-  stated in the module: trusted-dealer key generation (ChillDKG
-  not yet built), no ROAST coordinator/liveness, no transport,
-  throwaway keys only. The operator set itself -- identities,
+  stated in the module: no ROAST coordinator/liveness, no
+  transport, throwaway keys only. Key generation no longer needs
+  a trusted dealer: `prototype/chilldkg.py` (2026-12-15) emulates
+  the ChillDKG shape -- every participant deals its own polynomial
+  with Feldman commitments and a Schnorr proof of possession,
+  bad/missing dealers are disqualified by name, fewer than 7
+  qualified dealers aborts, and the summed shares sign through
+  the same FROST session. Still emulation: simulated share
+  delivery (no encryption/transport/complaint deadlines), no
+  wire-compatibility claim (ChillDKG/BIP-445 are drafts). The operator set itself -- identities,
   bonds, rotation -- is not built.
 - **Rotation:** operators are reviewed annually; an operator that
   misses more than 5% of rounds in a quarter, or that signs a price

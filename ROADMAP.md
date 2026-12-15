@@ -3151,9 +3151,28 @@
   domain separation in the RFC 9591 shape (no wire-compatibility
   claim; BIP-445 is still a draft), Python curve math is not
   constant-time, throwaway keys only. 19 new Python tests
-  (610 total), `simulate.py` exit 0. Next Phase 2 slices:
-  ChillDKG emulation, then a ROAST coordinator emulation;
-  operator economics remain the owner's decisions.
+  (610 total), `simulate.py` exit 0.
+- Emulated ChillDKG-style DKG DONE 2026-12-15 (Mirror loop):
+  `prototype/chilldkg.py` removes the trusted dealer -- each of
+  the 11 participants deals its own degree-6 polynomial with
+  Feldman commitments and a Schnorr proof of possession bound to
+  its index and commitments (rogue-key defence: a swapped C_0
+  without knowledge of its log fails the PoP and is
+  disqualified); a dealer whose share to any recipient fails its
+  commitments, whose PoP fails, or who is missing is disqualified
+  by name and the key forms only from qualified dealers; fewer
+  than 7 qualified dealers aborts (those few would know the whole
+  secret -- proceeding would silently degrade 7-of-11); final
+  shares/commitments are coefficient-wise sums and sign through
+  the existing FROST session and `ledger.verify_attestation`
+  unchanged; transcript hash binds the qualified set. Honest
+  limits in the module: simulated share delivery (no encryption,
+  authenticated channel, complaint deadlines, or rushing/bias
+  protection beyond the PoP), Feldman not hiding, no wire claim
+  (ChillDKG/BIP-445 drafts), no operator set/bonds/resharing,
+  not constant-time, throwaway keys. 12 new Python tests.
+  Next Phase 2 slice: ROAST coordinator emulation; operator
+  economics remain the owner's decisions.
 - First AMM pools: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC. Public
   testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,
