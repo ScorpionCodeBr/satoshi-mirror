@@ -2796,6 +2796,28 @@
   malformed instead of crashing. 2 new Python tests (543
   total), `simulate.py` exit 0. Next unchanged: broadcast +
   lock-chain, mint, burn, release for mSPY, then mAAPL.
+- JSON address + script judged DONE 2026-12-15 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck while
+  the mSPY lock broadcast still waits on operator-machine
+  approval (re-attempted this round: the POST was not performed,
+  HTTP 403 policy_denied, and `lock-chain` via blockstream.info
+  again confirms the signed lock txid is not on chain yet; width
+  frozen, no new asset). The raw validators always decoded
+  addresses checksum-first, but the JSON `verify_*` paths judged
+  them by the `tb1` prefix alone and read neither
+  `scriptpubkey` nor (beyond the lock's type string)
+  `scriptpubkey_type`: a checksum-invalid vault address, a
+  P2WPKH single-signature address claiming `v1_p2tr`, an
+  OP_RETURN scriptpubkey beside the vault address string, and a
+  seizure output to `tb1garbage!!!` all verified cleanly from a
+  saved payload (all reproduced -- the test fixture's own vault
+  address was checksum-invalid and nothing had noticed). Every
+  JSON verifier now decodes its addresses (vault = the two
+  vault shapes only; payout/seizure = P2WPKH/P2WSH/P2TR) and any
+  payload script field present must name the address it sits
+  beside, prevout included. 5 new Python tests (548 total),
+  `simulate.py` exit 0. Next unchanged: broadcast + lock-chain,
+  mint, burn, release for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

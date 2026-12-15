@@ -396,6 +396,74 @@ def _require_lock_reference(lock_txid, lock_vout_index, locked_sats):
             "lock UTXO exists to spend")
 
 
+def _script_type_for(version, program):
+    if version == 0 and len(program) == 20:
+        return "v0_p2wpkh"
+    if version == 0 and len(program) == 32:
+        return "v0_p2wsh"
+    if version == 1 and len(program) == 32:
+        return "v1_p2tr"
+    return None
+
+
+def _require_signet_address(address, label, vault=False):
+    """A checksum-valid Signet address of a shape this prototype pays.
+
+    Until 2026-12-15 the JSON verify_* paths judged addresses by
+    the ``tb1`` prefix alone: a checksum-invalid vault address, a
+    P2WPKH single-signature address claiming ``v1_p2tr``, and a
+    seizure output to ``tb1garbage!!!`` all verified cleanly from
+    a saved payload (reproduced) -- evidence naming a destination
+    no raw transaction can pay, or a vault that is not the 2-of-2
+    shape. The raw validators always decoded the address; the
+    JSON leg now does too. Vault addresses must be the two vault
+    shapes; payout/seizure addresses the P2WPKH/P2WSH/P2TR shapes
+    ``address_for_script`` can name.
+    """
+    try:
+        version, program = decode_signet_address(address)
+    except SignetError as exc:
+        raise SignetError(
+            f"{label} address {address!r} is not a valid Signet "
+            f"tb1 address ({exc}); this prototype never touches "
+            "mainnet") from exc
+    script_type = _script_type_for(version, program)
+    if script_type is None or (vault and
+                               script_type not in VAULT_SCRIPT_TYPES):
+        raise SignetError(
+            f"{label} address {address!r} is witness v{version} "
+            f"with a {len(program)}-byte program, not a "
+            + ("vault shape (v1_p2tr or v0_p2wsh); a "
+               "single-signature output is not this vault's lock"
+               if vault else
+               "P2WPKH/P2WSH/P2TR shape this prototype pays"))
+    return script_type
+
+
+def _require_output_script(vout, address, label):
+    """Payload script fields, when present, must name ``address``.
+
+    Esplora sends ``scriptpubkey`` and ``scriptpubkey_type``
+    beside the address; the JSON verifiers read neither, so a
+    saved payload could pair the vault address string with an
+    OP_RETURN scriptpubkey and book it as the lock (reproduced
+    2026-12-15). Saved fixtures may omit the fields; present
+    fields must agree with the address they sit beside.
+    """
+    expected_type = _require_signet_address(address, label)
+    script_type = vout.get("scriptpubkey_type")
+    if script_type is not None and script_type != expected_type:
+        raise SignetError(
+            f"{label} script type {script_type!r} does not match "
+            f"address {address} ({expected_type})")
+    script = vout.get("scriptpubkey")
+    if script is not None and script != \
+            script_pubkey_for_address(address).hex():
+        raise SignetError(
+            f"{label} scriptpubkey {script!r} is not the script "
+            f"for address {address}")
+
+
 def _require_spend_vin(vin, label, lock_txid, lock_vout_index,
                        vault_address, locked_sats):
     """The single vault-spend input, judged in raw-tx types.
@@ -435,6 +503,8 @@ def _require_spend_vin(vin, label, lock_txid, lock_vout_index,
         raise SignetError(
             f"{label} prevout holds {prevout.get('value')!r} sats, "
             f"not the locked {locked_sats} sats")
+    _require_output_script(prevout, vault_address,
+                           f"{label} prevout")
 
 
 def _confirmed(tx, tip_height, min_confirmations, label):
@@ -506,10 +576,7 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
     Returns the evidence dict the ledger records. Raises SignetError
     on any mismatch; the caller records nothing in that case.
     """
-    if not isinstance(vault_address, str) or not vault_address.startswith("tb1"):
-        raise SignetError(
-            f"vault address {vault_address!r} is not a Signet tb1 address; "
-            "this prototype never touches mainnet")
+    _require_signet_address(vault_address, "vault", vault=True)
     if not _is_int(required_sats) or required_sats <= 0:
         raise SignetError("required lock must be positive")
     if required_sats > MAX_MONEY_SATS:
@@ -549,6 +616,7 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
         raise SignetError(
             f"vault output script type {script_type!r} is not a vault "
             f"shape {VAULT_SCRIPT_TYPES}")
+    _require_output_script(vout, vault_address, "vault output")
     value = vout.get("value")
     if not _is_int(value) or value < required_sats:
         raise SignetError(
@@ -591,12 +659,8 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
     1,110 sats). Returns the evidence dict the ledger records.
     Raises SignetError on any mismatch; nothing is recorded then.
     """
-    for label, address in (("vault", vault_address),
-                           ("user", user_address)):
-        if not isinstance(address, str) or not address.startswith("tb1"):
-            raise SignetError(
-                f"{label} address {address!r} is not a Signet tb1 "
-                "address; this prototype never touches mainnet")
+    _require_signet_address(vault_address, "vault", vault=True)
+    _require_signet_address(user_address, "user")
     _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     if not _is_int(expected_release_sats) or not (
             0 < expected_release_sats <= locked_sats):
@@ -638,6 +702,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
         raise SignetError(
             f"release pays {vout.get('scriptpubkey_address')!r}, "
             f"not the user address {user_address}")
+    _require_output_script(vout, user_address, "release output")
     paid = vout.get("value")
     if not _is_int(paid) or paid <= 0:
         raise SignetError(f"release output holds {paid!r} sats")
@@ -691,12 +756,8 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
     without them is not booked as a refund however plausible the
     amounts look. Returns the evidence dict the ledger records.
     """
-    for label, address in (("vault", vault_address),
-                           ("user", user_address)):
-        if not isinstance(address, str) or not address.startswith("tb1"):
-            raise SignetError(
-                f"{label} address {address!r} is not a Signet tb1 "
-                "address; this prototype never touches mainnet")
+    _require_signet_address(vault_address, "vault", vault=True)
+    _require_signet_address(user_address, "user")
     _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     if not _is_int(expected_locktime_unix) or \
             expected_locktime_unix < MIN_TIMESTAMP_LOCKTIME:
@@ -750,6 +811,7 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
         raise SignetError(
             f"refund pays {vout.get('scriptpubkey_address')!r}, "
             f"not the user address {user_address}")
+    _require_output_script(vout, user_address, "refund output")
     paid = vout.get("value")
     if not _is_int(paid) or paid <= 0:
         raise SignetError(f"refund output holds {paid!r} sats")
@@ -808,11 +870,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
     be quietly burned to miners. Returns the evidence dict the
     ledger records; raises SignetError on any mismatch.
     """
-    if not isinstance(vault_address, str) or \
-            not vault_address.startswith("tb1"):
-        raise SignetError(
-            f"vault address {vault_address!r} is not a Signet tb1 "
-            "address; this prototype never touches mainnet")
+    _require_signet_address(vault_address, "vault", vault=True)
     _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     _require_fee_cap(max_onchain_fee_sats)
     if not _is_int(min_confirmations) or min_confirmations < 1:
@@ -853,12 +911,8 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
     for vout in vouts:
         vout = vout if isinstance(vout, dict) else {}
         address = vout.get("scriptpubkey_address")
-        if not isinstance(address, str) or \
-                not address.startswith("tb1"):
-            raise SignetError(
-                f"seizure output address {address!r} is not a "
-                "Signet tb1 address; this prototype never touches "
-                "mainnet")
+        _require_signet_address(address, "seizure output")
+        _require_output_script(vout, address, "seizure output")
         if address == vault_address:
             raise SignetError(
                 "seizure pays the vault address itself; the sats "

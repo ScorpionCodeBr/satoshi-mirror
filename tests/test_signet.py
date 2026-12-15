@@ -20,7 +20,10 @@ import signet as S  # noqa: E402
 
 NOW = 1_766_000_000
 TXID = "ab" * 32
-VAULT = "tb1p" + "q" * 58          # 62-char Signet P2TR-shaped address
+VAULT = "tb1pzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsda6mr6"
+# ^ checksum-valid P2TR (program 0x11*32); until 2026-12-15 this
+# fixture was "tb1p"+"q"*58, which no checksum accepts -- the JSON
+# verifiers judged the prefix alone and never noticed.
 OTHER = "tb1q34z3l6739aqqfeuqvcfhtha7hp7zw35pn7g4cj"  # mirror-user
 # Payout addresses bound to USER_PUBKEY (generator point, secret 1):
 # P2WPKH is the BIP 173 / `mirror-vault pubkey` output for secret 1,
@@ -182,8 +185,13 @@ class TestVerifyLockTx(unittest.TestCase):
         self.assertEqual(ev["source"], "mempool.space-signet")
 
     def test_p2wsh_vault_shape_accepted(self):
+        # A real P2WSH address (program 0x22*32): until 2026-12-15
+        # this passed the P2TR VAULT address with a v0_p2wsh type
+        # string, a pairing no raw output can carry.
+        p2wsh = "tb1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3q57y8z2"
         ev = S.verify_lock_tx(
-            lock_tx(script_type="v0_p2wsh"), TIP, VAULT, REQUIRED)
+            lock_tx(address=p2wsh, script_type="v0_p2wsh"),
+            TIP, p2wsh, REQUIRED)
         self.assertEqual(ev["script_type"], "v0_p2wsh")
 
     def test_overpayment_accepted_underpayment_refused(self):
@@ -1523,8 +1531,14 @@ def seizure_tx(outputs=None, locktime=0, **over):
     tx = release_tx(txid=SEIZURE_TXID, **over)
     tx["locktime"] = locktime
     if outputs is not None:
+        def script_type(address):
+            try:
+                return S._script_type_for(
+                    *S.decode_signet_address(address))
+            except S.SignetError:
+                return "v0_p2wpkh"
         tx["vout"] = [{"scriptpubkey_address": address,
-                       "scriptpubkey_type": "v0_p2wpkh",
+                       "scriptpubkey_type": script_type(address),
                        "value": value}
                       for address, value in outputs]
     return tx
@@ -1705,6 +1719,54 @@ class TestVerifySeizureTx(unittest.TestCase):
             verify_seizure(seizure_tx(
                 outputs=[("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
                           REQUIRED - 990)]))
+
+
+class TestJsonAddressAndScriptJudged(unittest.TestCase):
+    """The JSON verifiers judged addresses by the tb1 prefix alone
+    until 2026-12-15: a checksum-invalid vault address, a P2WPKH
+    single-signature address claiming v1_p2tr, an OP_RETURN
+    scriptpubkey beside the vault address string, and a seizure
+    output to tb1garbage!!! all verified cleanly (reproduced).
+    Addresses are now decoded and payload script fields, when
+    present, must name the address they sit beside."""
+
+    def test_lock_refuses_checksum_invalid_vault(self):
+        fake = "tb1p" + "q" * 58
+        with self.assertRaises(S.SignetError):
+            S.verify_lock_tx(lock_tx(address=fake), TIP, fake, REQUIRED)
+
+    def test_lock_refuses_p2wpkh_claiming_p2tr(self):
+        with self.assertRaises(S.SignetError):
+            S.verify_lock_tx(lock_tx(address=OWNER_PAYOUT_P2WPKH), TIP,
+                             OWNER_PAYOUT_P2WPKH, REQUIRED)
+
+    def test_lock_refuses_scriptpubkey_not_the_vault_script(self):
+        tx = lock_tx()
+        tx["vout"][1]["scriptpubkey"] = "6a04deadbeef"  # OP_RETURN
+        with self.assertRaises(S.SignetError):
+            S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        tx["vout"][1]["scriptpubkey"] = \
+            S.script_pubkey_for_address(VAULT).hex()
+        ev = S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        self.assertEqual(ev["locked_sats"], REQUIRED)
+
+    def test_release_refuses_garbage_user_and_script_mismatch(self):
+        with self.assertRaises(S.SignetError):
+            verify_release(release_tx(user="tb1garbage!!!"),
+                           user_address="tb1garbage!!!")
+        tx = release_tx()
+        tx["vout"][0]["scriptpubkey_type"] = "v1_p2tr"
+        with self.assertRaises(S.SignetError):
+            verify_release(tx)
+        tx = release_tx()
+        tx["vin"][0]["prevout"]["scriptpubkey"] = "6a04deadbeef"
+        with self.assertRaises(S.SignetError):
+            verify_release(tx)
+
+    def test_seizure_refuses_garbage_output_address(self):
+        with self.assertRaises(S.SignetError):
+            verify_seizure(seizure_tx(
+                outputs=[("tb1garbage!!!", REQUIRED - 990)]))
 
 
 class TestLockUnspentRecheck(unittest.TestCase):
