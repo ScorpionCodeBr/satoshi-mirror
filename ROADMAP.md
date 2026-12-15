@@ -3084,6 +3084,29 @@
   0. The acceptance final leg still waits out its delay
   (Signet tip 335323, needs 335328; watcher running); the
   delay length and watcher duty stay the owner's decisions.
+- WP2c final-leg watcher in-repo DONE 2026-12-15 (Mirror
+  loop, auto-upload regime): the acceptance run's throwaway
+  watcher had died on a network timeout, leaving the
+  presigned final with nobody to broadcast it when the
+  delay elapsed. `prototype/wp2c_final_watcher.py` replaces
+  it: validates the presigned final offline before any
+  network call, broadcasts through the checked path once
+  the tip reaches trigger block + delay - 1, polls to
+  confirmation and writes a result file; network failure
+  retries with capped backoff (never fatal), a staging
+  output spent by any other tx aborts, a known final is
+  never rebroadcast. Live check caught the API quirk that
+  would have broken it: `/tx/:txid/status` answers
+  `{"confirmed": false}` for unknown txids too, so
+  existence is judged by `/tx/:txid` (404 when unknown).
+  8 new Python tests (591 total), `simulate.py` exit 0.
+  Watcher relaunched on the acceptance final leg and
+  closed it the same run: broadcast at tip 335328, final
+  2d76d272... confirmed in block 335329 paying 11,402
+  sats to the destination -- WP2c acceptance is closed,
+  both legs confirmed on Signet (clawback inside the
+  delay, final after it). Delay length and watcher duty
+  stay the owner's decisions.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

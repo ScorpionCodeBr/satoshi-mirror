@@ -140,8 +140,24 @@ not as the chosen value. That run (2026-12-15, two fresh
 to staging, clawback 1797a42c... paid 11,440 to recovery
 (both block 335323); final leg lock c368c7bc... (block
 335322), trigger e4e454b1... paid 11,700 to staging (block
-335323), presigned final 2d76d272... pays 11,402 once the
-delay elapses.
+335323), presigned final 2d76d272... paid 11,402,
+confirmed in block 335329 -- both WP2c legs are closed on
+Signet. The final leg is broadcast by
+`prototype/wp2c_final_watcher.py --state <state.json>
+--vault <key>`: it validates the presigned final offline
+before any network call, waits until the tip reaches
+trigger block + delay - 1 (the next block is the first the
+BIP 68 sequence admits), broadcasts through the checked
+path, and polls to confirmation, writing
+`<state>.final-result.json`. Network failure is retried
+with capped backoff, never fatal -- the acceptance run's
+first throwaway watcher died on a timeout and left the
+final leg with nobody to broadcast it, which is why this
+one is in the repo with tests. A staging output spent by
+any other transaction (the clawback won) aborts the watch.
+Note the API quirk the watcher encodes: `/tx/:txid/status`
+answers `{"confirmed": false}` for unknown txids too, so
+existence is judged by `/tx/:txid` (404 when unknown).
 
 ## 3. One mint/burn round trip (run for mSPY, then mAAPL)
 
