@@ -14,7 +14,8 @@ L1 Vaults — one vault family per mASSET
   - Oracle set signs asset price (TWAP) + BTC/USD
   - Payout / liquidation is deterministic from CR, prices, class
    |
-   | ZK proof of lock (BitVM2-anchored, proof only, no custody)
+   | ZK proof of lock (hash-based STARK/FRI only — pairing-based
+   Groth16/BN254 falls to Shor; proof only, no custody)
    v
 Mirror Chain — Bitcoin-anchored ZK rollup
   - 2-second blocks, batch settlement to L1 every 10 min, fees < US$ 0.01

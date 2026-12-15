@@ -333,9 +333,13 @@ the emergency pause only stops new minting; it cannot un-steal
 bitcoin already locked. Mitigations under research (Phase 1):
 P2WSH vaults, which hide the public key behind a hash until spend
 (at the cost of Taproot's privacy and aggregation, and still facing
-a race in the mempool at spend time); a BitVM2 PQC-gated vault, in
-which an L1 spend must present a valid ML-DSA signature verified
-through BitVM challenge-response; and, as the real fix, a Bitcoin
+a race in the mempool at spend time); hash-based (STARK) proof
+verification for vault release, which is research-grade at ~4 MvB
+of on-chain data per assertion — BitVM2 as built verifies Groth16
+proofs, cannot verify an ML-DSA signature, and its pairing-based
+layer falls to Shor, so the "BitVM2 PQC-gated vault" earlier drafts
+named does not exist as described (QUANTUM_WRAP_SPEC.md §5.1); and,
+as the real fix, a Bitcoin
 soft fork adopting post-quantum addresses. Until one of those
 lands, 'quantum-resistant wrapped BTC' describes the wrap, not
 the backing — and this paper will not claim otherwise.
@@ -868,7 +872,7 @@ public post-mortem.
    the Taproot vault exposes its aggregate key at lock time, so a
    CRQC steals the backing directly and the PQC rollup does not
    protect it. Phase 1 research: P2WSH vault prototype (key hidden
-   until spend) and BitVM2 PQC-gated vault study. The real fix is a
+   until spend) and hash-based proof-verification research. The real fix is a
    Bitcoin PQC soft fork.
 
 ---

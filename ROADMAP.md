@@ -2986,6 +2986,34 @@
   decision. Phase 1 remainder: the emergency-pause trigger
   decision (owner's) and BitVM2 PQC-gated vault research, then
   Phase 2 behind the owner's rollup choice.
+- BitVM2 PQC-gate claim corrected + migration target named DONE
+  2026-12-15 (Mirror loop, auto-upload regime): the Phase 1
+  remainder's research item was built on a false premise -- the
+  spec's "BitVM2 PQC-gated vault" (L1 spend presents an ML-DSA
+  signature verified through BitVM challenge-response) does not
+  exist as described: BitVM2 as built optimistically verifies
+  Groth16 proofs over BN254, cannot verify an ML-DSA signature,
+  and the pairing-based layer falls to Shor (SOTA memo R3,
+  research/sota-quantum-custody.md §2.8; re-verified against
+  current sources this round). QUANTUM_WRAP_SPEC §5.1 now names
+  the real research item -- hash-based STARK proof verification
+  for vault release, ~3.93 MvB in 41 transactions per assertion,
+  ruled out as a per-vault gate, tracked not built -- and §4/§3
+  state the rollup's own ZK proof system as part of the quantum
+  surface (hash-based STARK/FRI only; a Groth16 lock proof could
+  be forged to mint unbacked qBTC), a requirement any rollup
+  candidate must satisfy while the choice stays the owner's.
+  §6 names the migration target (R4): BIP-360 P2MR container
+  first (Draft, no activation timeline), then a SHRINCS
+  signature leaf. §5's struck "no public key is ever exposed"
+  claim, still live in the numbered list, is fixed to
+  blast-radius control. WHITEPAPER, RISKS, ARCHITECTURE and the
+  Phase 1 list below carry the same correction; 8 new tests
+  (575 total) pin it so the false mechanism cannot drift back.
+  `simulate.py` exit 0. Phase 1 remainder: the emergency-pause
+  trigger decision and the P2WSH-default-vault decision (both
+  the owner's, already known), delay+clawback vault research
+  (R2, attackable), then Phase 2 behind the rollup choice.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
@@ -2995,7 +3023,7 @@
   with the PQC authorisation verified.
 - Open decision to settle in this phase: the emergency-pause trigger
   policy (who attests a "credibly demonstrated" quantum computer).
-- L1 backing-gap research (QUANTUM_WRAP_SPEC.md §5.1): P2WSH vault prototype (key hidden until spend) and BitVM2 PQC-gated vault study — the Taproot vault exposes its aggregate key at lock time, so the PQC rollup does not protect the backing.
+- L1 backing-gap research (QUANTUM_WRAP_SPEC.md §5.1): P2WSH vault prototype (key hidden until spend; acceptance closed on Signet 2026-12-15) and hash-based STARK proof-verification research (corrected 2026-12-15: BitVM2 as built verifies Groth16/BN254, cannot gate a spend on ML-DSA, and falls to Shor; ~3.93 MvB per assertion rules it out as a per-vault gate — tracked, not built). Migration target named: BIP-360 P2MR container, then a SHRINCS signature leaf. The Taproot vault exposes its aggregate key at lock time, so the PQC rollup does not protect the backing.
 
 ## Phase 2 — Threshold oracle + Mirror Chain testnet
 
