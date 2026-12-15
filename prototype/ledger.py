@@ -4205,7 +4205,13 @@ class Ledger:
                         and ("block_height" not in record
                              or (sane_int(
                                  record["block_height"])
-                                 and record["block_height"] >= 0))
+                                 and 0 <= record["block_height"]
+                                 <= _signet.MAX_TIP_HEIGHT
+                                 and (not isinstance(lock_ev, dict)
+                                      or lock_ev.get(
+                                          "block_height") is None
+                                      or record["block_height"]
+                                      == lock_ev["block_height"])))
                 if not ok:
                     mismatches.append(vid)
             except (KeyError, TypeError, ValueError, LedgerError,
@@ -5713,6 +5719,30 @@ class Ledger:
                 "the chain view changed under this vault, "
                 f"refusing to {action} until a human "
                 "re-checks it")
+        if "block_height" in ev:
+            # The height is booked verbatim, so it is judged
+            # like every other height evidence carries: the
+            # signet ceiling, and -- one block hash, one
+            # height -- the height lock-chain pinned for that
+            # same block when it recorded one. Until
+            # 2026-12-15 neither held here, so evidence naming
+            # the pinned hash at an absurd or simply different
+            # height booked a chain view no chain has.
+            height = ev["block_height"]
+            pinned_height = lock_ev.get("block_height")
+            if not isinstance(height, int) \
+                    or isinstance(height, bool) \
+                    or not 0 <= height <= _signet.MAX_TIP_HEIGHT \
+                    or (pinned_height is not None
+                        and height != pinned_height):
+                raise LedgerError(
+                    "lock-unspent evidence puts the lock at "
+                    f"block height {height!r}, not the height "
+                    f"{pinned_height!r} lock-chain pinned for "
+                    "that block (or outside "
+                    f"0..{_signet.MAX_TIP_HEIGHT}); the chain "
+                    "view changed under this vault, refusing "
+                    f"to {action} until a human re-checks it")
 
     # -- UTXO / txid uniqueness
     def _lock_claims(self):

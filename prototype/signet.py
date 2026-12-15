@@ -951,8 +951,11 @@ def verify_merkle_proof(txid, proof, block_header_hex,
     if not isinstance(proof, dict):
         raise SignetError("merkle proof payload is not an object")
     block_height = proof.get("block_height")
-    if not _is_int(block_height) or block_height < 0:
-        raise SignetError("merkle proof has no valid block_height")
+    if not _is_int(block_height) \
+            or not 0 <= block_height <= MAX_TIP_HEIGHT:
+        raise SignetError(
+            "merkle proof has no valid block_height "
+            f"(0..{MAX_TIP_HEIGHT}; no real chain is that tall)")
     if expected_block_height is not None and \
             block_height != expected_block_height:
         raise SignetError(
@@ -1034,7 +1037,11 @@ def fetch_merkle_proof_evidence(txid, expected_block_hash=None,
                 "check the other canonical base (--signet-api)"),
             "merkle proof payload")
         if not isinstance(proof, dict) or \
-                not _is_int(proof.get("block_height")):
+                not _is_int(proof.get("block_height")) or \
+                not 0 <= proof["block_height"] <= MAX_TIP_HEIGHT:
+            # Judged before the height is put in a URL: a
+            # negative or absurd height is a malformed proof,
+            # not a block-height lookup to make.
             raise SignetError("merkle proof payload is malformed")
         block_hash = _fetch(
             f"{base}/block-height/{proof['block_height']}",
@@ -1339,8 +1346,16 @@ def verify_lock_unspent(outspend, tx_status, lock_txid, vout_index,
             "lock the chain no longer shows")
     block_height = tx_status.get("block_height")
     block_hash = tx_status.get("block_hash")
-    if not _is_int(block_height) or block_height < 0 or \
+    if not _is_int(block_height) \
+            or not 0 <= block_height <= MAX_TIP_HEIGHT or \
             not _is_txid(block_hash):
+        # The same ceiling _confirmed puts on the lock's own
+        # block: until 2026-12-15 this leg had none, so a
+        # status naming block 10**12 beside the pinned hash
+        # verified cleanly and the absurd height was booked
+        # verbatim into the mint/burn/liquidation evidence
+        # (reproduced) -- an inconsistent API view minting
+        # supply instead of refusing.
         raise SignetError("lock tx status payload is malformed")
     if expected_block_hash is not None and \
             block_hash.lower() != expected_block_hash.lower():

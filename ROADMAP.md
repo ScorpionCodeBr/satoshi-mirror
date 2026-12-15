@@ -2723,6 +2723,27 @@
   1 new Python test (537 total), `simulate.py` exit 0. Next
   unchanged: broadcast + lock-chain, mint, burn, release for
   mSPY, then mAAPL.
+- Lock-unspent height ceiling + pinned-height cross-check DONE
+  2026-12-15 (Mirror loop, auto-upload regime): premise check on
+  the WP5 bottleneck while the mSPY lock broadcast still waits on
+  operator-machine approval (re-attempted this round: the POST
+  was not performed, and `lock-chain` via blockstream.info again
+  confirms the signed lock txid is not on chain yet; width
+  frozen, no new asset). Every height evidence derives
+  confirmations from was ceilinged (`_confirmed`, tip spelling),
+  but the mint/burn/liquidation lock-unspent recheck had no
+  ceiling and the ledger never cross-checked its height against
+  the block lock-chain pinned: a status naming the pinned hash
+  at block 10**12 -- or simply a different height -- verified
+  cleanly and booked verbatim (reproduced), an inconsistent API
+  view minting supply instead of refusing. The recheck and the
+  Merkle proof now carry the same `MAX_TIP_HEIGHT` ceiling (the
+  proof height is judged before it enters a URL), and the ledger
+  gate + record audit require the recheck height to equal the
+  pinned block's height when lock-chain recorded one. 1 new
+  Python test (538 total), `simulate.py` exit 0. Next unchanged:
+  broadcast + lock-chain, mint, burn, release for mSPY, then
+  mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

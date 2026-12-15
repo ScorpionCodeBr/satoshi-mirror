@@ -3015,6 +3015,33 @@ class TestExitLockUnspentRecheck(unittest.TestCase):
                 "liquidation_lock_unspent_unchecked_vaults"],
             [vault["vault_id"]])
 
+    def test_lock_unspent_height_judged_against_pinned_block(self):
+        # One block hash, one height: evidence naming the
+        # pinned hash at a different (or absurd) height is a
+        # chain view no chain has, and the height is booked
+        # verbatim -- refused at mint, flagged if hand-edited
+        # into a booked record.
+        led = L.Ledger()
+        vault = self._chain_locked(led)
+        vault["lock_evidence"]["block_height"] = 334_712
+        for bad_height in (334_713, 10**12, -1, True):
+            with self.assertRaises(L.LedgerError):
+                self._mint(
+                    led, vault, require_lock_unspent=True,
+                    lock_unspent_evidence=self._unspent_ev(
+                        block_height=bad_height))
+            self.assertEqual(vault["state"], "LOCKED")
+        self._mint(led, vault, require_lock_unspent=True,
+                   lock_unspent_evidence=self._unspent_ev())
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [])
+        vault["mint_lock_unspent_evidence"]["block_height"] = \
+            334_713
+        self.assertEqual(
+            led.status()["lock_unspent_record_mismatch_vaults"],
+            [vault["vault_id"]])
+
     def test_fabricated_lock_unspent_record_flagged_and_refused(self):
         # Regression: status() judged the re-check records by
         # presence alone, so hand-writing one -- spent, naming

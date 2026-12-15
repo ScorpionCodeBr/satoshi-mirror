@@ -438,6 +438,10 @@ class TestMerkleProof(unittest.TestCase):
                     dict(proof, merkle=["zz" * 32]),
                     dict(proof, merkle=["01" * 32] * 33),
                     dict(proof, block_height="soon"),
+                    dict(proof, block_height=-1),
+                    # The _confirmed ceiling applies here too:
+                    # a proof for block 10**12 is not evidence.
+                    dict(proof, block_height=S.MAX_TIP_HEIGHT + 1),
                     "not-a-dict"):
             with self.assertRaises(S.SignetError):
                 S.verify_merkle_proof(TXID, bad, header)
@@ -1634,7 +1638,16 @@ class TestLockUnspentRecheck(unittest.TestCase):
                 ({"spent": False}, {}),
                 ({"spent": False},
                  {"confirmed": True, "block_height": "x",
-                  "block_hash": self.BLOCK})):
+                  "block_hash": self.BLOCK}),
+                # Same ceiling _confirmed puts on the lock's
+                # own block: the pinned hash at an absurd
+                # height is an inconsistent API view, not a
+                # re-check to book.
+                ({"spent": False},
+                 dict(self.STATUS,
+                      block_height=S.MAX_TIP_HEIGHT + 1)),
+                ({"spent": False},
+                 dict(self.STATUS, block_height=-1))):
             with self.assertRaises(S.SignetError):
                 S.verify_lock_unspent(outspend, status, TXID, 1)
 
