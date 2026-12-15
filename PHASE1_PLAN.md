@@ -128,6 +128,7 @@ prototype/
       terms.rs               # VaultTerms (asset, CR, lock amount, fees)
       musig.rs               # Taproot MuSig2 funding address
       p2wsh.rs               # P2WSH variant (WP2b)
+      clawback.rs            # delay-plus-clawback vault (WP2c)
       release.rs             # burn authorisation + release broadcast
   oracle/                    # single-oracle attestation service
     src/
@@ -340,6 +341,46 @@ demo release is 36,357 sats to the user instead of 36,747
 time the keys appear in the mempool, so hiding buys time, not
 immunity. Making P2WSH the default vault is the project owner's decision
 (SOTA memo R1) and is not taken here.
+
+### WP2c — Delay-plus-clawback vault (mempool-race defence)
+
+Implement the SOTA memo's R2 (`research/sota-quantum-custody.md`
+§2.2): the WP2b P2WSH variant hides the keys until spend, but at
+spend time they appear in the mempool and a fast quantum attacker
+can race the legitimate spend. WP2c makes a withdrawal take two
+steps through a staging output — a final path (the same 2-of-2,
+BIP 68-delayed by `OP_CHECKSEQUENCEVERIFY`) and a clawback path
+(a single recovery key, immediate, to a cold recovery address).
+The trigger, clawback and final transactions are pre-signed at
+vault creation (Bishop/Revault pattern), so no soft fork is
+needed; CTV/CCV would express the same pattern without
+pre-signing if they ever activate.
+
+**Status 2026-12-15 (Mirror loop, WP2c built offline — on-Signet
+acceptance is the next step).** `prototype/vault/src/clawback.rs`,
+8 new Rust tests (70 total), clippy and fmt clean. The staging
+script is `OP_IF <delay> OP_CHECKSEQUENCEVERIFY OP_DROP OP_2
+<pk1> <pk2> OP_2 OP_CHECKMULTISIG OP_ELSE <recovery_pk>
+OP_CHECKSIG OP_ENDIF` (114 bytes at a 144-block delay; keys
+BIP 67 sorted, delay minimally encoded). `presign_clawback_vault`
+signs the whole chain at creation: clawback and final spend the
+trigger's output, so their outpoint is fixed once the trigger is
+signed and the recovery key can go back offline. Measured at
+10 sat/vB on the 37,895-sat demo vault (fees at the 72-byte DER
+ceiling): trigger 150 vB pays 36,395 to staging; clawback 130 vB
+pays 35,095 to recovery; final 149 vB pays 34,905 to the
+destination — recovering is cheaper than completing. The delay
+is a parameter with a 6-block floor (hours minimum against a
+minutes-scale key derivation) and the BIP 68 65,535-block cap;
+its actual value and the watcher duty are the project owner's
+open decisions (SOTA memo §6.2/§6.3) and are not taken here.
+Stated limits: pre-signed fees are fixed at creation and there
+is no CPFP anchor output in this slice (Revault adds one —
+recorded next hardening step); the recovery key is a single key
+that must stay colder than the vault keys; an unwatched delay
+protects nothing. Acceptance still to run on Signet: fund →
+trigger → clawback inside the delay, and trigger → wait →
+final.
 
 ### WP3 — Single-oracle attestation service
 
@@ -1397,6 +1438,7 @@ work lands and finished last.
 | WP1 Signet environment (shared) | — | Done on tooling; funding is the blocker |
 | WP2 Vault terms + MuSig2 | WP1 | Largest package; MuSig2 + ML-DSA-65 are the hard parts |
 | WP2b P2WSH variant | WP1, WP2 | Half a day |
+| WP2c Delay-plus-clawback vault | WP2b | Half a day |
 | WP3 Oracle service | WP1 | One day |
 | WP4 CLI + ledger | WP2, WP3 | Two days |
 | WP5 Acceptance run | WP4 | One day plus Signet confirmation waits |

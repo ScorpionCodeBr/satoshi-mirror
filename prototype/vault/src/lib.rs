@@ -15,6 +15,11 @@
 //!   Schnorr, so this variant signs with ECDSA, not MuSig2; the
 //!   BIP 143 sighash is computed two ways and the tests require
 //!   them to agree.
+//! - `clawback`: delay-plus-clawback vault (WP2c, SOTA memo R2) —
+//!   a withdrawal goes through a staging output whose final path
+//!   is BIP 68-delayed and whose clawback path a recovery key can
+//!   sweep immediately; trigger, clawback and final transactions
+//!   are pre-signed at vault creation, no soft fork needed.
 //! - `oracle`: single-oracle price attestation (WP3, first slice) —
 //!   canonical JSON, BIP 340 Schnorr over its SHA-256, freshness and
 //!   dispersion gates; threshold-ready for the Phase 2 FROST set.
@@ -23,6 +28,7 @@
 //!   and verified off-chain in Phase 1, pinned against a Wycheproof
 //!   test vector.
 
+pub mod clawback;
 pub mod musig;
 pub mod oracle;
 pub mod p2wsh;

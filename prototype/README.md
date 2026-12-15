@@ -140,7 +140,15 @@ cd .. && python3 simulate.py && python3 -m unittest discover -s tests
   stated plainly: at spend time the keys appear in the mempool, so
   hiding buys time, not immunity — the delay-plus-clawback path
   (`research/sota-quantum-custody.md` R2) is the answer to that race,
-  not this variant. The P2WSH variant is built and verified offline
+  not this variant. That path is now built offline (WP2c,
+  `vault/src/clawback.rs`): a withdrawal triggers into a staging
+  output whose final 2-of-2 path is BIP 68-delayed and whose
+  clawback path a recovery key can sweep immediately, with
+  trigger, clawback and final transactions pre-signed at vault
+  creation. Measured at 10 sat/vB on the 37,895-sat demo vault:
+  trigger 150 vB, clawback 130 vB, final 149 vB. Its on-Signet
+  acceptance run is the next step; the delay length and watcher
+  duty remain the project owner's decisions. The P2WSH variant is built and verified offline
   and, since 2026-12-15, signable from the operator CLI:
   `mirror-vault p2wsh-release-sign <lock_txid> <vout> <locked_sats>
   <user_signet_address> <fee_rate_sat_vb>` mirrors `release-sign`

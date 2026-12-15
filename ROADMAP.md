@@ -3012,8 +3012,30 @@
   (575 total) pin it so the false mechanism cannot drift back.
   `simulate.py` exit 0. Phase 1 remainder: the emergency-pause
   trigger decision and the P2WSH-default-vault decision (both
-  the owner's, already known), delay+clawback vault research
-  (R2, attackable), then Phase 2 behind the rollup choice.
+  the owner's, already known), delay+clawback vault (R2/WP2c,
+  built offline -- entry below; on-Signet acceptance next),
+  then Phase 2 behind the rollup choice.
+- Delay-plus-clawback vault built offline (WP2c) DONE 2026-12-15
+  (Mirror loop, auto-upload regime): the mempool race WP2b leaves
+  open now has its answer in code -- `prototype/vault/src/
+  clawback.rs` pre-signs the trigger/clawback/final chain at
+  vault creation (Bishop/Revault pattern, no soft fork): a
+  withdrawal triggers into a staging output (114-byte script at
+  a 144-block delay) whose final 2-of-2 path is BIP 68-delayed
+  and whose clawback path a single recovery key sweeps
+  immediately to a cold address, so a theft attempt sits visible
+  and reversible for the whole delay. Measured at 10 sat/vB on
+  the 37,895-sat demo vault: trigger 150 vB pays 36,395,
+  clawback 130 vB pays 35,095, final 149 vB pays 34,905 --
+  recovering is cheaper than completing. 8 new Rust tests (70
+  total, clippy/fmt clean) pin script shape, delay bounds
+  (6-block floor, BIP 68 cap), chain linkage, sequences, branch
+  selectors and per-path signature validity. The delay length
+  and watcher duty stay the owner's decisions (SOTA memo
+  section 6.2/6.3); pre-signed fees are fixed and there is no
+  CPFP anchor yet (recorded limit). Next: on-Signet acceptance
+  (fund -> trigger -> clawback inside the delay; trigger ->
+  wait -> final).
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
