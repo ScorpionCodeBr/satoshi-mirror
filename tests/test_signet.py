@@ -201,6 +201,45 @@ class TestVerifyLockTx(unittest.TestCase):
             S.verify_lock_tx(lock_tx(block_height=TIP), TIP, VAULT,
                              REQUIRED, min_confirmations=3)
 
+    def test_confirmed_tx_must_name_its_block(self):
+        # Until 2026-12-15 status.block_hash was copied into
+        # the evidence unjudged: a saved --tx-json payload with
+        # the hash missing or malformed verified cleanly, and
+        # the missing pin then silently disabled the ledger's
+        # same-block lock-unspent recheck (both reproduced).
+        # The hash is the pin; no pin, no evidence. Uppercase
+        # hex still verifies, recorded lowercase.
+        for bad in (None, "", "not-a-hash", "ab" * 31, 335_210):
+            tx = lock_tx()
+            tx["status"]["block_hash"] = bad
+            with self.assertRaisesRegex(S.SignetError, "block_hash"):
+                S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        tx = lock_tx()
+        del tx["status"]["block_hash"]
+        with self.assertRaisesRegex(S.SignetError, "block_hash"):
+            S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        tx = lock_tx()
+        tx["status"] = "confirmed"
+        with self.assertRaises(S.SignetError):
+            S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        tx = lock_tx()
+        tx["status"]["block_hash"] = "AB" * 32
+        ev = S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        self.assertEqual(ev["block_hash"], "ab" * 32)
+
+    def test_lock_value_and_threshold_domains(self):
+        # Same pass: the vault output was the one value checked
+        # with bare isinstance (bool slipped the type check)
+        # and had no MAX_MONEY ceiling on the JSON leg, and a
+        # float/bool min_confirmations verified as a policy.
+        with self.assertRaisesRegex(S.SignetError, "MAX_MONEY"):
+            S.verify_lock_tx(lock_tx(value=10**30), TIP, VAULT,
+                             REQUIRED)
+        for bad_min in (1.5, True, "3"):
+            with self.assertRaises(S.SignetError):
+                S.verify_lock_tx(lock_tx(), TIP, VAULT, REQUIRED,
+                                 min_confirmations=bad_min)
+
     def test_absurd_tip_height_refused(self):
         # Until 2026-12-14 _confirmed had no ceiling: a
         # caller-supplied --tip-height of 10^18 derived ~10^18

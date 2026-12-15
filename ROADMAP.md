@@ -2744,6 +2744,28 @@
   Python test (538 total), `simulate.py` exit 0. Next unchanged:
   broadcast + lock-chain, mint, burn, release for mSPY, then
   mAAPL.
+- Block-hash pin judged at the source + booking DONE
+  2026-12-15 (Mirror loop, auto-upload regime): premise check on
+  the WP5 bottleneck while the mSPY lock broadcast still waits
+  on operator-machine approval (re-attempted this round: the
+  POST was not performed; width frozen, no new asset). The
+  heights were ceilinged and cross-checked, but the block hash
+  they pin to was copied into evidence unjudged: a saved
+  `--tx-json` payload with `status.block_hash` missing or
+  malformed booked cleanly on all four `verify_*` paths, and a
+  missing pin silently disabled the lock-unspent recheck's
+  same-block comparison downstream (`if pinned_block` skipped
+  it), so a pre-guard or hand-edited record rechecked against
+  any block the API named (both reproduced). `_confirmed` now
+  judges the hash with the height and returns it lowercased,
+  all four ledger booking paths refuse pin-less evidence
+  (`_require_block_pin`), and the recheck refuses a lock whose
+  pin was never recorded instead of passing unchecked. Same
+  sweep: lock value above MAX_MONEY, and float/bool
+  `required_sats` / `min_confirmations` thresholds, refuse in
+  the JSON leg like everywhere else. 3 new Python tests (541
+  total), `simulate.py` exit 0. Next unchanged: broadcast +
+  lock-chain, mint, burn, release for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

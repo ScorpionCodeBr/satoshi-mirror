@@ -349,17 +349,43 @@ def _require_fee_cap(max_onchain_fee_sats, allow_none=False):
 
 
 def _confirmed(tx, tip_height, min_confirmations, label):
-    """(block_height, confirmations) derived from the tip, or raise."""
+    """(block_height, confirmations, block_hash), or raise.
+
+    The block hash is judged here, with the height, because it
+    is the pin every later check holds the chain to: the
+    Merkle proof binds to it on the fetched path, and the
+    mint/burn/liquidation lock-unspent recheck must find the
+    lock in that same block. Until 2026-12-15 the verify_*
+    functions copied ``status.block_hash`` into the evidence
+    unjudged, so a saved ``--tx-json`` payload (or any direct
+    caller) with the hash missing or malformed booked cleanly
+    -- and a missing pin silently disabled the recheck's
+    same-block comparison downstream, where ``if pinned_block``
+    skipped it (both reproduced). A confirmed tx names its
+    block or it is not evidence. ``min_confirmations`` is
+    judged as an int for the same reason: a float or bool
+    threshold is a caller bug, not a policy.
+    """
     txid = tx.get("txid")
     if not _is_txid(txid):
         raise SignetError("transaction payload has no valid txid")
-    status = tx.get("status") or {}
-    if not status.get("confirmed"):
+    if not _is_int(min_confirmations) or min_confirmations < 1:
+        raise SignetError("min_confirmations must be at least 1")
+    status = tx.get("status")
+    if not isinstance(status, dict) or not status.get("confirmed"):
         raise SignetError(f"{label} tx {txid} is not confirmed yet")
     block_height = status.get("block_height")
     if not _is_int(block_height) \
             or not 0 <= block_height <= MAX_TIP_HEIGHT:
         raise SignetError("confirmed tx has no valid block_height")
+    block_hash = status.get("block_hash")
+    if not _is_txid(block_hash):
+        raise SignetError(
+            f"confirmed {label} tx {txid} carries no valid "
+            "block_hash (64 hex); without the block pin the "
+            "confirmation cannot be held to one block by the "
+            "Merkle proof or the lock-unspent recheck, "
+            "refusing to record it as evidence")
     if not _is_int(tip_height) or not 0 <= tip_height <= MAX_TIP_HEIGHT:
         raise SignetError(
             f"tip height {tip_height!r} is outside "
@@ -374,7 +400,7 @@ def _confirmed(tx, tip_height, min_confirmations, label):
         raise SignetError(
             f"{label} has {confirmations} confirmation(s), "
             f"needs {min_confirmations}")
-    return block_height, confirmations
+    return block_height, confirmations, block_hash.lower()
 
 
 def verify_lock_tx(tx, tip_height, vault_address, required_sats,
@@ -389,9 +415,9 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
         raise SignetError(
             f"vault address {vault_address!r} is not a Signet tb1 address; "
             "this prototype never touches mainnet")
-    if required_sats <= 0:
+    if not _is_int(required_sats) or required_sats <= 0:
         raise SignetError("required lock must be positive")
-    if min_confirmations < 1:
+    if not _is_int(min_confirmations) or min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     if not isinstance(tx, dict):
         raise SignetError("transaction payload is not an object")
@@ -402,8 +428,7 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
         raise SignetError(
             f"API returned tx {txid}, not the requested {expected_txid}")
 
-    status = tx.get("status") or {}
-    block_height, confirmations = _confirmed(
+    block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "lock")
 
     vouts = tx.get("vout")
@@ -427,10 +452,19 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
             f"vault output script type {script_type!r} is not a vault "
             f"shape {VAULT_SCRIPT_TYPES}")
     value = vout.get("value")
-    if not isinstance(value, int) or value < required_sats:
+    if not _is_int(value) or value < required_sats:
         raise SignetError(
             f"vault output holds {value!r} sats, below the required "
             f"{required_sats} sats")
+    if value > MAX_MONEY_SATS:
+        # The raw-tx parser and the ledger both refuse an output
+        # above MAX_MONEY; the JSON leg must not mint evidence
+        # for one either (a saved payload claiming 10**30 sats
+        # verified cleanly until 2026-12-15, reproduced).
+        raise SignetError(
+            f"vault output holds {value} sats, above Bitcoin's "
+            f"MAX_MONEY ({MAX_MONEY_SATS} sats, 21M BTC); no "
+            "such output exists to book")
 
     return {
         "txid": txid.lower(),
@@ -439,7 +473,7 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
         "locked_sats": value,
         "script_type": script_type,
         "block_height": block_height,
-        "block_hash": status.get("block_hash"),
+        "block_hash": block_hash,
         "confirmations": confirmations,
         "source": _require_api_source(source),
     }
@@ -476,7 +510,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
         raise SignetError(
             "expected release must be positive and no more than the lock")
     _require_fee_cap(max_onchain_fee_sats)
-    if min_confirmations < 1:
+    if not _is_int(min_confirmations) or min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     if not isinstance(tx, dict):
         raise SignetError("transaction payload is not an object")
@@ -489,8 +523,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
     if txid.lower() == lock_txid.lower():
         raise SignetError("release tx is the lock tx itself")
 
-    status = tx.get("status") or {}
-    block_height, confirmations = _confirmed(
+    block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "release")
 
     vins = tx.get("vin")
@@ -557,7 +590,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
         # because the 1-in/1-out shape has no change output.
         "miner_fee_sats": locked_sats - paid,
         "block_height": block_height,
-        "block_hash": status.get("block_hash"),
+        "block_hash": block_hash,
         "confirmations": confirmations,
         "source": _require_api_source(source),
     }
@@ -600,7 +633,7 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
             f"(>= {MIN_TIMESTAMP_LOCKTIME}), not "
             f"{expected_locktime_unix!r}")
     _require_fee_cap(max_onchain_fee_sats)
-    if min_confirmations < 1:
+    if not _is_int(min_confirmations) or min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     if not isinstance(tx, dict):
         raise SignetError("transaction payload is not an object")
@@ -618,8 +651,7 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
             f"recorded {expected_locktime_unix}; a spend without "
             "the agreed timelock is not the pre-signed refund")
 
-    status = tx.get("status") or {}
-    block_height, confirmations = _confirmed(
+    block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "refund")
 
     vins = tx.get("vin")
@@ -689,7 +721,7 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
         "onchain_fee_sats": onchain_fee,
         "miner_fee_sats": onchain_fee,
         "block_height": block_height,
-        "block_hash": status.get("block_hash"),
+        "block_hash": block_hash,
         "confirmations": confirmations,
         "source": _require_api_source(source),
     }
@@ -730,7 +762,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
     if not _is_int(locked_sats) or locked_sats <= 0:
         raise SignetError("locked amount must be positive")
     _require_fee_cap(max_onchain_fee_sats)
-    if min_confirmations < 1:
+    if not _is_int(min_confirmations) or min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     if not isinstance(tx, dict):
         raise SignetError("transaction payload is not an object")
@@ -748,8 +780,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
             "the only timelocked spend of this UTXO is the "
             "pre-signed refund, which is never a seizure")
 
-    status = tx.get("status") or {}
-    block_height, confirmations = _confirmed(
+    block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "seizure")
 
     vins = tx.get("vin")
@@ -822,7 +853,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
         "miner_fee_sats": miner_fee,
         "onchain_fee_sats": miner_fee,
         "block_height": block_height,
-        "block_hash": status.get("block_hash"),
+        "block_hash": block_hash,
         "confirmations": confirmations,
         "source": _require_api_source(source),
     }

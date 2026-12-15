@@ -872,6 +872,32 @@ def _require_exact_shape(evidence, shape, label):
             "content as chain evidence")
 
 
+def _require_block_pin(evidence, label):
+    """Chain evidence must name the block it confirmed in.
+
+    ``signet._confirmed`` judges the hash at the source, but
+    the booking paths also accept a hand-built evidence dict,
+    and until 2026-12-15 a missing or malformed ``block_hash``
+    booked cleanly on all four ``*_verified`` paths
+    (reproduced). For the lock that is worse than a cosmetic
+    gap: the recorded hash is the pin the mint/burn/
+    liquidation lock-unspent recheck compares against, and a
+    missing pin silently disabled that same-block comparison
+    downstream. Evidence without its block pin is not
+    chain-checked evidence.
+    """
+    block_hash = evidence.get("block_hash") \
+        if isinstance(evidence, dict) else None
+    if not isinstance(block_hash, str) or len(block_hash) != 64 \
+            or any(c not in "0123456789abcdef"
+                   for c in block_hash.lower()):
+        raise LedgerError(
+            f"{label} carries no valid block_hash (64 hex); "
+            "a confirmation that does not name its block "
+            "cannot be held to one block later, refusing to "
+            "book it as chain-checked evidence")
+
+
 def _require_int(value, label, minimum=None, maximum=None):
     """Integer-domain guard for cents / sats / bps / unix times.
 
@@ -5710,7 +5736,26 @@ class Ledger:
                 f"{lock_ev.get('vout_index')}; evidence "
                 "about another output proves nothing here")
         pinned_block = lock_ev.get("block_hash")
-        if pinned_block and (ev.get("block_hash") or "") \
+        if not isinstance(pinned_block, str) \
+                or len(pinned_block) != 64 or any(
+                    c not in "0123456789abcdef"
+                    for c in pinned_block.lower()):
+            # Until 2026-12-15 a missing pin skipped the
+            # same-block comparison below entirely (`if
+            # pinned_block`), so lock evidence booked without
+            # its block hash (the saved --tx-json path copied
+            # it unjudged) rechecked against any block the API
+            # named. No pin, no recheck: the booking paths
+            # refuse pin-less evidence now, and a pre-guard or
+            # hand-edited record refuses here instead of
+            # passing unchecked.
+            raise LedgerError(
+                "lock evidence carries no valid block_hash pin "
+                f"({pinned_block!r}); refusing to {action} on a "
+                "lock whose confirmation block was never "
+                "recorded -- the same-block recheck would have "
+                "nothing to hold the chain to")
+        if (ev.get("block_hash") or "") \
                 .lower() != pinned_block.lower():
             raise LedgerError(
                 "lock-unspent evidence puts the lock in "
@@ -6449,6 +6494,7 @@ class Ledger:
         _require_int(now_unix, "lock time", 0)
         _require_exact_shape(
             evidence, LOCK_EVIDENCE_FIELDS, "lock evidence")
+        _require_block_pin(evidence, "lock evidence")
         vault = self._vault(vault_id)
         self._require_broadcast_record(vault, "book a lock")
         self._require_bound_vault_address(
@@ -7104,6 +7150,7 @@ class Ledger:
         _require_int(now_unix, "release time", 0)
         _require_exact_shape(
             evidence, RELEASE_EVIDENCE_FIELDS, "release evidence")
+        _require_block_pin(evidence, "release evidence")
         vault = self._vault(vault_id)
         self._require_authorisation_record(vault, "release")
         self._require_broadcast_record(vault, "release")
@@ -7332,6 +7379,7 @@ class Ledger:
         _require_exact_shape(
             evidence, REFUND_SETTLEMENT_EVIDENCE_FIELDS,
             "refund settlement evidence")
+        _require_block_pin(evidence, "refund settlement evidence")
         vault = self._vault(vault_id)
         self._require_refund_settleable(vault, "refund-chain")
         self._require_recorded_refund_settlement(
@@ -7542,6 +7590,7 @@ class Ledger:
         _require_int(now_unix, "seizure settlement time", 0)
         _require_exact_shape(
             evidence, SEIZURE_EVIDENCE_FIELDS, "seizure evidence")
+        _require_block_pin(evidence, "seizure evidence")
         vault = self._vault(vault_id)
         if vault["state"] not in ("LIQUIDATED", "DEFAULTED"):
             raise LedgerError(
