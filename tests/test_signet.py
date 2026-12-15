@@ -1187,6 +1187,33 @@ class TestRawLockBroadcast(unittest.TestCase):
                 opener=self._http_error_opener(
                     502, b"txn-already-in-mempool"))
 
+    def test_already_known_behind_long_error_prefix(self):
+        # The marker search must cover the whole capped error
+        # body, not a 300-char display snippet, and an oversized
+        # body is truncated at the cap instead of refused: a long
+        # proxy/HTML prefix before Core's already-known answer
+        # used to hide it (outcome-unknown forever), and a body
+        # past the 4 KiB cap discarded the answer entirely.
+        for body in (
+                b"x" * 400 + b" txn-already-in-mempool",
+                b"x" * 4_000 + b" txn-already-known"
+                + b" y" * 2_000):
+            ev = S.broadcast_lock_tx(
+                raw_lock(), VAULT_TAPROOT, REQUIRED,
+                opener=self._http_error_opener(400, body),
+                api_base="https://blockstream.info/signet/api")
+            self.assertTrue(ev["broadcast"])
+        # A definitive rejection behind a long prefix still
+        # reports only a bounded snippet to the operator.
+        with self.assertRaises(
+                S.SignetBroadcastUnknownError) as caught:
+            S.broadcast_lock_tx(
+                raw_lock(), VAULT_TAPROOT, REQUIRED,
+                opener=self._http_error_opener(
+                    400, b"z" * 2_000
+                    + b" bad-txns-inputs-missingorspent"))
+        self.assertLess(len(str(caught.exception)), 600)
+
     def _proposed(self):
         ledger = L.Ledger()
         vault = ledger.propose("mSPY", 1_000, 4_750_000, NOW,

@@ -2246,14 +2246,37 @@ _ALREADY_KNOWN_MARKERS = (
 
 
 def _broadcast_error_body(exc, url):
-    """Bounded, printable snippet of an HTTP error body, or ''."""
+    """Bounded, printable HTTP error body text, or ''.
+
+    Unlike evidence bodies, an error body is truncated at the cap
+    instead of refused: a long proxy/HTML prefix must not hide a
+    Core already-known answer later in the body, and the marker
+    search runs over the whole capped text -- only the operator
+    report is shortened (in ``_post_broadcast``). The total
+    deadline still applies, so a slow-dripped error body yields
+    '' rather than holding the round open.
+    """
+    read_chunk = getattr(exc, "read1", None)
+    if not callable(read_chunk):
+        read_chunk = exc.read
+    start = time.monotonic()
+    chunks = []
+    total = 0
     try:
-        raw = _read_bounded(exc, url, MAX_BROADCAST_ECHO_BYTES)
+        while total < MAX_BROADCAST_ECHO_BYTES:
+            if time.monotonic() - start > FETCH_DEADLINE_SECS:
+                return ""
+            chunk = read_chunk(
+                min(65_536, MAX_BROADCAST_ECHO_BYTES - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
     except Exception:
         return ""
-    text = raw.decode("utf-8", "replace")
+    text = b"".join(chunks).decode("utf-8", "replace")
     text = "".join(c if c.isprintable() else " " for c in text)
-    return " ".join(text.split())[:300]
+    return " ".join(text.split())
 
 
 def _post_broadcast(evidence, raw_hex, opener, api_base):
@@ -2290,7 +2313,7 @@ def _post_broadcast(evidence, raw_hex, opener, api_base):
             return evidence
         raise SignetBroadcastUnknownError(
             f"Signet broadcast failed ({exc}"
-            + (f": {detail}" if detail else "")
+            + (f": {detail[:300]}" if detail else "")
             + f"); outcome unknown — check txid "
             f"{evidence['txid']} before retrying",
             evidence["txid"]) from exc

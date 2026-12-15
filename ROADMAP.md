@@ -2649,6 +2649,23 @@
   alike (one `_post_broadcast`). 2 new Python tests (533 total),
   `simulate.py` exit 0. Next unchanged: broadcast + lock-chain,
   mint, burn, release for mSPY, then mAAPL.
+- Already-known behind a long error prefix DONE 2026-12-15
+  (Mirror loop, auto-upload regime): premise check on the WP5
+  bottleneck while the mSPY lock broadcast waits on
+  operator-machine approval (re-attempted this round: the POST
+  was not performed, and `lock-chain` via blockstream.info
+  confirms the signed lock txid is not on chain yet; width
+  frozen, no new asset). The idempotent re-broadcast searched
+  only a 300-char display snippet of the HTTP 400 body, and a
+  body past the 4 KiB cap was refused whole, so a long
+  proxy/HTML prefix before Core's already-known answer hid it
+  and the resolution path surfaced as outcome-unknown again
+  (both reproduced). Error bodies are now truncated at the cap
+  instead of refused, the marker search covers the whole capped
+  text, and only the operator report is shortened to 300 chars;
+  the total deadline still applies. 1 new Python test (534
+  total), `simulate.py` exit 0. Next unchanged: broadcast +
+  lock-chain, mint, burn, release for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
