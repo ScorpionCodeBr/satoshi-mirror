@@ -874,6 +874,20 @@ def parse_btc_ohlc_json(text, now_unix):
             f"{sorted(k for k in result if k != 'last')}, not "
             f"{KRAKEN_PAIR_KEY!r}; refusing a price for the "
             "wrong asset")
+    # Completed minutes only: a candle starting at S is complete
+    # at S+60. The newest usable start is the last minute that
+    # has fully elapsed. Only these window minutes are priced,
+    # so only their VWAPs are judged: Kraken prints VWAP 0.0
+    # for a zero-volume minute, and the venue returns ~720
+    # candles (12 h) -- one tradeless minute hours before the
+    # window refused the whole collateral leg (reproduced live
+    # 15 Dec 2026, minute 1797322620). Shape, epoch and
+    # duplicate checks still cover every row, so a malformed
+    # second print of a window minute still refuses.
+    newest_start = (now_unix // 60 - 1) * 60
+    starts = [newest_start - 60 * i
+              for i in range(BTC_TWAP_MINUTES - 1, -1, -1)]
+    window = set(starts)
     candles = {}
     for row in series[0]:
         # No skipped candles: a malformed second print of a
@@ -887,6 +901,14 @@ def parse_btc_ohlc_json(text, now_unix):
                 f"BTC OHLC candle {row!r} is not an 8-field "
                 "row; refusing to skip it")
         start = _require_epoch(row[0], "BTC OHLC candle time")
+        if start in candles:
+            raise OracleError(
+                f"BTC OHLC series prints minute {start} "
+                "twice; refusing to let row order pick "
+                "the VWAP")
+        if start not in window:
+            candles[start] = None
+            continue
         if not isinstance(row[5], str):
             raise OracleError(
                 f"BTC OHLC VWAP for minute {start} is not a "
@@ -897,18 +919,7 @@ def parse_btc_ohlc_json(text, now_unix):
             raise OracleError(
                 f"BTC OHLC VWAP {vwap} for minute {start} is "
                 "not positive")
-        if start in candles:
-            raise OracleError(
-                f"BTC OHLC series prints minute {start} "
-                "twice; refusing to let row order pick "
-                "the VWAP")
         candles[start] = vwap
-    # Completed minutes only: a candle starting at S is complete
-    # at S+60. The newest usable start is the last minute that
-    # has fully elapsed.
-    newest_start = (now_unix // 60 - 1) * 60
-    starts = [newest_start - 60 * i
-              for i in range(BTC_TWAP_MINUTES - 1, -1, -1)]
     missing = [s for s in starts if s not in candles]
     if missing:
         raise OracleError(
@@ -942,6 +953,8 @@ def parse_coinbase_candles_json(text, now_unix):
     payload = _strict_json_loads(text, "Coinbase candles response")
     if not isinstance(payload, list):
         raise OracleError("Coinbase candles response is not a list")
+    starts = _completed_minute_starts(now_unix)
+    window = set(starts)
     closes = {}
     for row in payload:
         # Same no-skip rule as the Kraken leg: Coinbase's
@@ -953,6 +966,16 @@ def parse_coinbase_candles_json(text, now_unix):
                 f"Coinbase candle {row!r} is not a 6-field "
                 "row; refusing to skip it")
         start = _require_epoch(row[0], "Coinbase candle time")
+        if start in closes:
+            raise OracleError(
+                f"Coinbase candles print minute {start} "
+                "twice; refusing to let row order pick "
+                "the close")
+        if start not in window:
+            # Same window-only value judgement as the Kraken
+            # leg: only the priced minutes' closes are judged.
+            closes[start] = None
+            continue
         if isinstance(row[4], bool) or not isinstance(
                 row[4], (int, float)):
             raise OracleError(
@@ -964,13 +987,7 @@ def parse_coinbase_candles_json(text, now_unix):
             raise OracleError(
                 f"Coinbase close {close} for minute {start} "
                 "is not positive")
-        if start in closes:
-            raise OracleError(
-                f"Coinbase candles print minute {start} "
-                "twice; refusing to let row order pick "
-                "the close")
         closes[start] = close
-    starts = _completed_minute_starts(now_unix)
     missing = [s for s in starts if s not in closes]
     if missing:
         raise OracleError(

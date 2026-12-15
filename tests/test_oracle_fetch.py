@@ -331,6 +331,31 @@ class TestBtcTwap(unittest.TestCase):
         with self.assertRaises(O.OracleError):  # garbage
             O.parse_btc_ohlc_json("nope", BTC_NOW)
 
+    def test_zero_volume_minute_outside_window_ignored(self):
+        # Kraken prints VWAP 0.0 for a tradeless minute and
+        # returns ~720 candles; one zero-volume minute hours
+        # before the 5-minute window refused the whole
+        # collateral leg live (15 Dec 2026). Only window
+        # minutes are priced, so only their values are judged;
+        # a zero inside the window still refuses.
+        payload = json.loads(btc_ohlc_json(self.VWAPS))
+        payload["result"]["XXBTZUSD"].insert(
+            0, [BTC_NOW - 3600, "0", "0", "0", "0", "0.0", "0", 0])
+        observed, cents = O.parse_btc_ohlc_json(
+            json.dumps(payload), BTC_NOW)
+        self.assertEqual(cents, 4_752_000)
+        with self.assertRaises(O.OracleError):
+            O.parse_btc_ohlc_json(
+                btc_ohlc_json(["0.0"] + self.VWAPS[1:]), BTC_NOW)
+        rows = json.loads(coinbase_json(["47500.00"] * 5))
+        rows.append([BTC_NOW - 3600, 0, 0, 0, 0, 0])
+        self.assertEqual(
+            O.parse_coinbase_candles_json(json.dumps(rows), BTC_NOW),
+            4_750_000)
+        with self.assertRaises(O.OracleError):
+            O.parse_coinbase_candles_json(
+                coinbase_json(["0"] + ["47500.00"] * 4), BTC_NOW)
+
     def test_signed_btc_attestation_verifies_in_ledger(self):
         # Coinbase closes average US$ 47,567.52 -- 10 bps over
         # the Kraken VWAP TWAP (47,520.00) -- so the attested

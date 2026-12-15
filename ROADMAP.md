@@ -2885,6 +2885,31 @@
   1 new Python test (557 total), `simulate.py` exit 0. Next
   unchanged: broadcast + lock-chain, mint, burn, release for
   mSPY, then mAAPL.
+- BTC collateral leg unblocked + mAAPL leg prepared DONE
+  2026-12-15 (Mirror loop, auto-upload regime): the mSPY lock
+  broadcast still waits on operator-machine approval
+  (re-attempted: HTTP 403 policy_denied, POST not performed,
+  signed lock 5400ac14 still not on chain), so the next
+  attackable WP5 step ran instead. Preparing it exposed a
+  live blocker: `oracle_fetch.py BTCUSD` refused outright --
+  Kraken prints VWAP 0.0 for a zero-volume minute and
+  returns ~720 candles, and the parser judged every candle's
+  VWAP, so one tradeless minute hours before the 5-minute
+  TWAP window (minute 1797322620) killed the collateral leg
+  mint depends on. Only window minutes are priced, so only
+  their values are judged now (Kraken VWAP and Coinbase
+  close alike; shape/epoch/duplicate checks still cover
+  every row, a zero inside the window still refuses); the
+  leg then attested live (US$ 45,752.63, 6 bps spread).
+  With it, the mAAPL round trip is prepared offline: US$ 9
+  proposed at that TWAP (lock 35,408 sats, vault
+  tb1p4d0f...0al4), lock signed (txid f357cea7...3fff,
+  change 957, fee 1,530), 7-day timelocked refund pre-signed
+  and recorded (signature verified), lock-broadcast dry-run
+  clean. Both locks now wait only on the same approval.
+  1 new Python test (558 total), `simulate.py` exit 0. Next
+  unchanged: broadcast + lock-chain, mint, burn, release for
+  mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
