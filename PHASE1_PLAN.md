@@ -356,8 +356,10 @@ vault creation (Bishop/Revault pattern), so no soft fork is
 needed; CTV/CCV would express the same pattern without
 pre-signing if they ever activate.
 
-**Status 2026-12-15 (Mirror loop, WP2c built offline — on-Signet
-acceptance is the next step).** `prototype/vault/src/clawback.rs`,
+**Status 2026-12-15 (Mirror loop, WP2c built offline, then
+operator surface + checked broadcast + clawback leg of the
+on-Signet acceptance closed; final leg waiting out its delay).**
+`prototype/vault/src/clawback.rs`,
 8 new Rust tests (70 total), clippy and fmt clean. The staging
 script is `OP_IF <delay> OP_CHECKSEQUENCEVERIFY OP_DROP OP_2
 <pk1> <pk2> OP_2 OP_CHECKMULTISIG OP_ELSE <recovery_pk>
@@ -378,9 +380,26 @@ Stated limits: pre-signed fees are fixed at creation and there
 is no CPFP anchor output in this slice (Revault adds one —
 recorded next hardening step); the recovery key is a single key
 that must stay colder than the vault keys; an unwatched delay
-protects nothing. Acceptance still to run on Signet: fund →
-trigger → clawback inside the delay, and trigger → wait →
-final.
+protects nothing. The operator surface is `mirror-vault
+clawback-presign` (user+HP+recovery secrets on stdin, recovery
+key refused if it shares an x-coordinate with a vault key,
+whole chain self-verified from the witness bytes) and the
+checked broadcast path is `signet.broadcast_clawback_trigger_tx`
+/ `signet.broadcast_staging_spend_tx` (staging script, branch
+selector, sequence, delay push minimality and every ECDSA
+signature judged locally before the POST; 7 new Python tests,
+582 total). On-Signet acceptance, two fresh 12,000-sat vaults
+at 2 sat/vB with the 6-block delay floor as a test parameter
+(not the owner's chosen value), both chains pre-signed before
+their locks broadcast: clawback leg closed — lock `0c0a740f…`
+confirmed block 335322, trigger `da0647bb…` paid 11,700 to
+staging and clawback `1797a42c…` paid 11,440 to recovery, both
+confirmed block 335323, six blocks before the final path could
+become valid; final leg in flight — lock `c368c7bc…` block
+335322, trigger `e4e454b1…` paid 11,700 to staging block
+335323, presigned final `2d76d272…` (pays 11,402) broadcasts
+once the delay elapses. WP2c acceptance closes when that
+final confirms.
 
 ### WP3 — Single-oracle attestation service
 

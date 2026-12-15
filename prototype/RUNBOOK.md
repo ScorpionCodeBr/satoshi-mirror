@@ -112,6 +112,31 @@ signatures verified locally over BIP 143 before sending).
 The ledger still books Taproot vaults only; P2WSH has no
 ledger lifecycle yet.
 
+The WP2c delay-plus-clawback chain is presigned with
+`mirror-vault clawback-presign <lock_txid> <vout>
+<locked_sats> <delay_blocks> <recovery_signet_address>
+<destination_signet_address> <fee_rate_sat_vb>` (user, HP
+and recovery secret hex lines on stdin; stdout: staging
+address, then trigger/clawback/final raw tx, txid, paid and
+fee each). Presign BEFORE broadcasting the lock -- the lock
+txid is already known from `lock-sign`, and the recovery
+path must exist before the coins move. The recovery key
+must differ from both vault keys. Broadcast goes through
+the checked `signet.broadcast_clawback_trigger_tx` /
+`signet.broadcast_staging_spend_tx` paths, which judge the
+staging script, branch selector, sequence and every ECDSA
+signature locally before sending. The delay length and the
+watcher duty are the project owner's open decisions; the
+acceptance run used the 6-block floor as a test parameter,
+not as the chosen value. That run (2026-12-15, two fresh
+12,000-sat vaults at 2 sat/vB): clawback leg lock
+0c0a740f... (block 335322), trigger da0647bb... paid 11,700
+to staging, clawback 1797a42c... paid 11,440 to recovery
+(both block 335323); final leg lock c368c7bc... (block
+335322), trigger e4e454b1... paid 11,700 to staging (block
+335323), presigned final 2d76d272... pays 11,402 once the
+delay elapses.
+
 ## 3. One mint/burn round trip (run for mSPY, then mAAPL)
 
 The default ledger is `prototype/ledger-state.json`, anchored

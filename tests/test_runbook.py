@@ -43,6 +43,7 @@ class TestRunbookCommandsExist(unittest.TestCase):
         for binary, modes in (
                 ("mirror-vault", ("pubkey", "address", "lock-sign", "mint-sign",
                                   "burn-sign", "release-sign",
+                                  "clawback-presign",
                                   "refund-sign", "seizure-sign")),
                 ("mirror-mldsa", ("pubkey", "sign"))):
             with open(os.path.join(

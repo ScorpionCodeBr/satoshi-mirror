@@ -61,6 +61,33 @@
 //!             script], signatures in BIP 67 key order
 //!             regardless of stdin order. Self-verified before
 //!             emitting, like release-sign.)
+//!   mirror-vault clawback-presign <lock_txid> <vout>
+//!                             <locked_sats> <delay_blocks>
+//!                             <recovery_signet_address>
+//!                             <destination_signet_address>
+//!                             <fee_rate_sat_vb>
+//!     stdin:  user_secret_key_hex, hp_secret_key_hex,
+//!             recovery_secret_key_hex
+//!     stdout: staging_signet_address,
+//!             trigger_raw_tx_hex, trigger_txid, staging_sats,
+//!             trigger_fee_sats, clawback_raw_tx_hex,
+//!             clawback_txid, clawback_paid_sats,
+//!             clawback_fee_sats, final_raw_tx_hex, final_txid,
+//!             final_paid_sats, final_fee_sats
+//!             (WP2c delay-plus-clawback: pre-signs the whole
+//!             trigger/clawback/final chain at vault creation,
+//!             before the lock broadcasts -- the lock txid is
+//!             already known then. The trigger spends the WP2b
+//!             P2WSH 2-of-2 vault into the staging output; the
+//!             clawback sweeps staging to the recovery address
+//!             immediately under the recovery key alone; the
+//!             final pays the destination only after
+//!             delay_blocks (BIP 68). All three signatures are
+//!             self-verified from the finished witness bytes
+//!             before emitting. The recovery key must differ
+//!             from both vault keys -- a recovery key that is
+//!             also a vault key collapses the two paths into
+//!             one holder.)
 //!   mirror-vault refund-sign <lock_txid> <vout> <locked_sats>
 //!                            <user_signet_address> <fee_rate_sat_vb>
 //!                            <locktime_unix>
@@ -108,6 +135,9 @@ use bitcoin::key::CompressedPublicKey;
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{
     Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+};
+use mirror_vault::clawback::{
+    presign_clawback_vault, staging_address, MAX_DELAY_BLOCKS, MIN_DELAY_BLOCKS,
 };
 use mirror_vault::musig::aggregate_keys;
 use mirror_vault::p2wsh::{
@@ -275,6 +305,12 @@ fn require_argv_values(args: &[String]) -> Result<(), String> {
             (3, "locked_sats", false),
             (4, "fee_rate_sat_vb", false),
         ],
+        "clawback-presign" => &[
+            (2, "vout", true),
+            (3, "locked_sats", false),
+            (4, "delay_blocks", true),
+            (7, "fee_rate_sat_vb", false),
+        ],
         _ => &[],
     };
     for (index, what, is_u32) in uints {
@@ -315,6 +351,18 @@ fn require_argv_values(args: &[String]) -> Result<(), String> {
             require_signet_address(&args[5], "residual")?;
         } else {
             require_signet_address(&args[4], "user")?;
+        }
+    }
+    if mode == "clawback-presign" {
+        Txid::from_str(&args[1]).map_err(|e| format!("invalid lock txid: {e}"))?;
+        require_signet_address(&args[5], "recovery")?;
+        require_signet_address(&args[6], "destination")?;
+        let delay: u32 = parse_canonical_uint(&args[4], "delay_blocks")?;
+        if !(MIN_DELAY_BLOCKS..=MAX_DELAY_BLOCKS).contains(&delay) {
+            return Err(format!(
+                "delay_blocks {delay} is outside {MIN_DELAY_BLOCKS}..={MAX_DELAY_BLOCKS} \
+                 (hours minimum against a minutes-scale key derivation; BIP 68 block cap)"
+            ));
         }
     }
     if mode == "refund-sign" {
@@ -404,11 +452,16 @@ fn require_amount_domains(args: &[String]) -> Result<(), String> {
             }
             require_lock_domain(uint(5, "lock_sats")?, "lock_sats")?;
         }
-        "release-sign" | "p2wsh-release-sign" | "refund-sign" | "seizure-sign" => {
+        "release-sign" | "p2wsh-release-sign" | "refund-sign" | "seizure-sign"
+        | "clawback-presign" => {
             require_real_vout(2)?;
             let locked_sats = uint(3, "locked_sats")?;
             require_lock_domain(locked_sats, "locked_sats")?;
-            let fee_index = if mode == "seizure-sign" { 4 } else { 5 };
+            let fee_index = match mode {
+                "seizure-sign" => 4,
+                "clawback-presign" => 7,
+                _ => 5,
+            };
             if uint(fee_index, "fee_rate_sat_vb")? == 0 {
                 return Err(
                     "fee_rate_sat_vb must be positive; a zero-fee vault spend is non-standard to relay"
@@ -466,6 +519,13 @@ fn two_lines<'a>(lines: &'a [String], what: &str) -> Result<(&'a str, &'a str), 
     Ok((&lines[0], &lines[1]))
 }
 
+fn three_lines<'a>(lines: &'a [String], what: &str) -> Result<(&'a str, &'a str, &'a str), String> {
+    if lines.len() != 3 {
+        return Err(format!("{what} needs exactly 3 hex lines on stdin"));
+    }
+    Ok((&lines[0], &lines[1], &lines[2]))
+}
+
 /// Signet P2WPKH address for a key: where faucet coins land and
 /// where lock-sign sends change. The bitcoin crate pins secp256k1
 /// 0.29 while this binary signs with 0.31, so the boundary goes
@@ -491,10 +551,11 @@ fn require_argv_shape(args: &[String]) -> Result<(), String> {
         "lock-sign" | "refund-sign" => args.len() == 7,
         "mint-sign" | "burn-sign" => args.len() == 5,
         "release-sign" | "p2wsh-release-sign" => args.len() == 6,
+        "clawback-presign" => args.len() == 8,
         "seizure-sign" => args.len() >= 6,
         _ => {
             return Err(
-                "usage: mirror-vault pubkey|address|lock-sign|mint-sign|burn-sign|release-sign|p2wsh-release-sign|refund-sign|seizure-sign \
+                "usage: mirror-vault pubkey|address|lock-sign|mint-sign|burn-sign|release-sign|p2wsh-release-sign|clawback-presign|refund-sign|seizure-sign \
                  (secrets as hex lines on stdin; see module docs)"
                     .into(),
             )
@@ -519,6 +580,11 @@ fn require_argv_shape(args: &[String]) -> Result<(), String> {
                 "locked_sats"
             }
         ),
+        "clawback-presign" => "usage: mirror-vault clawback-presign <lock_txid> <vout> \
+             <locked_sats> <delay_blocks> <recovery_signet_address> \
+             <destination_signet_address> <fee_rate_sat_vb> \
+             (user, HP and recovery secret key hex on stdin)"
+            .into(),
         _ => format!(
             "usage: mirror-vault {mode} <lock_txid> <vout> \
              <locked_sats> {} \
@@ -868,6 +934,182 @@ fn run() -> Result<Vec<String>, String> {
                 tx.compute_txid().to_string(),
                 paid.to_string(),
                 (nominal - paid).to_string(),
+            ])
+        }
+        "clawback-presign" => {
+            // WP2c: pre-sign trigger/clawback/final at vault
+            // creation. The lock txid/vout name the WP2b P2WSH
+            // vault UTXO the trigger will spend; presigning
+            // before the lock broadcasts is the point -- the
+            // recovery path exists before the coins move.
+            if args.len() != 8 {
+                return Err(
+                    "usage: mirror-vault clawback-presign <lock_txid> <vout> \
+                     <locked_sats> <delay_blocks> <recovery_signet_address> \
+                     <destination_signet_address> <fee_rate_sat_vb> \
+                     (user, HP and recovery secret key hex on stdin)"
+                        .into(),
+                );
+            }
+            let lock_txid =
+                Txid::from_str(&args[1]).map_err(|e| format!("invalid lock txid: {e}"))?;
+            let vout: u32 = parse_canonical_uint(&args[2], "vout")?;
+            let locked_sats: u64 = parse_canonical_uint(&args[3], "locked_sats")?;
+            let delay_blocks: u32 = parse_canonical_uint(&args[4], "delay_blocks")?;
+            let recovery_address = Address::<NetworkUnchecked>::from_str(&args[5])
+                .map_err(|e| format!("invalid recovery address: {e}"))?
+                .require_network(Network::Signet)
+                .map_err(|e| format!("recovery address is not a Signet address: {e}"))?;
+            let destination_address = Address::<NetworkUnchecked>::from_str(&args[6])
+                .map_err(|e| format!("invalid destination address: {e}"))?
+                .require_network(Network::Signet)
+                .map_err(|e| format!("destination address is not a Signet address: {e}"))?;
+            let fee_rate: u64 = parse_canonical_uint(&args[7], "fee_rate_sat_vb")?;
+
+            let (a, b, c) = three_lines(&lines, mode)?;
+            let vault_secrets = [parse_secret(a)?, parse_secret(b)?];
+            let recovery_secret = parse_secret(c)?;
+            let mut vault_pubkeys =
+                vault_secrets.map(|sk| PublicKey::from_secret_key(&secp, &sk));
+            let recovery_pubkey = PublicKey::from_secret_key(&secp, &recovery_secret);
+            // x-only comparison, as in p2wsh-release-sign: a
+            // negated secret is the same holder. The recovery
+            // key must be a third holder, or whoever can claw
+            // back also co-signs the final path and the delay
+            // defends against nobody.
+            let xonly = |pk: &PublicKey| pk.x_only_public_key().0;
+            if xonly(&vault_pubkeys[0]) == xonly(&vault_pubkeys[1]) {
+                return Err(
+                    "user and HP keys share an x-coordinate (identical or negations); \
+                     a 2-of-2 vault needs two distinct keys"
+                        .into(),
+                );
+            }
+            if vault_pubkeys.iter().any(|pk| xonly(pk) == xonly(&recovery_pubkey)) {
+                return Err(
+                    "recovery key shares an x-coordinate with a vault key; \
+                     the clawback path needs a third, colder holder"
+                        .into(),
+                );
+            }
+            vault_pubkeys.sort_by_key(|pk| pk.serialize());
+            let vault_script = witness_script(&vault_pubkeys);
+            let presigned = presign_clawback_vault(
+                &lock_txid,
+                vout,
+                locked_sats,
+                &vault_script,
+                &vault_secrets,
+                &recovery_secret,
+                delay_blocks,
+                &recovery_address,
+                &destination_address,
+                Network::Signet,
+                fee_rate,
+            )?;
+            let staging_addr = staging_address(&presigned.staging_script, Network::Signet);
+            let staging_sats = presigned.trigger.output[0].value.to_sat();
+
+            // Self-verify the finished chain from the witness
+            // bytes, like p2wsh-release-sign: shape, branch
+            // selectors, sequences, destinations, and every
+            // signature against its script key over the BIP
+            // 143 sighash. A presigned chain that does not
+            // verify never leaves -- discovered at clawback
+            // time, it would be worthless.
+            let verify_witness_sig = |item: &[u8],
+                                      pubkey: &PublicKey,
+                                      sighash: &[u8; 32],
+                                      what: &str|
+             -> Result<(), String> {
+                let (sighash_byte, der) = item
+                    .split_last()
+                    .ok_or_else(|| format!("clawback self-check failed: empty {what}"))?;
+                if *sighash_byte != EcdsaSighashType::All as u8 {
+                    return Err(format!(
+                        "clawback self-check failed: {what} lacks SIGHASH_ALL"
+                    ));
+                }
+                let sig = EcdsaSignature::from_der(der).map_err(|e| {
+                    format!("clawback self-check failed: {what} is not DER: {e}")
+                })?;
+                verify_p2wsh_signature(pubkey, &sig, sighash)
+            };
+            let trigger = &presigned.trigger;
+            let clawback = &presigned.clawback;
+            let final_tx = &presigned.final_tx;
+            let shape_ok = trigger.input[0].previous_output == OutPoint::new(lock_txid, vout)
+                && trigger.output[0].script_pubkey == staging_addr.script_pubkey()
+                && trigger.input[0].witness.len() == 4
+                && trigger.input[0].witness[0].is_empty()
+                && &trigger.input[0].witness[3] == vault_script.as_bytes()
+                && clawback.input[0].previous_output
+                    == OutPoint::new(trigger.compute_txid(), 0)
+                && clawback.output[0].script_pubkey == recovery_address.script_pubkey()
+                && clawback.input[0].sequence == Sequence::MAX
+                && clawback.input[0].witness.len() == 3
+                && clawback.input[0].witness[1].is_empty()
+                && &clawback.input[0].witness[2] == presigned.staging_script.as_bytes()
+                && final_tx.input[0].previous_output
+                    == OutPoint::new(trigger.compute_txid(), 0)
+                && final_tx.output[0].script_pubkey == destination_address.script_pubkey()
+                && final_tx.input[0].sequence == Sequence(delay_blocks)
+                && final_tx.input[0].witness.len() == 5
+                && final_tx.input[0].witness[0].is_empty()
+                && final_tx.input[0].witness[3] == [0x01]
+                && &final_tx.input[0].witness[4] == presigned.staging_script.as_bytes()
+                && staging_addr.script_pubkey().as_bytes()[2..]
+                    == script_hash(&presigned.staging_script)[..];
+            if !shape_ok {
+                return Err("clawback self-check failed: finished chain shape".into());
+            }
+            let trigger_sighash = p2wsh_sighash(trigger, &vault_script, locked_sats)?;
+            for (item, pubkey) in trigger
+                .input[0]
+                .witness
+                .iter()
+                .skip(1)
+                .take(2)
+                .zip(vault_pubkeys.iter())
+            {
+                verify_witness_sig(item, pubkey, &trigger_sighash, "trigger signature")?;
+            }
+            let clawback_sighash =
+                p2wsh_sighash(clawback, &presigned.staging_script, staging_sats)?;
+            verify_witness_sig(
+                &clawback.input[0].witness[0],
+                &recovery_pubkey,
+                &clawback_sighash,
+                "clawback signature",
+            )?;
+            let final_sighash =
+                p2wsh_sighash(final_tx, &presigned.staging_script, staging_sats)?;
+            for (item, pubkey) in final_tx
+                .input[0]
+                .witness
+                .iter()
+                .skip(1)
+                .take(2)
+                .zip(vault_pubkeys.iter())
+            {
+                verify_witness_sig(item, pubkey, &final_sighash, "final signature")?;
+            }
+            let clawback_paid = clawback.output[0].value.to_sat();
+            let final_paid = final_tx.output[0].value.to_sat();
+            Ok(vec![
+                staging_addr.to_string(),
+                hex::encode(serialize(trigger)),
+                trigger.compute_txid().to_string(),
+                staging_sats.to_string(),
+                (locked_sats - staging_sats).to_string(),
+                hex::encode(serialize(clawback)),
+                clawback.compute_txid().to_string(),
+                clawback_paid.to_string(),
+                (staging_sats - clawback_paid).to_string(),
+                hex::encode(serialize(final_tx)),
+                final_tx.compute_txid().to_string(),
+                final_paid.to_string(),
+                (staging_sats - final_paid).to_string(),
             ])
         }
         "release-sign" | "refund-sign" | "seizure-sign" => {

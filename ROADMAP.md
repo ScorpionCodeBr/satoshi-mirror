@@ -3013,7 +3013,8 @@
   `simulate.py` exit 0. Phase 1 remainder: the emergency-pause
   trigger decision and the P2WSH-default-vault decision (both
   the owner's, already known), delay+clawback vault (R2/WP2c,
-  built offline -- entry below; on-Signet acceptance next),
+  clawback leg of the on-Signet acceptance closed, final leg
+  waiting out its delay -- entry below),
   then Phase 2 behind the rollup choice.
 - Delay-plus-clawback vault built offline (WP2c) DONE 2026-12-15
   (Mirror loop, auto-upload regime): the mempool race WP2b leaves
@@ -3033,9 +3034,30 @@
   selectors and per-path signature validity. The delay length
   and watcher duty stay the owner's decisions (SOTA memo
   section 6.2/6.3); pre-signed fees are fixed and there is no
-  CPFP anchor yet (recorded limit). Next: on-Signet acceptance
-  (fund -> trigger -> clawback inside the delay; trigger ->
-  wait -> final).
+  CPFP anchor yet (recorded limit).
+- Delay-plus-clawback operator surface + clawback leg on Signet
+  (WP2c) DONE 2026-12-15 (Mirror loop, auto-upload regime):
+  `mirror-vault clawback-presign` pre-signs the whole chain
+  (user+HP+recovery secrets on stdin; a recovery key sharing
+  an x-coordinate with a vault key is refused; every signature
+  self-verified from the finished witness bytes) and
+  `signet.broadcast_clawback_trigger_tx` /
+  `signet.broadcast_staging_spend_tx` judge the staging
+  script, branch selector, sequence, minimal delay push and
+  every ECDSA signature locally before the POST (7 new Python
+  tests, 582 total; `simulate.py` exit 0). Acceptance run, two
+  fresh 12,000-sat vaults at 2 sat/vB, 6-block delay floor as
+  a test parameter (not the owner's chosen value), both
+  chains pre-signed before their locks broadcast: clawback
+  leg closed -- lock 0c0a740f... block 335322, trigger
+  da0647bb... paid 11,700 to staging and clawback 1797a42c...
+  paid 11,440 to recovery, both block 335323, six blocks
+  before the final path could become valid. Final leg in
+  flight: lock c368c7bc... block 335322, trigger e4e454b1...
+  paid 11,700 to staging block 335323, presigned final
+  2d76d272... (pays 11,402) broadcasts once the delay
+  elapses; WP2c acceptance closes when it confirms. The
+  delay length and watcher duty stay the owner's decisions.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

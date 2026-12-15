@@ -1103,6 +1103,235 @@ class TestRawP2wshReleaseBroadcast(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+# -------------------------------------- WP2c: delay-plus-clawback broadcast
+
+def _compressed(point):
+    return (b"\x02" if point[1] % 2 == 0 else b"\x03") \
+        + point[0].to_bytes(32, "big")
+
+
+RECOVERY_KEY = _compressed(S._ec_mul(S._EC_G, 3))  # secret 3 fixture
+STAGING_DELAY = 144
+STAGING_SCRIPT = (
+    b"\x63\x02\x90\x00\xb2\x75\x52\x21" + P2WSH_KEYS[0]
+    + b"\x21" + P2WSH_KEYS[1] + b"\x52\xae\x67\x21"
+    + RECOVERY_KEY + b"\xac\x68")
+STAGING_ADDR = _bech32_encode(
+    "tb", 0, hashlib.sha256(STAGING_SCRIPT).digest())
+STAGING_SATS = 36_395   # trigger pays this at 10 sat/vB (150 vB)
+CLAWBACK_PAID = 35_095  # 130 vB at 10 sat/vB
+FINAL_PAID = 34_905     # 149 vB at 10 sat/vB
+
+
+def raw_staging_spend(path="clawback", paid=None, sequence=None,
+                      selector=None, script=STAGING_SCRIPT,
+                      destination=OWNER_PAYOUT_P2WPKH, sigs=None,
+                      prev_txid=TXID):
+    if paid is None:
+        paid = CLAWBACK_PAID if path == "clawback" else FINAL_PAID
+    if sequence is None:
+        sequence = 0xFFFFFFFF if path == "clawback" \
+            else STAGING_DELAY
+    dest_script = S.script_pubkey_for_address(destination)
+    sighash = S.p2wsh_release_sighash(
+        2, bytes.fromhex(prev_txid)[::-1], 0, sequence, paid,
+        dest_script, 0, STAGING_SATS, script)
+    secret_of = {bytes.fromhex(USER_PUBKEY): 1,
+                 bytes.fromhex(HP_PUBKEY): 2, RECOVERY_KEY: 3}
+    if path == "clawback":
+        if sigs is None:
+            sigs = [_ecdsa_sign(3, sighash, k=0xFEED)]
+        witness = [sigs[0], b"" if selector is None else selector,
+                   script]
+    else:
+        if sigs is None:
+            # Script keys sit at fixed offsets in the staging
+            # script (delay push is 3 bytes in this fixture).
+            sigs = [_ecdsa_sign(secret_of[script[8:41]], sighash),
+                    _ecdsa_sign(secret_of[script[42:75]], sighash,
+                                k=0xBADDCAFE)]
+        witness = [b"", sigs[0], sigs[1],
+                   b"\x01" if selector is None else selector, script]
+    raw = (2).to_bytes(4, "little") + b"\x00\x01"
+    raw += (b"\x01" + bytes.fromhex(prev_txid)[::-1]
+            + (0).to_bytes(4, "little") + b"\x00"
+            + sequence.to_bytes(4, "little"))
+    raw += (b"\x01" + paid.to_bytes(8, "little")
+            + bytes([len(dest_script)]) + dest_script)
+    raw += bytes([len(witness)])
+    for item in witness:
+        raw += bytes([len(item)]) + item
+    raw += (0).to_bytes(4, "little")
+    return raw.hex()
+
+
+def validate_staging(raw, path="clawback", **overrides):
+    args = dict(trigger_txid=TXID, staging_address=STAGING_ADDR,
+                staging_sats=STAGING_SATS,
+                destination_address=OWNER_PAYOUT_P2WPKH,
+                delay_blocks=STAGING_DELAY, path=path,
+                max_onchain_fee_sats=1_490,
+                expected_pubkeys=[USER_PUBKEY, HP_PUBKEY],
+                expected_recovery_pubkey=RECOVERY_KEY.hex())
+    args.update(overrides)
+    return S.validate_raw_staging_spend_tx(raw, **args)
+
+
+class TestRawStagingSpendBroadcast(unittest.TestCase):
+    def test_clawback_and_final_validate(self):
+        ev = validate_staging(raw_staging_spend("clawback"))
+        self.assertEqual(ev["kind"], "staging_clawback")
+        self.assertEqual(ev["paid_sats"], CLAWBACK_PAID)
+        self.assertEqual(ev["delay_blocks"], STAGING_DELAY)
+        self.assertEqual(ev["recovery_pubkey"],
+                         RECOVERY_KEY.hex())
+        ev = validate_staging(raw_staging_spend("final"),
+                              path="final")
+        self.assertEqual(ev["kind"], "staging_final")
+        self.assertEqual(ev["paid_sats"], FINAL_PAID)
+        self.assertTrue(ev["signature_verified"])
+
+    def test_wrong_path_shape_refused(self):
+        # A clawback witness judged as final (and the reverse)
+        # must not pass: the selector and sequence bind the path.
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend("clawback"),
+                             path="final")
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend("final"),
+                             path="clawback")
+        with self.assertRaises(S.SignetError):
+            validate_staging(
+                raw_staging_spend("clawback", selector=b"\x01"))
+        with self.assertRaises(S.SignetError):
+            validate_staging(
+                raw_staging_spend("final", selector=b""),
+                path="final")
+        with self.assertRaises(S.SignetError):
+            validate_staging(
+                raw_staging_spend("final", sequence=6),
+                path="final")
+        with self.assertRaises(S.SignetError):
+            validate_staging(
+                raw_staging_spend("clawback",
+                                  sequence=STAGING_DELAY))
+
+    def test_delay_fee_destination_and_keys_refused(self):
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend(),
+                             delay_blocks=143)
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend(),
+                             delay_blocks=5)
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend(paid=CLAWBACK_PAID - 1),
+                             max_onchain_fee_sats=1_300)
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend(),
+                             destination_address=OTHER)
+        with self.assertRaises(S.SignetError):
+            validate_staging(
+                raw_staging_spend(),
+                expected_recovery_pubkey=USER_PUBKEY)
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend(prev_txid="cd" * 32))
+
+    def test_recovery_key_equal_to_vault_key_refused(self):
+        # Same script shape, but the recovery key is a vault
+        # key: the clawback path collapses into one holder.
+        script = (
+            b"\x63\x02\x90\x00\xb2\x75\x52\x21" + P2WSH_KEYS[0]
+            + b"\x21" + P2WSH_KEYS[1] + b"\x52\xae\x67\x21"
+            + P2WSH_KEYS[0] + b"\xac\x68")
+        addr = _bech32_encode(
+            "tb", 0, hashlib.sha256(script).digest())
+        with self.assertRaises(S.SignetError):
+            validate_staging(
+                raw_staging_spend(script=script),
+                staging_address=addr,
+                expected_recovery_pubkey=P2WSH_KEYS[0].hex())
+
+    def test_nonminimal_delay_push_refused(self):
+        # 144 spelled in 3 bytes instead of the minimal 2.
+        script = (
+            b"\x63\x03\x90\x00\x00\xb2\x75\x52\x21" + P2WSH_KEYS[0]
+            + b"\x21" + P2WSH_KEYS[1] + b"\x52\xae\x67\x21"
+            + RECOVERY_KEY + b"\xac\x68")
+        addr = _bech32_encode(
+            "tb", 0, hashlib.sha256(script).digest())
+        with self.assertRaises(S.SignetError):
+            validate_staging(
+                raw_staging_spend(script=script),
+                staging_address=addr)
+
+    def test_trigger_is_full_lock_to_staging(self):
+        # The trigger is the WP2b spend paying the staging
+        # address the full lock minus its own fee, no redeem fee.
+        raw = raw_p2wsh_release(paid=STAGING_SATS)
+        # raw_p2wsh_release pays OWNER_PAYOUT; rebuild paying
+        # staging via the same fixture shape.
+        staging_script = S.script_pubkey_for_address(STAGING_ADDR)
+        sighash = S.p2wsh_release_sighash(
+            2, bytes.fromhex(TXID)[::-1], 1, 0xFFFFFFFF,
+            STAGING_SATS, staging_script, 0, REQUIRED,
+            P2WSH_SCRIPT)
+        secret_of = {bytes.fromhex(USER_PUBKEY): 1,
+                     bytes.fromhex(HP_PUBKEY): 2}
+        sigs = [_ecdsa_sign(secret_of[P2WSH_SCRIPT[2:35]], sighash),
+                _ecdsa_sign(secret_of[P2WSH_SCRIPT[36:69]], sighash,
+                            k=0xBADDCAFE)]
+        witness = [b"", sigs[0], sigs[1], P2WSH_SCRIPT]
+        raw_bytes = (2).to_bytes(4, "little") + b"\x00\x01"
+        raw_bytes += (b"\x01" + bytes.fromhex(TXID)[::-1]
+                      + (1).to_bytes(4, "little") + b"\x00"
+                      + (0xFFFFFFFF).to_bytes(4, "little"))
+        raw_bytes += (b"\x01" + STAGING_SATS.to_bytes(8, "little")
+                      + bytes([len(staging_script)])
+                      + staging_script)
+        raw_bytes += bytes([len(witness)])
+        for item in witness:
+            raw_bytes += bytes([len(item)]) + item
+        raw_bytes += (0).to_bytes(4, "little")
+        ev = S.validate_raw_clawback_trigger_tx(
+            raw_bytes.hex(), TXID, 1, P2WSH_VAULT, REQUIRED,
+            STAGING_ADDR, 1_500,
+            expected_pubkeys=[USER_PUBKEY, HP_PUBKEY])
+        self.assertEqual(ev["kind"], "clawback_trigger")
+        self.assertEqual(ev["staging_sats"], STAGING_SATS)
+        self.assertEqual(ev["redeem_fee_sats"], 0)
+        # Paying anyone else is not a trigger.
+        with self.assertRaises(S.SignetError):
+            S.validate_raw_clawback_trigger_tx(
+                raw, TXID, 1, P2WSH_VAULT, REQUIRED,
+                STAGING_ADDR, 1_500)
+
+    def test_broadcast_posts_once_and_refuses_mainnet_base(self):
+        raw = raw_staging_spend("clawback")
+        seen = {}
+
+        def opener(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["body"] = request.data.decode()
+            return io.BytesIO(validate_staging(raw)["txid"].encode())
+
+        ev = S.broadcast_staging_spend_tx(
+            raw, TXID, STAGING_ADDR, STAGING_SATS,
+            OWNER_PAYOUT_P2WPKH, STAGING_DELAY, "clawback",
+            1_300, opener=opener)
+        self.assertTrue(ev["broadcast"])
+        self.assertEqual(seen["url"],
+                         "https://mempool.space/signet/api/tx")
+        self.assertEqual(seen["body"], raw)
+        calls = []
+        with self.assertRaises(S.SignetError):
+            S.broadcast_staging_spend_tx(
+                raw, TXID, STAGING_ADDR, STAGING_SATS,
+                OWNER_PAYOUT_P2WPKH, STAGING_DELAY, "clawback",
+                1_300, opener=lambda *a, **k: calls.append(a),
+                api_base="https://mempool.space/api")
+        self.assertEqual(calls, [])
+
+
 # ------------------------------------------------- WP4 slice 2e: lock broadcast
 
 def raw_lock(locked=REQUIRED, vault_address=VAULT_TAPROOT,

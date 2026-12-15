@@ -2835,6 +2835,369 @@ def broadcast_p2wsh_release_tx(
     return _post_broadcast(evidence, raw_hex, opener, api_base)
 
 
+def _parse_staging_script(script):
+    """Parse the WP2c staging witness script, exactly.
+
+    ``OP_IF <delay> OP_CHECKSEQUENCEVERIFY OP_DROP OP_2 <pk1>
+    <pk2> OP_2 OP_CHECKMULTISIG OP_ELSE <recovery_pk>
+    OP_CHECKSIG OP_ENDIF`` -- the shape ``clawback.rs`` builds,
+    delay minimally pushed (``OP_1``..``OP_16`` or a
+    length-prefixed little-endian sign-magnitude number, BIP
+    112 minimal encoding; a non-minimal push is refused even
+    though some nodes would relay it, because it is not the
+    script the presign step committed to). Returns
+    ``(delay_blocks, key_a, key_b, recovery_key)``.
+    """
+    def refuse():
+        raise SignetError(
+            "witness script is not the WP2c staging script "
+            "(OP_IF <delay> OP_CHECKSEQUENCEVERIFY OP_DROP "
+            "OP_2 <key> <key> OP_2 OP_CHECKMULTISIG OP_ELSE "
+            "<recovery key> OP_CHECKSIG OP_ENDIF)")
+
+    if len(script) < 2 or script[0] != 0x63:  # OP_IF
+        refuse()
+    push = script[1]
+    if 0x51 <= push <= 0x60:  # OP_1..OP_16
+        delay = push - 0x50
+        rest = script[2:]
+    elif 1 <= push <= 4 and len(script) >= 2 + push:
+        raw = script[2:2 + push]
+        # Sign-magnitude little-endian; the top bit is the
+        # sign, so a delay never carries it -- a set sign bit
+        # with a zero tail byte is the minimal encoding of a
+        # value whose magnitude needs that byte.
+        if raw[-1] & 0x7F == 0 and push > 1 and not raw[-2] & 0x80:
+            refuse()  # non-minimal: a shorter push spells it
+        if raw[-1] & 0x80:
+            refuse()  # negative delay
+        delay = int.from_bytes(raw, "little")
+        if delay <= 16:
+            refuse()  # 1..16 must use OP_1..OP_16
+        rest = script[2 + push:]
+    else:
+        refuse()
+    # OP_CHECKSEQUENCEVERIFY OP_DROP OP_2 <33> <33> OP_2
+    # OP_CHECKMULTISIG OP_ELSE <33> OP_CHECKSIG OP_ENDIF
+    if len(rest) != 2 + 1 + 34 + 34 + 2 + 1 + 34 + 2:
+        refuse()
+    if rest[0] != 0xB2 or rest[1] != 0x75 or rest[2] != 0x52 \
+            or rest[3] != 0x21 or rest[37] != 0x21 \
+            or rest[71] != 0x52 or rest[72] != 0xAE \
+            or rest[73] != 0x67 or rest[74] != 0x21 \
+            or rest[108] != 0xAC or rest[109] != 0x68:
+        refuse()
+    return delay, rest[4:37], rest[38:71], rest[75:108]
+
+
+def validate_raw_staging_spend_tx(
+        raw_hex, trigger_txid, staging_address, staging_sats,
+        destination_address, delay_blocks, path,
+        max_onchain_fee_sats, expected_pubkeys=None,
+        expected_recovery_pubkey=None):
+    """Parse + fully check a presigned WP2c staging spend.
+
+    ``path`` is ``"clawback"`` (recovery key alone, sequence
+    MAX, witness [sig, empty selector, staging script], pays
+    the recovery address) or ``"final"`` (the vault 2-of-2,
+    sequence exactly ``delay_blocks``, witness [dummy, sig,
+    sig, 0x01 selector, staging script], pays the
+    destination). The staging script must hash to the staging
+    address, carry the named delay, two distinct BIP
+    67-ordered vault keys and a recovery key distinct from
+    both (equal to ``expected_pubkeys`` /
+    ``expected_recovery_pubkey`` when the caller names them),
+    and every signature must ECDSA-verify over the BIP 143
+    sighash. A final transaction is only *valid* once the
+    staging output is ``delay_blocks`` deep -- that is
+    consensus timing the node judges, not this offline check;
+    broadcasting early is refused by the network, which is
+    what makes the clawback window real.
+    """
+    if path not in ("clawback", "final"):
+        raise SignetError(
+            f"staging spend path must be clawback or final, "
+            f"got {path!r}")
+    _require_lock_reference(trigger_txid, 0, staging_sats)
+    if not _is_int(delay_blocks) \
+            or not 6 <= delay_blocks <= 0xFFFF:
+        raise SignetError(
+            "delay_blocks must be in 6..65535 (the clawback.rs "
+            "floor and the BIP 68 block cap)")
+    _require_fee_cap(max_onchain_fee_sats)
+    staging_version, staging_program = decode_signet_address(
+        staging_address)
+    if staging_version != 0 or len(staging_program) != 32:
+        raise SignetError(
+            "staging address is not the v0_p2wsh staging "
+            "output clawback.rs builds")
+    destination_script = script_pubkey_for_address(
+        destination_address)
+    if not isinstance(raw_hex, str):
+        raise SignetError("raw tx must be a hex string")
+    cleaned = raw_hex.strip().lower()
+    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
+                                for c in cleaned):
+        raise SignetError("raw tx is not valid hex")
+    raw = bytes.fromhex(cleaned)
+    if not 0 < len(raw) <= 10_000:
+        raise SignetError(f"raw tx is {len(raw)} bytes; a "
+                          "staging spend is ~300")
+
+    reader = _Reader(raw)
+    version = reader.u32("version")
+    if version != 2:
+        raise SignetError(
+            f"{path} version is {version}, clawback.rs builds "
+            "2 (BIP 68 needs it)")
+    if reader.take(2, "segwit marker/flag") != b"\x00\x01":
+        raise SignetError(f"{path} is not a SegWit transaction")
+    vin_start = reader.pos
+    if reader.varint("input count") != 1:
+        raise SignetError(
+            f"{path} must have exactly one input (the "
+            "staging UTXO)")
+    prev_txid_le = reader.take(32, "prev txid")
+    prev_vout = reader.u32("prev vout")
+    if prev_txid_le[::-1].hex() != trigger_txid.lower() \
+            or prev_vout != 0:
+        raise SignetError(
+            f"{path} spends {prev_txid_le[::-1].hex()}:"
+            f"{prev_vout}, not the trigger's staging output "
+            f"{trigger_txid}:0")
+    if reader.varbytes("scriptSig"):
+        raise SignetError(
+            f"{path} scriptSig must be empty (SegWit spend)")
+    sequence = reader.u32("sequence")
+    expected_sequence = 0xFFFFFFFF if path == "clawback" \
+        else delay_blocks
+    if sequence != expected_sequence:
+        raise SignetError(
+            f"{path} sequence is {sequence:#010x}, not "
+            f"{expected_sequence:#010x}; "
+            + ("the clawback path has no timelock"
+               if path == "clawback" else
+               "the final path's BIP 68 delay is the "
+               "clawback window"))
+    if reader.varint("output count") != 1:
+        raise SignetError(
+            f"{path} must have exactly one output (no change)")
+    paid = reader.u64("output value")
+    output_script = reader.varbytes("output script")
+    vin_vout_end = reader.pos
+    if output_script != destination_script:
+        raise SignetError(
+            f"{path} output script does not pay the "
+            f"{'recovery' if path == 'clawback' else 'destination'}"
+            f" address {destination_address}")
+    if paid <= 0 or paid > staging_sats:
+        raise SignetError(
+            f"{path} pays {paid} sats, outside "
+            f"1..{staging_sats} (above the staging amount "
+            "pays out more than was staged)")
+    if paid < MIN_VAULT_OUTPUT_SATS:
+        raise SignetError(
+            f"{path} pays {paid} sats, below the "
+            f"{MIN_VAULT_OUTPUT_SATS}-sat dust floor; the "
+            "output would be non-standard to relay")
+    onchain_fee = staging_sats - paid
+    if onchain_fee > max_onchain_fee_sats:
+        raise SignetError(
+            f"on-chain fee {onchain_fee} sats exceeds the "
+            f"cap {max_onchain_fee_sats} sats")
+    witness = [reader.varbytes("witness item")
+               for _ in range(reader.varint("witness item count"))]
+    locktime = reader.u32("locktime")
+    if locktime != 0:
+        raise SignetError(
+            f"{path} locktime is {locktime}, not 0; "
+            "clawback.rs builds ZERO")
+    if reader.pos != len(raw):
+        raise SignetError("raw tx has trailing bytes after locktime")
+    if path == "clawback":
+        if len(witness) != 3:
+            raise SignetError(
+                "clawback witness must be exactly [sig, empty "
+                f"selector, staging script], got {len(witness)} "
+                "items")
+        sig_items, selector, script = witness[:1], witness[1], \
+            witness[2]
+        if selector:
+            raise SignetError(
+                "clawback branch selector must be empty "
+                "(OP_ELSE path); a non-empty selector takes "
+                "the delayed final branch")
+    else:
+        if len(witness) != 5:
+            raise SignetError(
+                "final witness must be exactly [dummy, sig, "
+                "sig, 0x01 selector, staging script], got "
+                f"{len(witness)} items")
+        if witness[0]:
+            raise SignetError(
+                "final witness dummy (CHECKMULTISIG "
+                "off-by-one) must be empty")
+        sig_items, selector, script = witness[1:3], witness[3], \
+            witness[4]
+        if selector != b"\x01":
+            raise SignetError(
+                "final branch selector must be exactly 0x01 "
+                "(OP_IF path)")
+    script_delay, key_a, key_b, recovery_key = \
+        _parse_staging_script(script)
+    if script_delay != delay_blocks:
+        raise SignetError(
+            f"staging script delay is {script_delay} blocks, "
+            f"not the named {delay_blocks}")
+    if key_a >= key_b:
+        raise SignetError(
+            "staging script vault keys are not distinct BIP "
+            "67-ordered compressed keys")
+    if recovery_key in (key_a, key_b):
+        raise SignetError(
+            "staging script recovery key is also a vault "
+            "key; the clawback path needs a third holder")
+    if hashlib.sha256(script).digest() != staging_program:
+        raise SignetError(
+            "staging script does not hash to the staging "
+            "address; this spend does not open this staging "
+            "output")
+    if expected_pubkeys is not None:
+        try:
+            named = sorted(bytes.fromhex(k)
+                           for k in expected_pubkeys)
+        except (TypeError, ValueError) as exc:
+            raise SignetError(
+                "expected_pubkeys must be two 33-byte hex "
+                "keys") from exc
+        if named != [key_a, key_b]:
+            raise SignetError(
+                "staging script keys are not the vault's "
+                "named user/HP keys")
+    if expected_recovery_pubkey is not None:
+        try:
+            named_recovery = bytes.fromhex(
+                expected_recovery_pubkey)
+        except (TypeError, ValueError) as exc:
+            raise SignetError(
+                "expected_recovery_pubkey must be a 33-byte "
+                "hex key") from exc
+        if named_recovery != recovery_key:
+            raise SignetError(
+                "staging script recovery key is not the "
+                "named recovery key")
+    sighash = p2wsh_release_sighash(
+        version, prev_txid_le, prev_vout, sequence, paid,
+        output_script, locktime, staging_sats, script)
+    signers = [(recovery_key, "recovery")] \
+        if path == "clawback" else \
+        [(key_a, "first"), (key_b, "second")]
+    for (key, label), sig in zip(signers, sig_items):
+        if not sig or sig[-1] != 0x01:
+            raise SignetError(
+                f"{label} witness signature lacks SIGHASH_ALL")
+        r, s = _parse_der_signature(sig[:-1],
+                                    f"{label} signature")
+        point = _parse_compressed_pubkey(key, f"{label} script key")
+        if not _ecdsa_verify(point, r, s, sighash):
+            raise SignetError(
+                f"{label} witness signature does not "
+                "ECDSA-verify against its script key over "
+                "the BIP 143 sighash; refusing to broadcast "
+                "an invalid spend")
+
+    stripped = raw[:4] + raw[vin_start:vin_vout_end] + raw[-4:]
+    txid = hashlib.sha256(hashlib.sha256(stripped).digest()) \
+        .digest()[::-1].hex()
+    weight = 3 * len(stripped) + len(raw)
+    return {
+        "kind": f"staging_{path}",
+        "locktime_unix": locktime,
+        "txid": txid,
+        "trigger_txid": trigger_txid.lower(),
+        "staging_address": staging_address,
+        "destination_address": destination_address,
+        "staging_sats": staging_sats,
+        "delay_blocks": delay_blocks,
+        "paid_sats": paid,
+        "onchain_fee_sats": onchain_fee,
+        "miner_fee_sats": onchain_fee,
+        "vsize": (weight + 3) // 4,
+        "staging_script_sha256": staging_program.hex(),
+        "script_pubkeys": [key_a.hex(), key_b.hex()],
+        "recovery_pubkey": recovery_key.hex(),
+        "signature_verified": True,
+        "broadcast": False,
+        "source": "local-raw-tx-validation",
+    }
+
+
+def broadcast_staging_spend_tx(
+        raw_hex, trigger_txid, staging_address, staging_sats,
+        destination_address, delay_blocks, path,
+        max_onchain_fee_sats, expected_pubkeys=None,
+        expected_recovery_pubkey=None, opener=None,
+        api_base=SIGNET_API_BASE):
+    """Validate, then POST a presigned WP2c staging spend.
+
+    Fail-closed like the WP2b broadcast: the ECDSA check is
+    unconditional inside the validator, a non-Signet base is
+    refused before any network call, and the API must echo
+    exactly the locally computed txid. A final transaction
+    broadcast before the delay elapses is refused by the
+    network as non-final -- that refusal is the clawback
+    window working, not a validator failure.
+    """
+    _check_signet_api_base(api_base)
+    evidence = validate_raw_staging_spend_tx(
+        raw_hex, trigger_txid, staging_address, staging_sats,
+        destination_address, delay_blocks, path,
+        max_onchain_fee_sats, expected_pubkeys=expected_pubkeys,
+        expected_recovery_pubkey=expected_recovery_pubkey)
+    return _post_broadcast(evidence, raw_hex, opener, api_base)
+
+
+def validate_raw_clawback_trigger_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, staging_address, max_onchain_fee_sats,
+        expected_pubkeys=None):
+    """Check the WP2c trigger: vault UTXO -> staging output.
+
+    The trigger is the WP2b 2-of-2 spend with no redeem fee
+    (each hop pays only its own on-chain fee), so it is
+    judged by the P2WSH release validator with the staging
+    address as the payee and the full lock as the nominal
+    amount, then relabelled -- one judge for the shape, no
+    second copy to drift.
+    """
+    evidence = validate_raw_p2wsh_release_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, staging_address, locked_sats,
+        max_onchain_fee_sats, expected_pubkeys=expected_pubkeys)
+    evidence["kind"] = "clawback_trigger"
+    evidence["staging_address"] = staging_address
+    evidence["staging_sats"] = evidence["paid_sats"]
+    return evidence
+
+
+def broadcast_clawback_trigger_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, staging_address, max_onchain_fee_sats,
+        expected_pubkeys=None, opener=None,
+        api_base=SIGNET_API_BASE):
+    """Validate, then POST the WP2c trigger to Signet.
+
+    Broadcasting the trigger starts the delay clock (from
+    its confirmation) and is the event the watcher must see.
+    """
+    _check_signet_api_base(api_base)
+    evidence = validate_raw_clawback_trigger_tx(
+        raw_hex, lock_txid, lock_vout_index, vault_address,
+        locked_sats, staging_address, max_onchain_fee_sats,
+        expected_pubkeys=expected_pubkeys)
+    return _post_broadcast(evidence, raw_hex, opener, api_base)
+
+
 def broadcast_release_tx(raw_hex, lock_txid, lock_vout_index,
                          vault_address, locked_sats, user_address,
                          expected_release_sats, max_onchain_fee_sats,
