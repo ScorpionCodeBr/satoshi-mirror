@@ -225,11 +225,14 @@ SFD's so each project's test coins stay accounted separately:
 
 | Wallet | First address | Balance |
 |---|---|---|
-| `mirror-user` | `tb1q34z3l6739aqqfeuqvcfhtha7hp7zw35pn7g4cj` | 0 (unfunded — faucet blocked, see below) |
-| `mirror-hp` | `tb1qfcd449mq4jzglm9ess9ykqjhua4f7npzrymrmd` | 0 (unfunded) |
+| `mirror-user` | `tb1q34z3l6739aqqfeuqvcfhtha7hp7zw35pn7g4cj` | 37,895 sats (funded 2026-12-14, block 335210) |
+| `mirror-hp` | `tb1qfcd449mq4jzglm9ess9ykqjhua4f7npzrymrmd` | 37,895 sats (funded 2026-12-14, block 335210) |
 
-Faucet status (2026-12-10): signetfaucet.com's Turnstile captcha
-still blocks the form, and the project owner was already asked for the coins
-by the BTCDOWN loop — no new ask sent. The US$ 10 demo mints need
-37,895 sats each (4 requests at the 10,000-sat maximum rate, or 1
-Babylon Discord request of 102,000 sats).
+Funding status (2026-12-14): the distribution transaction
+`ae84d4d20491b1736d1bd938610ab491ffc6730b59edce96a423ae98e384fccf`
+confirmed in Signet block 335210, paying 37,895 sats to each wallet
+(vouts 2 and 3) — the faucet blocker is gone. At the live BTC price
+that evening (US$ 45,601.52 TWAP) the US$ 10 demo lock at 180% is
+39,472 sats, above either balance before fees, so each WP5 round
+trip is sized at US$ 9 (lock 35,525 sats, fee 1,530 sats at
+10 sat/vB, change 840 sats) unless the wallets are topped up.

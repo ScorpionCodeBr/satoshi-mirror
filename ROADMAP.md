@@ -2579,6 +2579,31 @@
   2026-12-14 evening; both wallets still read 0 sats at
   tip 335206 this round, so the Signet mint/burn round
   trip remains next once the coins land.
+- WP5 coins landed + acceptance prep DONE 2026-12-14
+  (Mirror loop, auto-upload regime): the distribution
+  confirmed in Signet block 335210 (tx
+  `ae84d4d20491b1736d1bd938610ab491ffc6730b59edce96a423ae98e384fccf`):
+  `mirror-user` holds 37,895 sats (vout 2) and `mirror-hp`
+  37,895 sats (vout 3) -- the faucet blocker is gone.
+  Sizing check against the live BTCUSD TWAP (US$ 45,601.52,
+  kraken-coinbase, confidence_bps=3): the US$ 10 demo lock
+  at 180% is now 39,472 sats, more than either wallet
+  holds before fees, so each round trip is sized at US$ 9
+  (lock 35,525 sats; lock fee 1,530 sats at 10 sat/vB;
+  change 840 sats) unless the wallets are topped up or BTC
+  rises -- the Phase 1 exit criteria fix the round trip,
+  not the demo dollar size. Acceptance keys are prepared
+  outside the repo per RUNBOOK.md section 2 (fresh user/HP
+  keys and ML-DSA-65 seeds per asset; funding keys derived
+  from the Core descriptor wallets at m/84h/1h/0h/0/0 and
+  verified to reproduce the funded addresses; secrets
+  never printed or committed). The round trip itself waits
+  on the equity oracle leg: Nasdaq's latest session is
+  2026-12-14 but Yahoo's close for that session is still
+  null, and `oracle_fetch.py` refuses an uncorroborated
+  close by design rather than attesting the older session
+  -- re-run the fetch when Yahoo prints, then execute
+  RUNBOOK.md section 3 for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

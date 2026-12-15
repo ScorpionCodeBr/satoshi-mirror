@@ -6,13 +6,18 @@ never mainnet. Every command below is checked against the real
 CLIs by `tests/test_runbook.py`, so this file cannot silently
 drift from the tools it describes.
 
-**Status: pre-acceptance.** The full sequence is built and tested
-offline; it has not yet run against Signet because the faucet
-coins have not arrived (WP1). The transaction-id table in section
-6 is filled in during the acceptance run, not before. That is now
-the only blocker: the lock transaction is built and signed by
-`mirror-vault lock-sign` (section 3, step 4), because the shared
-local node is unsynced and knows no UTXOs.
+**Status: pre-acceptance, coins landed.** The full sequence is
+built and tested offline. The Signet coins arrived 2026-12-14
+(block 335210): `mirror-user` and `mirror-hp` hold 37,895 sats
+each, and the section 2 keys are prepared outside the repo. The
+transaction-id table in section 6 is filled in during the
+acceptance run, not before. The remaining wait is the equity
+oracle leg: `oracle_fetch.py` refuses while Yahoo's close for
+Nasdaq's latest session is still null (uncorroborated), by
+design — re-run the fetch when Yahoo prints. The lock
+transaction is built and signed by `mirror-vault lock-sign`
+(section 3, step 3), because the shared local node is unsynced
+and knows no UTXOs.
 
 ## 1. Prerequisites
 
@@ -21,8 +26,14 @@ local node is unsynced and knows no UTXOs.
   Nasdaq historical-quote API (oracle closes).
 - Signet test coins: each US$ 10 demo mint locks 37,895 sats at
   the reference BTC price of US$ 47,500 (the exact lock depends on
-  the BTC price passed to `propose`, section 3). Two mints plus
-  funding fees need roughly 80,000 sats in the funding wallet.
+  the BTC price passed to `propose`, section 3). The funded
+  wallets hold 37,895 sats each; at a live BTC price below the
+  reference that no longer covers a US$ 10 lock plus fee (at
+  US$ 45,601.52 the lock alone is 39,472 sats), so size each
+  round trip to the balance — US$ 9 locks 35,525 sats at that
+  price, leaving room for the 1,530-sat lock fee at 10 sat/vB —
+  or top the wallet up first. Never propose a lock the funding
+  UTXO cannot pay for plus fee; `lock-sign` refuses it.
 - A fresh ledger file per acceptance run; never reuse state from a
   rehearsal.
 
