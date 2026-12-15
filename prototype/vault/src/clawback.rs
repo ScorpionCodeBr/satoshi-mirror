@@ -47,12 +47,22 @@
 //! **Known limits, stated plainly:**
 //!
 //! * Pre-signed fees are fixed at creation. If the fee market
-//!   moves, a pre-signed transaction may confirm slowly; there is
-//!   no anchor output for CPFP fee-bumping in this slice (Revault
-//!   adds one — recorded as the next hardening step, not built
-//!   here). The delay is measured from the trigger's
-//!   *confirmation*, so a slow trigger extends the window rather
-//!   than shrinking it; a slow clawback is the dangerous case.
+//!   moves, a pre-signed transaction may confirm slowly. The
+//!   delay is measured from the trigger's *confirmation*, so a
+//!   slow trigger extends the window rather than shrinking it;
+//!   a slow clawback is the dangerous case, so the clawback —
+//!   and only the clawback — carries a CPFP anchor output
+//!   ([`ANCHOR_SATS`], 1-of-3 over the vault and recovery keys,
+//!   Revault-style): any of the three holders can spend the
+//!   anchor with a high-fee child and pull the clawback into a
+//!   block, without bringing the cold recovery key online and
+//!   without an anyone-can-spend output a griefer could burn
+//!   to consume the bump hook. The trigger and final get no
+//!   anchor: a slow trigger only lengthens the window, and a
+//!   slow final only delays completion while the clawback path
+//!   stays open. The anchor is not free — it is carved out of
+//!   the recovery payout and returns to whoever bumps (or sits
+//!   as a small 1-of-3 UTXO if nobody does).
 //! * The recovery key is a single key: whoever holds it can sweep
 //!   a triggered withdrawal to the recovery address (only there —
 //!   the destination is committed by the pre-signed clawback).
@@ -87,6 +97,37 @@ pub const MIN_DELAY_BLOCKS: u32 = 6;
 /// Longest BIP 68 block-based relative timelock: the sequence
 /// value's low 16 bits (~455 days).
 pub const MAX_DELAY_BLOCKS: u32 = 0xffff;
+
+/// Value of the clawback's CPFP anchor output, in sats: the
+/// P2WSH dust floor (330), the same value Lightning anchor
+/// outputs use. It must clear dust or the clawback itself is
+/// non-standard to relay; larger would tax every recovery for
+/// a bump that may never be needed, since the bumper adds
+/// their own fee input to the child anyway.
+pub const ANCHOR_SATS: u64 = 330;
+
+/// The anchor witness script: `OP_1 <pk1> <pk2> <pk3> OP_3
+/// OP_CHECKMULTISIG` over the two vault keys and the recovery
+/// key, BIP 67 sorted so every party derives the same script.
+/// 1-of-3, not anyone-can-spend: a griefer must not be able to
+/// spend the anchor with a minimum-fee child and burn the bump
+/// hook before the watcher needs it. Any single holder — user,
+/// operator, or recovery — can bump the clawback; bumping
+/// reveals only that holder's key, which the staging spend
+/// already revealed.
+pub fn anchor_script(pubkeys: &[PublicKey; 2], recovery_pubkey: &PublicKey) -> ScriptBuf {
+    let mut sorted = [pubkeys[0], pubkeys[1], *recovery_pubkey];
+    sorted.sort();
+    let mut bytes = Vec::with_capacity(1 + 3 * 34 + 2);
+    bytes.push(0x51); // OP_1
+    for pk in &sorted {
+        bytes.push(0x21); // push 33 bytes
+        bytes.extend_from_slice(&pk.serialize());
+    }
+    bytes.push(0x53); // OP_3
+    bytes.push(0xae); // OP_CHECKMULTISIG
+    ScriptBuf::from_bytes(bytes)
+}
 
 /// Minimal script-number push for a delay value, as consensus
 /// requires for `OP_CHECKSEQUENCEVERIFY` arguments (BIP 112
@@ -164,7 +205,8 @@ pub fn staging_address(script: &Script, network: Network) -> Address {
 }
 
 /// Shared skeleton for the three pre-signed transactions: one
-/// input, one output, version 2 (BIP 68 requires it for the final
+/// input, one main output plus any `extra_outputs` (the
+/// clawback's CPFP anchor), version 2 (BIP 68 requires it for the final
 /// transaction's relative timelock; the others match so the chain
 /// has one shape). The output value is the input value minus the
 /// on-chain fee at `fee_rate_sat_vb`, measured from the real vsize
@@ -179,33 +221,39 @@ fn build_hop_tx(
     sequence: Sequence,
     witness_ceiling: Witness,
     output_script: ScriptBuf,
+    extra_outputs: Vec<TxOut>,
     fee_rate_sat_vb: u64,
     kind: &str,
 ) -> Result<Transaction, String> {
-    let skeleton = |output_value: u64, witness: Witness| Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(*prev_txid, prev_vout),
-            script_sig: ScriptBuf::new(),
-            sequence,
-            witness,
-        }],
-        output: vec![TxOut {
+    let extra_sats: u64 = extra_outputs.iter().map(|o| o.value.to_sat()).sum();
+    let skeleton = |output_value: u64, witness: Witness| {
+        let mut output = vec![TxOut {
             value: Amount::from_sat(output_value),
             script_pubkey: output_script.clone(),
-        }],
+        }];
+        output.extend(extra_outputs.iter().cloned());
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(*prev_txid, prev_vout),
+                script_sig: ScriptBuf::new(),
+                sequence,
+                witness,
+            }],
+            output,
+        }
     };
     let vsize = skeleton(0, witness_ceiling).vsize() as u64;
     let fee = vsize
         .checked_mul(fee_rate_sat_vb)
         .ok_or("fee overflows u64")?;
-    if fee >= prev_value_sats {
+    if fee + extra_sats >= prev_value_sats {
         return Err(format!(
-            "fee {fee} sats at {fee_rate_sat_vb} sat/vB consumes the whole {kind} input of {prev_value_sats} sats"
+            "fee {fee} sats at {fee_rate_sat_vb} sat/vB plus {extra_sats} sats of extra outputs consumes the whole {kind} input of {prev_value_sats} sats"
         ));
     }
-    let paid = prev_value_sats - fee;
+    let paid = prev_value_sats - fee - extra_sats;
     if paid < MIN_SEIZURE_OUTPUT_SATS {
         return Err(format!(
             "{kind} would pay {paid} sats, below the {MIN_SEIZURE_OUTPUT_SATS}-sat dust floor; the output would be non-standard to relay"
@@ -242,20 +290,27 @@ pub fn build_trigger_tx(
         Sequence::MAX,
         witness_ceiling,
         staging_address(staging_script, network).script_pubkey(),
+        Vec::new(),
         fee_rate_sat_vb,
         "trigger",
     )
 }
 
 /// Build the unsigned clawback transaction: staging output →
-/// recovery address, spendable immediately (no timelock on this
-/// path; sequence `MAX`). Signed by the recovery key alone and
-/// held by the watcher from vault creation.
+/// recovery address plus the CPFP anchor output (vout 1,
+/// [`ANCHOR_SATS`] to the P2WSH of [`anchor_script`]),
+/// spendable immediately (no timelock on this path; sequence
+/// `MAX`). Signed by the recovery key alone and held by the
+/// watcher from vault creation. The anchor is what lets any
+/// holder fee-bump this transaction if it is stuck while the
+/// final path's delay runs out.
 pub fn build_clawback_tx(
     trigger_txid: &Txid,
     staging_value_sats: u64,
     staging_script: &Script,
+    anchor_script: &Script,
     recovery_address: &Address,
+    network: Network,
     fee_rate_sat_vb: u64,
 ) -> Result<Transaction, String> {
     let witness_ceiling = Witness::from_slice(&[
@@ -263,6 +318,10 @@ pub fn build_clawback_tx(
         &[][..],
         staging_script.as_bytes(),
     ]);
+    let anchor_output = TxOut {
+        value: Amount::from_sat(ANCHOR_SATS),
+        script_pubkey: p2wsh_address(anchor_script, network).script_pubkey(),
+    };
     build_hop_tx(
         trigger_txid,
         0,
@@ -270,6 +329,7 @@ pub fn build_clawback_tx(
         Sequence::MAX,
         witness_ceiling,
         recovery_address.script_pubkey(),
+        vec![anchor_output],
         fee_rate_sat_vb,
         "clawback",
     )
@@ -309,6 +369,7 @@ pub fn build_final_tx(
         Sequence(delay_blocks),
         witness_ceiling,
         destination_address.script_pubkey(),
+        Vec::new(),
         fee_rate_sat_vb,
         "final",
     )
@@ -357,6 +418,10 @@ pub fn attach_final_signatures(
 #[derive(Debug, Clone)]
 pub struct PresignedClawbackVault {
     pub staging_script: ScriptBuf,
+    /// Witness script of the clawback's CPFP anchor output
+    /// (clawback vout 1); the bumper needs it to build the
+    /// child that spends the anchor.
+    pub anchor_script: ScriptBuf,
     pub trigger: Transaction,
     pub clawback: Transaction,
     pub final_tx: Transaction,
@@ -389,6 +454,7 @@ pub fn presign_clawback_vault(
     let vault_pubkeys = vault_secret_keys.map(|sk| PublicKey::from_secret_key(&secp, &sk));
     let recovery_pubkey = PublicKey::from_secret_key(&secp, recovery_secret_key);
     let staging = staging_script(&vault_pubkeys, &recovery_pubkey, delay_blocks)?;
+    let anchor = anchor_script(&vault_pubkeys, &recovery_pubkey);
 
     // Signatures in BIP 67 key order, matching both scripts.
     let mut ordered: Vec<(PublicKey, SecretKey)> = vault_pubkeys
@@ -419,7 +485,9 @@ pub fn presign_clawback_vault(
         &trigger_txid,
         staging_value,
         &staging,
+        &anchor,
         recovery_address,
+        network,
         fee_rate_sat_vb,
     )?;
     let sighash = p2wsh_sighash(&clawback, &staging, staging_value)?;
@@ -440,6 +508,7 @@ pub fn presign_clawback_vault(
 
     Ok(PresignedClawbackVault {
         staging_script: staging,
+        anchor_script: anchor,
         trigger,
         clawback,
         final_tx,
@@ -626,15 +695,22 @@ mod tests {
         let final_value = vault.final_tx.output[0].value.to_sat();
         assert!(clawback_value < staging_value);
         assert!(final_value < staging_value);
-        // The clawback witness is smaller than the final witness,
-        // so recovering costs less than completing — the safe path
-        // is also the cheap path.
-        assert!(clawback_value > final_value);
+        // The clawback also carves out the CPFP anchor, and the
+        // extra output makes its hop dearer than the final hop
+        // (173 vs 149 vB at the ceiling witness): bumpability
+        // is not free, and the numbers say so. Measured on the
+        // 37,895-sat demo vault at 10 sat/vB, exactly.
+        assert_eq!(staging_value, 36_395);
+        assert_eq!(clawback_value, 34_335);
+        assert_eq!(final_value, 34_905);
+        assert_eq!(vault.clawback.output.len(), 2);
+        assert_eq!(vault.clawback.output[1].value.to_sat(), ANCHOR_SATS);
         // Fees are the measured vsize at 10 sat/vB (ceiling
-        // witness), never an invented number.
+        // witness), never an invented number. The anchor is not
+        // a fee: it is excluded before the divisibility check.
         let trigger_fee = 37_895 - staging_value;
         assert_eq!(trigger_fee % 10, 0);
-        assert_eq!((staging_value - clawback_value) % 10, 0);
+        assert_eq!((staging_value - clawback_value - ANCHOR_SATS) % 10, 0);
         assert_eq!((staging_value - final_value) % 10, 0);
     }
 
@@ -645,6 +721,48 @@ mod tests {
             let bytes = serialize(tx);
             let back: Transaction = deserialize(&bytes).expect("round trip");
             assert_eq!(&back, tx);
+        }
+    }
+
+    #[test]
+    fn anchor_script_is_one_of_three_sorted() {
+        let script = anchor_script(&[pubkey(2), pubkey(1)], &pubkey(3));
+        let reversed = anchor_script(&[pubkey(1), pubkey(2)], &pubkey(3));
+        assert_eq!(script, reversed, "BIP 67 order, listing irrelevant");
+        let bytes = script.as_bytes();
+        assert_eq!(bytes[0], 0x51, "OP_1");
+        assert_eq!(bytes.len(), 1 + 3 * 34 + 2);
+        assert_eq!(bytes[bytes.len() - 2], 0x53, "OP_3");
+        assert_eq!(bytes[bytes.len() - 1], 0xae, "OP_CHECKMULTISIG");
+        // All three holders are in the script, sorted.
+        let mut keys = [pubkey(1), pubkey(2), pubkey(3)];
+        keys.sort();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(&bytes[2 + i * 34..2 + i * 34 + 33], &key.serialize());
+        }
+    }
+
+    #[test]
+    fn only_the_clawback_carries_an_anchor() {
+        let vault = presigned(144);
+        assert_eq!(vault.trigger.output.len(), 1, "slow trigger is safe");
+        assert_eq!(vault.final_tx.output.len(), 1, "slow final is safe");
+        assert_eq!(vault.clawback.output.len(), 2);
+        let anchor = &vault.clawback.output[1];
+        assert_eq!(anchor.value.to_sat(), ANCHOR_SATS);
+        // The anchor output commits only to the anchor script
+        // hash — no holder key appears on-chain until a bump.
+        let expected = p2wsh_address(&vault.anchor_script, Network::Signet).script_pubkey();
+        assert_eq!(anchor.script_pubkey, expected);
+        for byte in [1u8, 2, 3] {
+            assert!(
+                !anchor
+                    .script_pubkey
+                    .as_bytes()
+                    .windows(33)
+                    .any(|w| w == pubkey(byte).serialize()),
+                "no key in the anchor scriptPubKey"
+            );
         }
     }
 

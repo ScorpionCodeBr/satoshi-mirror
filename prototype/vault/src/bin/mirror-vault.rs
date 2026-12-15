@@ -73,14 +73,20 @@
 //!             trigger_fee_sats, clawback_raw_tx_hex,
 //!             clawback_txid, clawback_paid_sats,
 //!             clawback_fee_sats, final_raw_tx_hex, final_txid,
-//!             final_paid_sats, final_fee_sats
+//!             final_paid_sats, final_fee_sats,
+//!             clawback_anchor_sats, clawback_anchor_script_hex
 //!             (WP2c delay-plus-clawback: pre-signs the whole
 //!             trigger/clawback/final chain at vault creation,
 //!             before the lock broadcasts -- the lock txid is
 //!             already known then. The trigger spends the WP2b
 //!             P2WSH 2-of-2 vault into the staging output; the
 //!             clawback sweeps staging to the recovery address
-//!             immediately under the recovery key alone; the
+//!             immediately under the recovery key alone and
+//!             carries a CPFP anchor output (vout 1, 1-of-3 over
+//!             the vault and recovery keys) so any holder can
+//!             fee-bump it if it sticks while the delay runs
+//!             out; clawback_fee_sats excludes the anchor, which
+//!             returns to whoever bumps. The
 //!             final pays the destination only after
 //!             delay_blocks (BIP 68). All three signatures are
 //!             self-verified from the finished witness bytes
@@ -137,7 +143,7 @@ use bitcoin::{
     Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
 };
 use mirror_vault::clawback::{
-    presign_clawback_vault, staging_address, MAX_DELAY_BLOCKS, MIN_DELAY_BLOCKS,
+    presign_clawback_vault, staging_address, ANCHOR_SATS, MAX_DELAY_BLOCKS, MIN_DELAY_BLOCKS,
 };
 use mirror_vault::musig::aggregate_keys;
 use mirror_vault::p2wsh::{
@@ -1045,7 +1051,11 @@ fn run() -> Result<Vec<String>, String> {
                 && &trigger.input[0].witness[3] == vault_script.as_bytes()
                 && clawback.input[0].previous_output
                     == OutPoint::new(trigger.compute_txid(), 0)
+                && clawback.output.len() == 2
                 && clawback.output[0].script_pubkey == recovery_address.script_pubkey()
+                && clawback.output[1].value.to_sat() == ANCHOR_SATS
+                && clawback.output[1].script_pubkey
+                    == p2wsh_address(&presigned.anchor_script, Network::Signet).script_pubkey()
                 && clawback.input[0].sequence == Sequence::MAX
                 && clawback.input[0].witness.len() == 3
                 && clawback.input[0].witness[1].is_empty()
@@ -1105,11 +1115,13 @@ fn run() -> Result<Vec<String>, String> {
                 hex::encode(serialize(clawback)),
                 clawback.compute_txid().to_string(),
                 clawback_paid.to_string(),
-                (staging_sats - clawback_paid).to_string(),
+                (staging_sats - clawback_paid - ANCHOR_SATS).to_string(),
                 hex::encode(serialize(final_tx)),
                 final_tx.compute_txid().to_string(),
                 final_paid.to_string(),
                 (staging_sats - final_paid).to_string(),
+                ANCHOR_SATS.to_string(),
+                hex::encode(presigned.anchor_script.as_bytes()),
             ])
         }
         "release-sign" | "refund-sign" | "seizure-sign" => {

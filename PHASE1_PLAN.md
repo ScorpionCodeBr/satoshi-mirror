@@ -358,48 +358,72 @@ pre-signing if they ever activate.
 
 **Status 2026-12-15 (Mirror loop, WP2c built offline, then
 operator surface + checked broadcast + clawback leg of the
-on-Signet acceptance closed; final leg waiting out its delay).**
+on-Signet acceptance closed; final leg waiting out its delay;
+CPFP anchor added to the clawback).**
 `prototype/vault/src/clawback.rs`,
-8 new Rust tests (70 total), clippy and fmt clean. The staging
+10 new Rust tests (72 total), clippy and fmt clean. The staging
 script is `OP_IF <delay> OP_CHECKSEQUENCEVERIFY OP_DROP OP_2
 <pk1> <pk2> OP_2 OP_CHECKMULTISIG OP_ELSE <recovery_pk>
 OP_CHECKSIG OP_ENDIF` (114 bytes at a 144-block delay; keys
 BIP 67 sorted, delay minimally encoded). `presign_clawback_vault`
 signs the whole chain at creation: clawback and final spend the
 trigger's output, so their outpoint is fixed once the trigger is
-signed and the recovery key can go back offline. Measured at
-10 sat/vB on the 37,895-sat demo vault (fees at the 72-byte DER
-ceiling): trigger 150 vB pays 36,395 to staging; clawback 130 vB
-pays 35,095 to recovery; final 149 vB pays 34,905 to the
-destination — recovering is cheaper than completing. The delay
+signed at creation: clawback and final spend the
+trigger's output, so their outpoint is fixed once the trigger is
+signed and the recovery key can go back offline. The clawback
+carries a CPFP anchor output (vout 1, 330 sats — the P2WSH dust
+floor — to a 1-of-3 script over the vault and recovery keys):
+pre-signed fees are fixed at creation, and a clawback stuck in
+a fee spike while the delay runs out is the dangerous case, so
+any holder can spend the anchor with a high-fee child and pull
+it into a block, without bringing the cold recovery key online
+and without an anyone-can-spend output a griefer could burn to
+consume the bump hook. The trigger and final get no anchor: a
+slow trigger only lengthens the window (the delay counts from
+its confirmation) and a slow final only delays completion
+while the clawback path stays open. Measured at 10 sat/vB on
+the 37,895-sat demo vault (fees at the 72-byte DER ceiling):
+trigger 150 vB pays 36,395 to staging; clawback 173 vB pays
+34,335 to recovery plus the 330-sat anchor; final 149 vB pays
+34,905 to the destination — the anchor makes recovering the
+dearer hop, and the numbers say so plainly. The delay
 is a parameter with a 6-block floor (hours minimum against a
 minutes-scale key derivation) and the BIP 68 65,535-block cap;
 its actual value and the watcher duty are the project owner's
 open decisions (SOTA memo §6.2/§6.3) and are not taken here.
-Stated limits: pre-signed fees are fixed at creation and there
-is no CPFP anchor output in this slice (Revault adds one —
-recorded next hardening step); the recovery key is a single key
+Stated limits: pre-signed fees are fixed at creation (the
+clawback's CPFP anchor is the mitigation, and it costs 330 sats
+plus 43 vB on every recovery, bumped or not); the recovery key
+is a single key
 that must stay colder than the vault keys; an unwatched delay
 protects nothing. The operator surface is `mirror-vault
 clawback-presign` (user+HP+recovery secrets on stdin, recovery
 key refused if it shares an x-coordinate with a vault key,
-whole chain self-verified from the witness bytes) and the
-checked broadcast path is `signet.broadcast_clawback_trigger_tx`
+whole chain self-verified from the witness bytes, anchor
+output included; stdout ends with the anchor value and script)
+and the checked broadcast path is
+`signet.broadcast_clawback_trigger_tx`
 / `signet.broadcast_staging_spend_tx` (staging script, branch
-selector, sequence, delay push minimality and every ECDSA
-signature judged locally before the POST; 7 new Python tests,
-582 total). On-Signet acceptance, two fresh 12,000-sat vaults
+selector, sequence, delay push minimality, the clawback's
+anchor value and 1-of-3 script, and every ECDSA signature
+judged locally before the POST; the fee cap excludes the
+anchor, which returns to whoever bumps; 8 new Python tests,
+583 total). On-Signet acceptance, two fresh 12,000-sat vaults
 at 2 sat/vB with the 6-block delay floor as a test parameter
 (not the owner's chosen value), both chains pre-signed before
 their locks broadcast: clawback leg closed — lock `0c0a740f…`
 confirmed block 335322, trigger `da0647bb…` paid 11,700 to
 staging and clawback `1797a42c…` paid 11,440 to recovery, both
 confirmed block 335323, six blocks before the final path could
-become valid; final leg in flight — lock `c368c7bc…` block
-335322, trigger `e4e454b1…` paid 11,700 to staging block
-335323, presigned final `2d76d272…` (pays 11,402) broadcasts
-once the delay elapses. WP2c acceptance closes when that
-final confirms.
+become valid (that acceptance chain predates the anchor; the
+anchor shape is cross-validated offline, CLI against checked
+validator, and rides the next presigned chain); final leg in
+flight — lock `c368c7bc…` block 335322, trigger `e4e454b1…`
+paid 11,700 to staging block 335323, presigned final
+`2d76d272…` (pays 11,402) broadcasts once the delay elapses
+(Signet tip still 335323 at the anchor round — slow blocks,
+watcher running). WP2c acceptance closes when that final
+confirms.
 
 ### WP3 — Single-oracle attestation service
 

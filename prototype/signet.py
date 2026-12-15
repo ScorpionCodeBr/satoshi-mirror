@@ -2611,13 +2611,21 @@ def _ecdsa_verify(point, r, s, sighash):
 
 def p2wsh_release_sighash(version, prev_txid_le, prev_vout, sequence,
                           paid, output_script, locktime, locked_sats,
-                          witness_script):
-    """BIP 143 SIGHASH_ALL for the 1-in/1-out P2WSH release."""
+                          witness_script, extra_outputs=()):
+    """BIP 143 SIGHASH_ALL for the 1-in P2WSH release.
+
+    ``extra_outputs`` is an iterable of ``(value, script)``
+    pairs appended after the main output in hashOutputs --
+    the WP2c clawback's CPFP anchor rides there.
+    """
     dsha = lambda b: hashlib.sha256(  # noqa: E731
         hashlib.sha256(b).digest()).digest()
     outpoint = prev_txid_le + prev_vout.to_bytes(4, "little")
     output = (paid.to_bytes(8, "little")
               + bytes([len(output_script)]) + output_script)
+    for value, script in extra_outputs:
+        output += (value.to_bytes(8, "little")
+                   + bytes([len(script)]) + script)
     preimage = (
         version.to_bytes(4, "little")
         + dsha(outpoint)
@@ -2890,6 +2898,20 @@ def _parse_staging_script(script):
     return delay, rest[4:37], rest[38:71], rest[75:108]
 
 
+# The WP2c clawback's CPFP anchor value (clawback.rs
+# ANCHOR_SATS): the P2WSH dust floor. The anchor script is
+# 1-of-3 over the staging script's three keys, so any holder
+# can fee-bump a stuck clawback and a griefer cannot burn the
+# bump hook.
+CLAWBACK_ANCHOR_SATS = 330
+
+
+def _anchor_script(key_a, key_b, recovery_key):
+    keys = sorted([key_a, key_b, recovery_key])
+    return (b"\x51" + b"".join(b"\x21" + k for k in keys)
+            + b"\x53\xae")
+
+
 def validate_raw_staging_spend_tx(
         raw_hex, trigger_txid, staging_address, staging_sats,
         destination_address, delay_blocks, path,
@@ -2899,7 +2921,10 @@ def validate_raw_staging_spend_tx(
 
     ``path`` is ``"clawback"`` (recovery key alone, sequence
     MAX, witness [sig, empty selector, staging script], pays
-    the recovery address) or ``"final"`` (the vault 2-of-2,
+    the recovery address and carries the CPFP anchor output
+    -- vout 1, exactly ``CLAWBACK_ANCHOR_SATS`` to the P2WSH
+    of the 1-of-3 anchor script over the staging keys) or
+    ``"final"`` (the vault 2-of-2,
     sequence exactly ``delay_blocks``, witness [dummy, sig,
     sig, 0x01 selector, staging script], pays the
     destination). The staging script must hash to the staging
@@ -2979,28 +3004,44 @@ def validate_raw_staging_spend_tx(
                if path == "clawback" else
                "the final path's BIP 68 delay is the "
                "clawback window"))
-    if reader.varint("output count") != 1:
+    expected_outputs = 2 if path == "clawback" else 1
+    if reader.varint("output count") != expected_outputs:
         raise SignetError(
-            f"{path} must have exactly one output (no change)")
+            f"{path} must have exactly {expected_outputs} "
+            "output(s) ("
+            + ("recovery payout plus CPFP anchor, no change"
+               if path == "clawback" else "no change")
+            + ")")
     paid = reader.u64("output value")
     output_script = reader.varbytes("output script")
+    anchor_sats = 0
+    anchor_script_pubkey = None
+    if path == "clawback":
+        anchor_sats = reader.u64("anchor output value")
+        anchor_script_pubkey = reader.varbytes(
+            "anchor output script")
     vin_vout_end = reader.pos
     if output_script != destination_script:
         raise SignetError(
             f"{path} output script does not pay the "
             f"{'recovery' if path == 'clawback' else 'destination'}"
             f" address {destination_address}")
-    if paid <= 0 or paid > staging_sats:
+    if paid <= 0 or paid + anchor_sats > staging_sats:
         raise SignetError(
-            f"{path} pays {paid} sats, outside "
-            f"1..{staging_sats} (above the staging amount "
-            "pays out more than was staged)")
+            f"{path} pays {paid} sats"
+            + (f" plus a {anchor_sats}-sat anchor"
+               if path == "clawback" else "")
+            + f", outside 1..{staging_sats} (above the "
+            "staging amount pays out more than was staged)")
     if paid < MIN_VAULT_OUTPUT_SATS:
         raise SignetError(
             f"{path} pays {paid} sats, below the "
             f"{MIN_VAULT_OUTPUT_SATS}-sat dust floor; the "
             "output would be non-standard to relay")
-    onchain_fee = staging_sats - paid
+    # The anchor is not a fee: it returns to whoever bumps
+    # the clawback (or sits as a 1-of-3 UTXO), so the fee cap
+    # judges only what miners keep.
+    onchain_fee = staging_sats - paid - anchor_sats
     if onchain_fee > max_onchain_fee_sats:
         raise SignetError(
             f"on-chain fee {onchain_fee} sats exceeds the "
@@ -3057,6 +3098,22 @@ def validate_raw_staging_spend_tx(
         raise SignetError(
             "staging script recovery key is also a vault "
             "key; the clawback path needs a third holder")
+    if path == "clawback":
+        if anchor_sats != CLAWBACK_ANCHOR_SATS:
+            raise SignetError(
+                f"clawback anchor is {anchor_sats} sats, not "
+                f"the {CLAWBACK_ANCHOR_SATS}-sat CPFP anchor "
+                "clawback.rs builds; a smaller anchor is "
+                "non-standard dust and a larger one taxes "
+                "every recovery")
+        expected_anchor = b"\x00\x20" + hashlib.sha256(
+            _anchor_script(key_a, key_b, recovery_key)).digest()
+        if anchor_script_pubkey != expected_anchor:
+            raise SignetError(
+                "clawback anchor output does not pay the "
+                "1-of-3 anchor script over the staging keys; "
+                "the bump hook must belong to the holders, "
+                "not to whoever wrote this transaction")
     if hashlib.sha256(script).digest() != staging_program:
         raise SignetError(
             "staging script does not hash to the staging "
@@ -3088,7 +3145,9 @@ def validate_raw_staging_spend_tx(
                 "named recovery key")
     sighash = p2wsh_release_sighash(
         version, prev_txid_le, prev_vout, sequence, paid,
-        output_script, locktime, staging_sats, script)
+        output_script, locktime, staging_sats, script,
+        extra_outputs=[(anchor_sats, anchor_script_pubkey)]
+        if path == "clawback" else ())
     signers = [(recovery_key, "recovery")] \
         if path == "clawback" else \
         [(key_a, "first"), (key_b, "second")]
@@ -3120,6 +3179,8 @@ def validate_raw_staging_spend_tx(
         "staging_sats": staging_sats,
         "delay_blocks": delay_blocks,
         "paid_sats": paid,
+        "anchor_sats": anchor_sats,
+        "anchor_vout": 1 if path == "clawback" else None,
         "onchain_fee_sats": onchain_fee,
         "miner_fee_sats": onchain_fee,
         "vsize": (weight + 3) // 4,

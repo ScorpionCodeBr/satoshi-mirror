@@ -1119,23 +1119,36 @@ STAGING_SCRIPT = (
 STAGING_ADDR = _bech32_encode(
     "tb", 0, hashlib.sha256(STAGING_SCRIPT).digest())
 STAGING_SATS = 36_395   # trigger pays this at 10 sat/vB (150 vB)
-CLAWBACK_PAID = 35_095  # 130 vB at 10 sat/vB
+ANCHOR_SCRIPT = (
+    b"\x51" + b"".join(
+        b"\x21" + k for k in sorted(
+            [P2WSH_KEYS[0], P2WSH_KEYS[1], RECOVERY_KEY]))
+    + b"\x53\xae")
+ANCHOR_SCRIPT_PUBKEY = b"\x00\x20" + hashlib.sha256(
+    ANCHOR_SCRIPT).digest()
+# 173 vB at 10 sat/vB (the anchor output adds 43 vB), anchor
+# carved out of the payout: 36,395 - 1,730 - 330.
+CLAWBACK_PAID = 34_335
 FINAL_PAID = 34_905     # 149 vB at 10 sat/vB
 
 
 def raw_staging_spend(path="clawback", paid=None, sequence=None,
                       selector=None, script=STAGING_SCRIPT,
                       destination=OWNER_PAYOUT_P2WPKH, sigs=None,
-                      prev_txid=TXID):
+                      prev_txid=TXID, anchor_sats=330,
+                      anchor_script_pubkey=ANCHOR_SCRIPT_PUBKEY):
     if paid is None:
         paid = CLAWBACK_PAID if path == "clawback" else FINAL_PAID
     if sequence is None:
         sequence = 0xFFFFFFFF if path == "clawback" \
             else STAGING_DELAY
     dest_script = S.script_pubkey_for_address(destination)
+    extra = [(anchor_sats, anchor_script_pubkey)] \
+        if path == "clawback" and anchor_sats is not None else []
     sighash = S.p2wsh_release_sighash(
         2, bytes.fromhex(prev_txid)[::-1], 0, sequence, paid,
-        dest_script, 0, STAGING_SATS, script)
+        dest_script, 0, STAGING_SATS, script,
+        extra_outputs=extra)
     secret_of = {bytes.fromhex(USER_PUBKEY): 1,
                  bytes.fromhex(HP_PUBKEY): 2, RECOVERY_KEY: 3}
     if path == "clawback":
@@ -1156,8 +1169,11 @@ def raw_staging_spend(path="clawback", paid=None, sequence=None,
     raw += (b"\x01" + bytes.fromhex(prev_txid)[::-1]
             + (0).to_bytes(4, "little") + b"\x00"
             + sequence.to_bytes(4, "little"))
-    raw += (b"\x01" + paid.to_bytes(8, "little")
-            + bytes([len(dest_script)]) + dest_script)
+    outputs = [(paid, dest_script)] + extra
+    raw += bytes([len(outputs)])
+    for value, out_script in outputs:
+        raw += (value.to_bytes(8, "little")
+                + bytes([len(out_script)]) + out_script)
     raw += bytes([len(witness)])
     for item in witness:
         raw += bytes([len(item)]) + item
@@ -1170,7 +1186,7 @@ def validate_staging(raw, path="clawback", **overrides):
                 staging_sats=STAGING_SATS,
                 destination_address=OWNER_PAYOUT_P2WPKH,
                 delay_blocks=STAGING_DELAY, path=path,
-                max_onchain_fee_sats=1_490,
+                max_onchain_fee_sats=1_800,
                 expected_pubkeys=[USER_PUBKEY, HP_PUBKEY],
                 expected_recovery_pubkey=RECOVERY_KEY.hex())
     args.update(overrides)
@@ -1182,6 +1198,11 @@ class TestRawStagingSpendBroadcast(unittest.TestCase):
         ev = validate_staging(raw_staging_spend("clawback"))
         self.assertEqual(ev["kind"], "staging_clawback")
         self.assertEqual(ev["paid_sats"], CLAWBACK_PAID)
+        self.assertEqual(ev["anchor_sats"], 330)
+        self.assertEqual(ev["anchor_vout"], 1)
+        # The fee cap judges only what miners keep: the anchor
+        # is excluded from the fee.
+        self.assertEqual(ev["onchain_fee_sats"], 1_730)
         self.assertEqual(ev["delay_blocks"], STAGING_DELAY)
         self.assertEqual(ev["recovery_pubkey"],
                          RECOVERY_KEY.hex())
@@ -1189,6 +1210,8 @@ class TestRawStagingSpendBroadcast(unittest.TestCase):
                               path="final")
         self.assertEqual(ev["kind"], "staging_final")
         self.assertEqual(ev["paid_sats"], FINAL_PAID)
+        self.assertEqual(ev["anchor_sats"], 0)
+        self.assertIsNone(ev["anchor_vout"])
         self.assertTrue(ev["signature_verified"])
 
     def test_wrong_path_shape_refused(self):
@@ -1305,6 +1328,24 @@ class TestRawStagingSpendBroadcast(unittest.TestCase):
                 raw, TXID, 1, P2WSH_VAULT, REQUIRED,
                 STAGING_ADDR, 1_500)
 
+    def test_clawback_anchor_judged_exactly(self):
+        # No anchor: the bump hook is gone, a stuck clawback
+        # cannot be fee-bumped while the delay runs out.
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend(anchor_sats=None))
+        # Wrong value: dust below 330, a tax above it.
+        for bad in (329, 331):
+            with self.assertRaises(S.SignetError):
+                validate_staging(
+                    raw_staging_spend(anchor_sats=bad))
+        # Anchor paying someone else's script: the bump hook
+        # must belong to the three holders.
+        foreign = b"\x00\x20" + hashlib.sha256(
+            b"\x51").digest()
+        with self.assertRaises(S.SignetError):
+            validate_staging(raw_staging_spend(
+                anchor_script_pubkey=foreign))
+
     def test_broadcast_posts_once_and_refuses_mainnet_base(self):
         raw = raw_staging_spend("clawback")
         seen = {}
@@ -1317,7 +1358,7 @@ class TestRawStagingSpendBroadcast(unittest.TestCase):
         ev = S.broadcast_staging_spend_tx(
             raw, TXID, STAGING_ADDR, STAGING_SATS,
             OWNER_PAYOUT_P2WPKH, STAGING_DELAY, "clawback",
-            1_300, opener=opener)
+            1_800, opener=opener)
         self.assertTrue(ev["broadcast"])
         self.assertEqual(seen["url"],
                          "https://mempool.space/signet/api/tx")
@@ -1327,7 +1368,7 @@ class TestRawStagingSpendBroadcast(unittest.TestCase):
             S.broadcast_staging_spend_tx(
                 raw, TXID, STAGING_ADDR, STAGING_SATS,
                 OWNER_PAYOUT_P2WPKH, STAGING_DELAY, "clawback",
-                1_300, opener=lambda *a, **k: calls.append(a),
+                1_800, opener=lambda *a, **k: calls.append(a),
                 api_base="https://mempool.space/api")
         self.assertEqual(calls, [])
 

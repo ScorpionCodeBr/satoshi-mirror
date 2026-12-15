@@ -146,7 +146,9 @@ cd .. && python3 simulate.py && python3 -m unittest discover -s tests
   clawback path a recovery key can sweep immediately, with
   trigger, clawback and final transactions pre-signed at vault
   creation. Measured at 10 sat/vB on the 37,895-sat demo vault:
-  trigger 150 vB, clawback 130 vB, final 149 vB. Since
+  trigger 150 vB, clawback 173 vB (including its 330-sat
+  1-of-3 CPFP anchor output, so any holder can fee-bump a
+  stuck clawback before the delay runs out), final 149 vB. Since
   2026-12-15 it is presignable from the operator CLI
   (`mirror-vault clawback-presign`, user+HP+recovery secrets on
   stdin) and broadcastable through the checked

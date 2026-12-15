@@ -118,7 +118,13 @@ The WP2c delay-plus-clawback chain is presigned with
 <destination_signet_address> <fee_rate_sat_vb>` (user, HP
 and recovery secret hex lines on stdin; stdout: staging
 address, then trigger/clawback/final raw tx, txid, paid and
-fee each). Presign BEFORE broadcasting the lock -- the lock
+fee each, then the clawback anchor value and script hex).
+The clawback carries a 330-sat CPFP anchor output (vout 1,
+1-of-3 over the vault and recovery keys; its fee figure
+excludes the anchor): if a broadcast clawback sticks in a
+fee spike while the delay runs out, any holder spends the
+anchor with a high-fee child to pull it into a block.
+Presign BEFORE broadcasting the lock -- the lock
 txid is already known from `lock-sign`, and the recovery
 path must exist before the coins move. The recovery key
 must differ from both vault keys. Broadcast goes through

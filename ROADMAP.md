@@ -3028,7 +3028,8 @@
   and reversible for the whole delay. Measured at 10 sat/vB on
   the 37,895-sat demo vault: trigger 150 vB pays 36,395,
   clawback 130 vB pays 35,095, final 149 vB pays 34,905 --
-  recovering is cheaper than completing. 8 new Rust tests (70
+  recovering is cheaper than completing (superseded by the
+  CPFP anchor entry below). 8 new Rust tests (70
   total, clippy/fmt clean) pin script shape, delay bounds
   (6-block floor, BIP 68 cap), chain linkage, sequences, branch
   selectors and per-path signature validity. The delay length
@@ -3057,6 +3058,31 @@
   paid 11,700 to staging block 335323, presigned final
   2d76d272... (pays 11,402) broadcasts once the delay
   elapses; WP2c acceptance closes when it confirms. The
+  delay length and watcher duty stay the owner's decisions.
+- CPFP anchor on the WP2c clawback DONE 2026-12-15 (Mirror
+  loop, auto-upload regime): the recorded no-anchor limit is
+  closed where it matters. Pre-signed fees are fixed at
+  creation; a slow trigger only lengthens the window and a
+  slow final only delays completion, but a clawback stuck in
+  a fee spike while the delay runs out loses the race it
+  exists to win -- so the clawback, and only the clawback,
+  now carries a 330-sat anchor output (vout 1, P2WSH of a
+  1-of-3 script over the vault and recovery keys, BIP 67
+  sorted): any holder can spend it with a high-fee child and
+  pull the clawback into a block, without bringing the cold
+  recovery key online and without an anyone-can-spend output
+  a griefer could burn to consume the bump hook. Cost stated
+  plainly: the anchor is carved out of every recovery and
+  makes the clawback the dearer hop (173 vB pays 34,335 plus
+  the 330 anchor, vs final 149 vB pays 34,905, on the
+  37,895-sat demo vault at 10 sat/vB). The CLI self-check and
+  stdout carry the anchor; the checked broadcast validator
+  judges its value and script exactly and excludes it from
+  the fee cap. 2 new Rust tests (72 total, clippy/fmt clean),
+  1 new Python test (583 total), CLI output cross-validated
+  against the Python validator offline; `simulate.py` exit
+  0. The acceptance final leg still waits out its delay
+  (Signet tip 335323, needs 335328; watcher running); the
   delay length and watcher duty stay the owner's decisions.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
