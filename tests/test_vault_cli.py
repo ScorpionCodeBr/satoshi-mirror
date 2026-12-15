@@ -36,6 +36,138 @@ LOCKED_SATS = 37_895   # demo US$ 10 mint at Class A 180%
 RELEASE_SATS = 37_857  # lock minus the 10 bps redeem fee
 
 
+# --- P2WSH (WP2b) independent checks: BIP 143 sighash + ECDSA
+# verify in pure Python, so the CLI's witness is judged by code
+# that shares nothing with the Rust signer.
+_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+      0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _point_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and y1 != y2:
+        return None
+    if p1 == p2:
+        slope = 3 * x1 * x1 * pow(2 * y1, _P - 2, _P) % _P
+    else:
+        slope = (y2 - y1) * pow(x2 - x1, _P - 2, _P) % _P
+    x3 = (slope * slope - x1 - x2) % _P
+    return (x3, (slope * (x1 - x3) - y1) % _P)
+
+
+def _point_mul(point, scalar):
+    result = None
+    addend = point
+    while scalar:
+        if scalar & 1:
+            result = _point_add(result, addend)
+        addend = _point_add(addend, addend)
+        scalar >>= 1
+    return result
+
+
+def _ecdsa_verify(pubkey_hex, der_sig, sighash):
+    """True iff der_sig is a valid ECDSA signature of sighash
+    under the 33-byte compressed pubkey."""
+    raw = bytes.fromhex(pubkey_hex)
+    x = int.from_bytes(raw[1:], "big")
+    y_sq = (pow(x, 3, _P) + 7) % _P
+    y = pow(y_sq, (_P + 1) // 4, _P)
+    if pow(y, 2, _P) != y_sq or raw[0] not in (2, 3):
+        return False
+    if y % 2 != raw[0] % 2:
+        y = _P - y
+    # DER: 0x30 len 0x02 rlen r 0x02 slen s, nothing trailing.
+    if len(der_sig) < 8 or der_sig[0] != 0x30 \
+            or der_sig[1] != len(der_sig) - 2 or der_sig[2] != 0x02:
+        return False
+    rlen = der_sig[3]
+    r = int.from_bytes(der_sig[4:4 + rlen], "big")
+    rest = der_sig[4 + rlen:]
+    if len(rest) < 2 or rest[0] != 0x02 or rest[1] != len(rest) - 2:
+        return False
+    s = int.from_bytes(rest[2:], "big")
+    if not (1 <= r < _N and 1 <= s < _N):
+        return False
+    z = int.from_bytes(sighash, "big")
+    w = pow(s, _N - 2, _N)
+    point = _point_add(_point_mul(_G, z * w % _N),
+                       _point_mul((x, y), r * w % _N))
+    return point is not None and point[0] % _N == r
+
+
+def _witness_items(raw_hex):
+    """Witness stack of input 0, parsed from the raw bytes
+    (signet.parse_raw_tx deliberately skips witness contents)."""
+    raw = bytes.fromhex(raw_hex)
+    assert raw[4:6] == b"\x00\x01", "not a SegWit tx"
+    pos = 6
+
+    def varint():
+        nonlocal pos
+        first = raw[pos]
+        pos += 1
+        if first < 0xFD:
+            return first
+        size = {0xFD: 2, 0xFE: 4, 0xFF: 8}[first]
+        value = int.from_bytes(raw[pos:pos + size], "little")
+        pos += size
+        return value
+
+    def varbytes():
+        nonlocal pos
+        size = varint()
+        value = raw[pos:pos + size]
+        pos += size
+        return value
+
+    for _ in range(varint()):       # inputs
+        pos += 36                    # prev txid + vout
+        varbytes()                   # scriptSig
+        pos += 4                     # sequence
+    for _ in range(varint()):       # outputs
+        pos += 8                     # value
+        varbytes()                   # scriptPubKey
+    return [varbytes() for _ in range(varint())]
+
+
+def _bip143_sighash(raw_hex, script, prev_value_sats):
+    """BIP 143 SIGHASH_ALL for input 0, from the spec."""
+    parsed = signet.parse_raw_tx(raw_hex)
+    vin, vout = parsed["vin"][0], parsed["vout"][0]
+
+    def sha256d(data):
+        return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+    def varint(n):
+        return bytes([n]) if n < 0xFD else b"\xfd" + n.to_bytes(2, "little")
+
+    outpoint = bytes.fromhex(vin["txid"])[::-1] \
+        + vin["vout"].to_bytes(4, "little")
+    output = vout["value"].to_bytes(8, "little") \
+        + varint(len(bytes.fromhex(vout["scriptpubkey"]))) \
+        + bytes.fromhex(vout["scriptpubkey"])
+    preimage = (
+        parsed["version"].to_bytes(4, "little")
+        + sha256d(outpoint)
+        + sha256d(vin["sequence"].to_bytes(4, "little"))
+        + outpoint
+        + varint(len(script)) + script
+        + prev_value_sats.to_bytes(8, "little")
+        + vin["sequence"].to_bytes(4, "little")
+        + sha256d(output)
+        + parsed["locktime"].to_bytes(4, "little")
+        + (1).to_bytes(4, "little"))  # SIGHASH_ALL
+    return sha256d(preimage)
+
+
 def _binary_or_none():
     here = os.path.dirname(os.path.abspath(__file__))
     for profile in ("release", "debug"):
@@ -329,6 +461,121 @@ class TestMirrorVaultCli(unittest.TestCase):
         self.assertIn("not a Signet address", proc.stderr)
         self.assertEqual(proc.stdout, "")
 
+    def _p2wsh_release(self, stdin):
+        return self.run_cli(
+            ["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+             USER_ADDRESS, "10"], stdin)
+
+    def _check_p2wsh_release(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw_hex, txid, paid, fee = proc.stdout.split()
+        # Same release math as release-sign (lock minus the
+        # 10 bps redeem fee), but the 2-of-2 P2WSH spend to a
+        # P2WPKH user measures 138 vB at the 72-byte DER
+        # ceiling, so the fee is 1,380 sats at 10 sat/vB --
+        # 390 sats more than the Taproot release to the same
+        # user (990). The real signed vsize is 137-138 vB, so
+        # the charged fee is a ceiling, never an underestimate.
+        self.assertEqual(int(fee), 1_380)
+        self.assertEqual(int(paid), RELEASE_SATS - 1_380)
+        parsed = signet.parse_raw_tx(raw_hex)
+        self.assertEqual(parsed["txid"], txid)
+        self.assertEqual(parsed["vin"], [{
+            "txid": LOCK_TXID, "vout": 0, "sequence": 0xFFFFFFFF,
+            "is_coinbase": False}])
+        self.assertEqual(parsed["vout"], [{
+            "value": int(paid),
+            "scriptpubkey": signet.script_pubkey_for_address(
+                USER_ADDRESS).hex()}])
+        total = len(bytes.fromhex(raw_hex))
+        # Stripped size drops marker/flag (2) and the witness
+        # (count varint + length-prefixed items).
+        stripped = total - 2 - (1 + sum(
+            len(i) + 1 for i in _witness_items(raw_hex)))
+        weight = 3 * stripped + total
+        self.assertIn((weight + 3) // 4, (137, 138))
+        # Witness is [dummy, sig, sig, script]: the empty item
+        # OP_CHECKMULTISIG pops by mistake, two DER signatures
+        # with the SIGHASH_ALL byte, and the 71-byte 2-of-2
+        # script with keys BIP 67 sorted (PK1 < PK2).
+        dummy, sig1, sig2, script = _witness_items(raw_hex)
+        self.assertEqual(dummy, b"")
+        expected_script = bytes.fromhex(
+            "5221" + PK1 + "21" + PK2 + "52ae")
+        self.assertEqual(script, expected_script)
+        # The script hashes to exactly the P2WSH address the
+        # `address` mode prints for these keys.
+        proc_addr = self.run_cli(["address"], f"{PK1}\n{PK2}\n")
+        self.assertEqual(proc_addr.returncode, 0, proc_addr.stderr)
+        p2wsh_address = proc_addr.stdout.split()[3]
+        version, program = signet.decode_signet_address(p2wsh_address)
+        self.assertEqual(version, 0)
+        self.assertEqual(hashlib.sha256(script).digest(), program)
+        # Each signature verifies (pure-Python ECDSA over an
+        # independently computed BIP 143 sighash) against its
+        # script-order key, and against no other key.
+        sighash = _bip143_sighash(raw_hex, script, LOCKED_SATS)
+        for sig, pubkey, other in ((sig1, PK1, PK2), (sig2, PK2, PK1)):
+            self.assertEqual(sig[-1], 0x01)  # SIGHASH_ALL
+            self.assertTrue(
+                _ecdsa_verify(pubkey, sig[:-1], sighash), pubkey)
+            self.assertFalse(
+                _ecdsa_verify(other, sig[:-1], sighash), other)
+        return raw_hex, script, int(paid), int(fee)
+
+    def test_p2wsh_release_sign_witness_and_math(self):
+        self._check_p2wsh_release(self._p2wsh_release(f"{SK1}\n{SK2}\n"))
+
+    def test_p2wsh_release_sign_key_order_independent(self):
+        # Swapped stdin order: BIP 67 sorting must still build
+        # the same script (hence the same vault address) and
+        # place each signature against its script-order key --
+        # CHECKMULTISIG would reject stdin-order signatures.
+        _, script_a, paid_a, fee_a = self._check_p2wsh_release(
+            self._p2wsh_release(f"{SK1}\n{SK2}\n"))
+        _, script_b, paid_b, fee_b = self._check_p2wsh_release(
+            self._p2wsh_release(f"{SK2}\n{SK1}\n"))
+        self.assertEqual(script_a, script_b)
+        self.assertEqual((paid_a, fee_a), (paid_b, fee_b))
+
+    def test_p2wsh_release_sign_refusals(self):
+        negated_sk1 = "%064x" % (_N - 1)  # -1: same x as SK1
+        cases = (
+            # Mainnet user address: refused, never paid.
+            (["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              MAINNET_ADDRESS, "10"], f"{SK1}\n{SK2}\n",
+             "not a Signet address"),
+            # Dust lock: no vault lock lives below the floor.
+            (["p2wsh-release-sign", LOCK_TXID, "0", "100",
+              USER_ADDRESS, "10"], f"{SK1}\n{SK2}\n", "dust floor"),
+            # Payout dust: 1,000 locked at 5 sat/vB pays 309,
+            # below the 330-sat floor.
+            (["p2wsh-release-sign", LOCK_TXID, "0", "1000",
+              USER_ADDRESS, "5"], f"{SK1}\n{SK2}\n", "dust floor"),
+            # Fee consuming the whole release.
+            (["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              USER_ADDRESS, "100000"], f"{SK1}\n{SK2}\n",
+             "consumes the whole release"),
+            # Zero fee rate.
+            (["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              USER_ADDRESS, "0"], f"{SK1}\n{SK2}\n",
+             "fee_rate_sat_vb must be positive"),
+            # One secret line is not a 2-of-2.
+            (["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              USER_ADDRESS, "10"], SK1 + "\n", "exactly 2 hex lines"),
+            # Identical and negated keys: one secret, both shares.
+            (["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              USER_ADDRESS, "10"], f"{SK1}\n{SK1}\n", "distinct keys"),
+            (["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              USER_ADDRESS, "10"], f"{SK1}\n{negated_sk1}\n",
+             "distinct keys"),
+        )
+        for args, stdin, wording in cases:
+            proc = self.run_cli(args, stdin)
+            self.assertEqual(proc.returncode, 2, (args, proc.stdout))
+            self.assertEqual(proc.stdout, "", args)
+            self.assertIn(wording, proc.stderr, args)
+
     def test_lock_sign_passes_ledger_broadcast_validation(self):
         # One Babylon-sized faucet UTXO funds the demo lock.
         proc = self.run_cli(
@@ -424,6 +671,8 @@ class TestMirrorVaultCli(unittest.TestCase):
              str(LOCKED_SATS), "+10"],
             ["release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
              USER_ADDRESS, "010"],
+            ["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+             USER_ADDRESS, "+10"],
             ["refund-sign", LOCK_TXID, "0", str(LOCKED_SATS),
              USER_ADDRESS, "10", "01700000000"],
             ["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS), "10",
@@ -539,6 +788,8 @@ class TestMirrorVaultCli(unittest.TestCase):
             (["release-sign", "nothex", "0", str(LOCKED_SATS),
               USER_ADDRESS, "10"], "invalid lock txid"),
             (["release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              MAINNET_ADDRESS, "10"], "not a Signet address"),
+            (["p2wsh-release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
               MAINNET_ADDRESS, "10"], "not a Signet address"),
             (["refund-sign", LOCK_TXID, "0", str(LOCKED_SATS),
               USER_ADDRESS, "10", "1700000000"],

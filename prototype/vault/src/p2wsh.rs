@@ -31,9 +31,12 @@
 //! immunity — the delay-plus-clawback path (research/sota-quantum-
 //! custody.md R2) is the answer to that race, not this variant.
 //!
-//! Broadcast is gated on faucet coins (PHASE1_PLAN.md §6), exactly
-//! like the Taproot vault: this module builds and signs the release
-//! transaction offline, it does not fund or broadcast it.
+//! This module builds and signs the release transaction offline;
+//! it does not fund or broadcast it. Since 2026-12-15 the operator
+//! CLI exposes the signing (`mirror-vault p2wsh-release-sign`,
+//! mirroring `release-sign`); the on-Signet WP2b fund/release
+//! acceptance run is still pending, unlike the Taproot vault's
+//! closed WP5 round trips.
 
 use crate::release::MIN_SEIZURE_OUTPUT_SATS;
 use crate::taproot::hrp_for;

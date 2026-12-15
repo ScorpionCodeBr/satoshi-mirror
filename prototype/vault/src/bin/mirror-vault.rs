@@ -48,6 +48,19 @@
 //!                             <user_signet_address> <fee_rate_sat_vb>
 //!     stdin:  user_secret_key_hex, hp_secret_key_hex
 //!     stdout: raw_tx_hex, txid, paid_sats, onchain_fee_sats
+//!   mirror-vault p2wsh-release-sign <lock_txid> <vout>
+//!                             <locked_sats> <user_signet_address>
+//!                             <fee_rate_sat_vb>
+//!     stdin:  user_secret_key_hex, hp_secret_key_hex
+//!     stdout: raw_tx_hex, txid, paid_sats, onchain_fee_sats
+//!             (WP2b backing-gap variant: the same release math
+//!             as release-sign, but spending the P2WSH 2-of-2
+//!             ECDSA multisig vault -- SegWit v0 has no Schnorr,
+//!             so each party signs the BIP 143 sighash with
+//!             ECDSA and the witness is [dummy, sig, sig,
+//!             script], signatures in BIP 67 key order
+//!             regardless of stdin order. Self-verified before
+//!             emitting, like release-sign.)
 //!   mirror-vault refund-sign <lock_txid> <vout> <locked_sats>
 //!                            <user_signet_address> <fee_rate_sat_vb>
 //!                            <locktime_unix>
@@ -97,13 +110,17 @@ use bitcoin::{
     Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
 };
 use mirror_vault::musig::aggregate_keys;
-use mirror_vault::p2wsh::{p2wsh_address, witness_script};
+use mirror_vault::p2wsh::{
+    attach_p2wsh_signatures, build_p2wsh_release_tx, p2wsh_address, p2wsh_sighash, script_hash,
+    sign_p2wsh, verify_p2wsh_signature, witness_script,
+};
 use mirror_vault::release::{
     attach_signature, build_refund_tx, build_release_tx, build_seizure_tx, release_sighash,
     sign_release, tweaked_key_agg_ctx, verify_release_signature, MIN_REFUND_DELAY_SECS,
 };
 use mirror_vault::taproot::{funding_address, taproot_output_key};
 use mirror_vault::terms::{release_sats, MAX_VAULT_LOCK_SATS, MIN_VAULT_LOCK_SATS, REDEEM_FEE_BPS};
+use secp256k1::ecdsa::Signature as EcdsaSignature;
 use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
 
@@ -242,7 +259,7 @@ fn require_argv_values(args: &[String]) -> Result<(), String> {
         ],
         "mint-sign" => &[(3, "value_cents", false), (4, "required_lock_sats", false)],
         "burn-sign" => &[(3, "value_cents", false), (4, "locked_sats", false)],
-        "release-sign" => &[
+        "release-sign" | "p2wsh-release-sign" => &[
             (2, "vout", true),
             (3, "locked_sats", false),
             (5, "fee_rate_sat_vb", false),
@@ -289,7 +306,10 @@ fn require_argv_values(args: &[String]) -> Result<(), String> {
             ));
         }
     }
-    if matches!(mode, "release-sign" | "refund-sign" | "seizure-sign") {
+    if matches!(
+        mode,
+        "release-sign" | "p2wsh-release-sign" | "refund-sign" | "seizure-sign"
+    ) {
         Txid::from_str(&args[1]).map_err(|e| format!("invalid lock txid: {e}"))?;
         if mode == "seizure-sign" {
             require_signet_address(&args[5], "residual")?;
@@ -384,7 +404,7 @@ fn require_amount_domains(args: &[String]) -> Result<(), String> {
             }
             require_lock_domain(uint(5, "lock_sats")?, "lock_sats")?;
         }
-        "release-sign" | "refund-sign" | "seizure-sign" => {
+        "release-sign" | "p2wsh-release-sign" | "refund-sign" | "seizure-sign" => {
             require_real_vout(2)?;
             let locked_sats = uint(3, "locked_sats")?;
             require_lock_domain(locked_sats, "locked_sats")?;
@@ -470,11 +490,11 @@ fn require_argv_shape(args: &[String]) -> Result<(), String> {
         "pubkey" | "address" => args.len() == 1,
         "lock-sign" | "refund-sign" => args.len() == 7,
         "mint-sign" | "burn-sign" => args.len() == 5,
-        "release-sign" => args.len() == 6,
+        "release-sign" | "p2wsh-release-sign" => args.len() == 6,
         "seizure-sign" => args.len() >= 6,
         _ => {
             return Err(
-                "usage: mirror-vault pubkey|address|lock-sign|mint-sign|burn-sign|release-sign|refund-sign|seizure-sign \
+                "usage: mirror-vault pubkey|address|lock-sign|mint-sign|burn-sign|release-sign|p2wsh-release-sign|refund-sign|seizure-sign \
                  (secrets as hex lines on stdin; see module docs)"
                     .into(),
             )
@@ -736,6 +756,120 @@ fn run() -> Result<Vec<String>, String> {
                 ])
             }
         }
+        "p2wsh-release-sign" => {
+            // WP2b variant of release-sign: identical argv,
+            // stdin and stdout shape, but the spend is the
+            // P2WSH 2-of-2 ECDSA multisig (SegWit v0 has no
+            // Schnorr), so there is no MuSig2 aggregation --
+            // each party signs the BIP 143 sighash on its own.
+            if args.len() != 6 {
+                return Err(
+                    "usage: mirror-vault p2wsh-release-sign <lock_txid> <vout> \
+                     <locked_sats> <user_signet_address> <fee_rate_sat_vb> \
+                     (user and HP secret key hex on stdin)"
+                        .into(),
+                );
+            }
+            let lock_txid =
+                Txid::from_str(&args[1]).map_err(|e| format!("invalid lock txid: {e}"))?;
+            let vout: u32 = parse_canonical_uint(&args[2], "vout")?;
+            let locked_sats: u64 = parse_canonical_uint(&args[3], "locked_sats")?;
+            // Signet only, enforced by the address type: a
+            // mainnet (bc1...) or testnet3 address is refused,
+            // never paid -- same gate as release-sign.
+            let user_address = Address::<NetworkUnchecked>::from_str(&args[4])
+                .map_err(|e| format!("invalid user address: {e}"))?
+                .require_network(Network::Signet)
+                .map_err(|e| format!("user address is not a Signet address: {e}"))?;
+            let fee_rate: u64 = parse_canonical_uint(&args[5], "fee_rate_sat_vb")?;
+
+            let (a, b) = two_lines(&lines, mode)?;
+            let mut parties = [parse_secret(a)?, parse_secret(b)?]
+                .map(|sk| (PublicKey::from_secret_key(&secp, &sk), sk));
+            // x-only comparison: negated secrets give negated
+            // pubkeys, still one secret holding both shares.
+            if parties[0].0.x_only_public_key().0 == parties[1].0.x_only_public_key().0 {
+                return Err(
+                    "user and HP keys share an x-coordinate (identical or negations); \
+                     a 2-of-2 vault needs two distinct keys"
+                        .into(),
+                );
+            }
+            // CHECKMULTISIG matches signatures to script keys
+            // in script order, and the witness script lists the
+            // keys BIP 67 sorted (witness_script sorts too):
+            // sign in that order, whatever order stdin used.
+            parties.sort_by_key(|(pk, _)| pk.serialize());
+            let pubkeys = [parties[0].0, parties[1].0];
+            let secret_keys = [parties[0].1, parties[1].1];
+
+            let script = witness_script(&pubkeys);
+            let vault_address = p2wsh_address(&script, Network::Signet);
+            // The builder refuses a fee that consumes the
+            // release and a payout below the dust floor.
+            let mut tx = build_p2wsh_release_tx(
+                &lock_txid,
+                vout,
+                locked_sats,
+                &script,
+                &user_address,
+                fee_rate,
+            )?;
+            let sighash = p2wsh_sighash(&tx, &script, locked_sats)?;
+            let sigs = [
+                sign_p2wsh(&secret_keys[0], &sighash),
+                sign_p2wsh(&secret_keys[1], &sighash),
+            ];
+            // Self-check before emitting: a signature that does
+            // not verify against its party's key never leaves.
+            for (sig, pubkey) in sigs.iter().zip(pubkeys.iter()) {
+                verify_p2wsh_signature(pubkey, sig, &sighash)?;
+            }
+            attach_p2wsh_signatures(&mut tx, &sigs, &script);
+            // Self-verify the finished shape, not just the
+            // signature objects: witness is exactly [dummy,
+            // sig, sig, script], each DER signature carries
+            // the SIGHASH_ALL byte and re-verifies from the
+            // witness bytes against the script-order key, the
+            // script hashes to the vault address the `address`
+            // mode prints, and the single output pays the user
+            // the nominal release minus the on-chain fee.
+            let witness = &tx.input[0].witness;
+            let nominal = release_sats(locked_sats, REDEEM_FEE_BPS);
+            let paid = tx.output[0].value.to_sat();
+            let shape_ok = tx.input.len() == 1
+                && tx.output.len() == 1
+                && tx.input[0].previous_output == OutPoint::new(lock_txid, vout)
+                && tx.output[0].script_pubkey == user_address.script_pubkey()
+                && paid < nominal
+                && witness.len() == 4
+                && witness[0].is_empty()
+                && &witness[3] == script.as_bytes()
+                && vault_address.script_pubkey().as_bytes()[2..] == script_hash(&script)[..];
+            if !shape_ok {
+                return Err("P2WSH release self-check failed: finished tx shape".into());
+            }
+            for (item, pubkey) in witness.iter().skip(1).take(2).zip(pubkeys.iter()) {
+                let (sighash_byte, der) = item
+                    .split_last()
+                    .ok_or("P2WSH release self-check failed: empty signature")?;
+                if *sighash_byte != EcdsaSighashType::All as u8 {
+                    return Err(
+                        "P2WSH release self-check failed: signature lacks SIGHASH_ALL".into(),
+                    );
+                }
+                let sig = EcdsaSignature::from_der(der).map_err(|e| {
+                    format!("P2WSH release self-check failed: witness signature is not DER: {e}")
+                })?;
+                verify_p2wsh_signature(pubkey, &sig, &sighash)?;
+            }
+            Ok(vec![
+                hex::encode(serialize(&tx)),
+                tx.compute_txid().to_string(),
+                paid.to_string(),
+                (nominal - paid).to_string(),
+            ])
+        }
         "release-sign" | "refund-sign" | "seizure-sign" => {
             let refund = mode == "refund-sign";
             let seizure = mode == "seizure-sign";
@@ -907,7 +1041,7 @@ fn run() -> Result<Vec<String>, String> {
             Ok(out)
         }
         _ => Err(
-            "usage: mirror-vault pubkey|address|lock-sign|mint-sign|burn-sign|release-sign|refund-sign|seizure-sign \
+            "usage: mirror-vault pubkey|address|lock-sign|mint-sign|burn-sign|release-sign|p2wsh-release-sign|refund-sign|seizure-sign \
              (secrets as hex lines on stdin; see module docs)"
                 .into(),
         ),

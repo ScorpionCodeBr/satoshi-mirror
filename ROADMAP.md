@@ -2935,6 +2935,32 @@
   (owner's) and the L1 backing-gap research, then Phase 2
   (threshold oracle + Mirror Chain testnet) behind the
   owner's rollup choice.
+- WP2b P2WSH release signable from the operator CLI DONE
+  2026-12-15 (Mirror loop, auto-upload regime): the P2WSH
+  backing-gap variant was built offline (`p2wsh.rs`) but the
+  CLI could only print its address, so it could not fund or
+  release on Signet. New `mirror-vault p2wsh-release-sign
+  <lock_txid> <vout> <locked_sats> <user_signet_address>
+  <fee_rate_sat_vb>` mirrors `release-sign` exactly (same
+  argv order, two secret hex lines on stdin, stdout
+  raw_tx_hex/txid/paid_sats/onchain_fee_sats, same pre-stdin
+  argv/amount-domain gates and mainnet/dust/fee-consumes/
+  identical-or-negated-key refusals), signing the BIP 143
+  sighash with both ECDSA keys in BIP 67 script order
+  whatever order stdin used, each signature verified and
+  the finished witness [dummy, sig, sig, script] re-verified
+  from the witness bytes before emitting. Demo lock 37,895
+  sats to a P2WPKH user at 10 sat/vB pays 36,477 (138 vB at
+  the 72-byte DER ceiling, fee 1,380 -- 390 sats more than
+  the Taproot release to the same user). 3 new Python tests
+  (561 total; witness parsed and both signatures checked by
+  pure-Python ECDSA over an independently computed BIP 143
+  sighash, script hash pinned to the `address` mode P2WSH
+  address, key-order independence, refusal table), 62 Rust
+  tests, clippy + fmt clean, `simulate.py` exit 0. Next WP2b
+  step, not done here: fund the P2WSH vault on Signet and
+  release it on chain; making P2WSH the default vault stays
+  the owner's decision.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

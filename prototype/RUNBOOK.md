@@ -99,7 +99,13 @@ prototype/target/debug/mirror-mldsa pubkey < ~/.config/satoshi-mirror-run/mspy-m
 
 Use the P2TR (`tb1p...`) address as the vault address. The P2WSH
 address is the WP2b research variant; choosing it as the default
-is an open decision, not an operator choice.
+is an open decision, not an operator choice. Its release is
+signable since 2026-12-15 (`mirror-vault p2wsh-release-sign
+<lock_txid> <vout> <locked_sats> <user_signet_address>
+<fee_rate_sat_vb>`, user + HP secret hex lines on stdin, same
+stdout shape as `release-sign`), but the on-Signet WP2b
+fund/release acceptance run has not happened yet -- do not
+treat a signed P2WSH release as chain-verified.
 
 ## 3. One mint/burn round trip (run for mSPY, then mAAPL)
 
