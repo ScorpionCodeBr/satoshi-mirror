@@ -240,6 +240,28 @@ class TestVerifyLockTx(unittest.TestCase):
                 S.verify_lock_tx(lock_tx(), TIP, VAULT, REQUIRED,
                                  min_confirmations=bad_min)
 
+    def test_confirmed_means_the_boolean_true(self):
+        # verify_lock_unspent already required confirmed is
+        # True, but _confirmed took any truthy value: a saved
+        # payload with confirmed: "false" (or 1) booked as a
+        # confirmed lock (reproduced 2026-12-15). Settlement
+        # rests on this field; only the boolean Esplora sends
+        # counts. Same pass: a non-string expected_txid crashed
+        # with AttributeError, and a required lock above
+        # MAX_MONEY was judged only by the value comparison.
+        for bad in ("false", "true", 1, [True]):
+            tx = lock_tx()
+            tx["status"]["confirmed"] = bad
+            with self.assertRaisesRegex(S.SignetError,
+                                        "not confirmed"):
+                S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        with self.assertRaisesRegex(S.SignetError, "expected txid"):
+            S.verify_lock_tx(lock_tx(), TIP, VAULT, REQUIRED,
+                             expected_txid=123)
+        with self.assertRaisesRegex(S.SignetError, "MAX_MONEY"):
+            S.verify_lock_tx(lock_tx(), TIP, VAULT,
+                             S.MAX_MONEY_SATS + 1)
+
     def test_absurd_tip_height_refused(self):
         # Until 2026-12-14 _confirmed had no ceiling: a
         # caller-supplied --tip-height of 10^18 derived ~10^18
@@ -579,6 +601,59 @@ class TestVerifyReleaseTx(unittest.TestCase):
             verify_release(release_tx(paid=NOMINAL + 1))
         with self.assertRaises(S.SignetError):
             verify_release(release_tx(paid=PAID - 1))  # fee 1,111 > cap
+
+    def test_spend_reference_judged_in_raw_tx_terms(self):
+        # The JSON spend verifiers bounded neither the locked
+        # amount (above MAX_MONEY verified) nor the output
+        # index (past u32 verified), and JSON equality let
+        # vout: true match lock index 1, a float prevout value
+        # match the lock, and locktime false/0.0 pass as a
+        # seizure's zero locktime (all reproduced 2026-12-15).
+        # Evidence must name a UTXO a raw spend can spend, in
+        # the types a raw transaction carries.
+        huge = S.MAX_MONEY_SATS + 1
+        with self.assertRaisesRegex(S.SignetError, "MAX_MONEY"):
+            verify_release(
+                release_tx(prevout_value=huge, paid=huge - 1_148),
+                locked_sats=huge, expected_release_sats=huge - 38)
+        with self.assertRaisesRegex(S.SignetError, "MAX_MONEY"):
+            verify_refund(refund_tx(prevout_value=huge,
+                                    paid=huge - 990),
+                          locked_sats=huge)
+        with self.assertRaisesRegex(S.SignetError, "MAX_MONEY"):
+            verify_seizure(
+                seizure_tx(outputs=[(FUND, huge - 990)],
+                           prevout_value=huge),
+                locked_sats=huge)
+        for verify, tx in ((verify_release, release_tx()),
+                           (verify_refund, refund_tx()),
+                           (verify_seizure, seizure_tx(
+                               outputs=[(FUND, REQUIRED - 990)]))):
+            with self.assertRaisesRegex(S.SignetError, "vout index"):
+                verify(tx, lock_vout_index=S.MAX_VOUT_INDEX + 1)
+        with self.assertRaisesRegex(S.SignetError, "vout index"):
+            S.verify_lock_unspent(
+                {"spent": False},
+                {"confirmed": True, "block_height": TIP - 2,
+                 "block_hash": "00" * 32},
+                TXID, S.MAX_VOUT_INDEX + 1)
+        with self.assertRaises(S.SignetError):
+            verify_release(release_tx(lock_vout=True))
+        with self.assertRaises(S.SignetError):
+            verify_release(release_tx(prevout_value=float(REQUIRED)))
+        tx = release_tx()
+        tx["vin"][0]["is_coinbase"] = 0
+        with self.assertRaisesRegex(S.SignetError, "is_coinbase"):
+            verify_release(tx)
+        with self.assertRaises(S.SignetError):
+            verify_refund(refund_tx(locktime=float(NOW + 7 * 86_400)))
+        with self.assertRaises(S.SignetError):
+            verify_refund(refund_tx(sequence=float(0xFFFFFFFE)))
+        for bad_locktime in (False, 0.0):
+            with self.assertRaisesRegex(S.SignetError, "locktime"):
+                verify_seizure(seizure_tx(
+                    outputs=[(FUND, REQUIRED - 990)],
+                    locktime=bad_locktime))
 
     def test_unconfirmed_and_lock_tx_itself_refused(self):
         with self.assertRaises(S.SignetError):

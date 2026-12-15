@@ -235,6 +235,12 @@ MAX_TIP_HEIGHT = 10_000_000
 #: there will ever be. A cap above that caps nothing; it is a
 #: typo (extra zeros) that silently disarms the fee gate.
 MAX_FEE_CAP_SATS = 21_000_000 * 100_000_000
+#: Highest output index a raw transaction can name (u32). The
+#: JSON spend verifiers and the lock-unspent recheck took any
+#: non-negative int, so evidence could name lock UTXO
+#: ``txid:10**30`` -- an outpoint no raw spend can ever spend
+#: (reproduced 2026-12-15).
+MAX_VOUT_INDEX = 0xFFFFFFFF
 
 
 class SignetError(Exception):
@@ -348,6 +354,89 @@ def _require_fee_cap(max_onchain_fee_sats, allow_none=False):
     return max_onchain_fee_sats
 
 
+def _require_expected_txid(txid, expected_txid):
+    """The caller's expected txid, judged before it is compared.
+
+    A non-string expected txid crashed the comparison with
+    AttributeError instead of refusing (reproduced 2026-12-15);
+    a malformed expectation is a caller bug, not evidence.
+    """
+    if expected_txid is None:
+        return
+    if not _is_txid(expected_txid):
+        raise SignetError("expected txid must be 64 hex characters")
+    if txid.lower() != expected_txid.lower():
+        raise SignetError(
+            f"API returned tx {txid}, not the requested {expected_txid}")
+
+
+def _require_lock_reference(lock_txid, lock_vout_index, locked_sats):
+    """The lock UTXO a spend claims, judged in raw-tx terms.
+
+    Until 2026-12-15 the spend verifiers (JSON release/refund/
+    seizure and the raw validators) bounded none of these
+    the way the lock verifier and the raw parser do: a locked amount above MAX_MONEY and an
+    output index past u32 both verified cleanly from a saved
+    payload (reproduced), booking evidence for a UTXO that
+    cannot exist.
+    """
+    if not _is_txid(lock_txid):
+        raise SignetError("lock txid must be 64 hex characters")
+    if not _is_int(lock_vout_index) \
+            or not 0 <= lock_vout_index <= MAX_VOUT_INDEX:
+        raise SignetError(
+            "lock vout index must be an int in "
+            f"0..{MAX_VOUT_INDEX} (the u32 a raw spend names)")
+    if not _is_int(locked_sats) or locked_sats <= 0:
+        raise SignetError("locked amount must be positive")
+    if locked_sats > MAX_MONEY_SATS:
+        raise SignetError(
+            f"locked amount {locked_sats} sats is above Bitcoin's "
+            f"MAX_MONEY ({MAX_MONEY_SATS} sats, 21M BTC); no such "
+            "lock UTXO exists to spend")
+
+
+def _require_spend_vin(vin, label, lock_txid, lock_vout_index,
+                       vault_address, locked_sats):
+    """The single vault-spend input, judged in raw-tx types.
+
+    JSON equality is not type equality: ``vout: true`` matched
+    lock index 1 and a float/bool prevout value matched the lock
+    (reproduced 2026-12-15), so a saved payload could spell the
+    outpoint and amount in types no raw transaction carries.
+    ``is_coinbase`` must be the boolean false Esplora sends (or
+    absent on a saved fixture); a falsy ``0``/``""`` is not it.
+    """
+    if vin.get("is_coinbase") is True:
+        raise SignetError(
+            f"{label} input is a coinbase, not the vault UTXO")
+    if vin.get("is_coinbase") is not False \
+            and vin.get("is_coinbase") is not None:
+        raise SignetError(
+            f"{label} input is_coinbase is "
+            f"{vin.get('is_coinbase')!r}, not a boolean")
+    if not _is_txid(vin.get("txid")) or \
+            vin["txid"].lower() != lock_txid.lower() or \
+            not _is_int(vin.get("vout")) or \
+            vin["vout"] != lock_vout_index:
+        raise SignetError(
+            f"{label} spends {vin.get('txid')!r}:{vin.get('vout')!r}, "
+            f"not this vault's lock UTXO "
+            f"{lock_txid}:{lock_vout_index}")
+    prevout = vin.get("prevout")
+    if not isinstance(prevout, dict):
+        raise SignetError(f"{label} prevout is not an object")
+    if prevout.get("scriptpubkey_address") != vault_address:
+        raise SignetError(
+            f"{label} prevout does not pay the vault address "
+            f"{vault_address}")
+    if not _is_int(prevout.get("value")) or \
+            prevout["value"] != locked_sats:
+        raise SignetError(
+            f"{label} prevout holds {prevout.get('value')!r} sats, "
+            f"not the locked {locked_sats} sats")
+
+
 def _confirmed(tx, tip_height, min_confirmations, label):
     """(block_height, confirmations, block_hash), or raise.
 
@@ -372,7 +461,13 @@ def _confirmed(tx, tip_height, min_confirmations, label):
     if not _is_int(min_confirmations) or min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     status = tx.get("status")
-    if not isinstance(status, dict) or not status.get("confirmed"):
+    if not isinstance(status, dict) \
+            or status.get("confirmed") is not True:
+        # Exactly the boolean, as verify_lock_unspent already
+        # required: ``confirmed: "false"`` and ``confirmed: 1``
+        # are truthy and booked as confirmed until 2026-12-15
+        # (reproduced) -- a saved payload spelling the one field
+        # settlement rests on in a type Esplora never sends.
         raise SignetError(f"{label} tx {txid} is not confirmed yet")
     block_height = status.get("block_height")
     if not _is_int(block_height) \
@@ -417,6 +512,11 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
             "this prototype never touches mainnet")
     if not _is_int(required_sats) or required_sats <= 0:
         raise SignetError("required lock must be positive")
+    if required_sats > MAX_MONEY_SATS:
+        raise SignetError(
+            "required lock is above Bitcoin's MAX_MONEY "
+            f"({MAX_MONEY_SATS} sats, 21M BTC); no lock can "
+            "ever satisfy it")
     if not _is_int(min_confirmations) or min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
     if not isinstance(tx, dict):
@@ -424,9 +524,7 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
     txid = tx.get("txid")
     if not _is_txid(txid):
         raise SignetError("transaction payload has no valid txid")
-    if expected_txid is not None and txid.lower() != expected_txid.lower():
-        raise SignetError(
-            f"API returned tx {txid}, not the requested {expected_txid}")
+    _require_expected_txid(txid, expected_txid)
 
     block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "lock")
@@ -499,12 +597,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
             raise SignetError(
                 f"{label} address {address!r} is not a Signet tb1 "
                 "address; this prototype never touches mainnet")
-    if not _is_txid(lock_txid):
-        raise SignetError("lock txid must be 64 hex characters")
-    if not _is_int(lock_vout_index) or lock_vout_index < 0:
-        raise SignetError("lock vout index must be a non-negative int")
-    if not _is_int(locked_sats) or locked_sats <= 0:
-        raise SignetError("locked amount must be positive")
+    _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     if not _is_int(expected_release_sats) or not (
             0 < expected_release_sats <= locked_sats):
         raise SignetError(
@@ -517,9 +610,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
     txid = tx.get("txid")
     if not _is_txid(txid):
         raise SignetError("transaction payload has no valid txid")
-    if expected_txid is not None and txid.lower() != expected_txid.lower():
-        raise SignetError(
-            f"API returned tx {txid}, not the requested {expected_txid}")
+    _require_expected_txid(txid, expected_txid)
     if txid.lower() == lock_txid.lower():
         raise SignetError("release tx is the lock tx itself")
 
@@ -532,23 +623,9 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
             "release must have exactly one input (the vault UTXO); "
             f"got {len(vins) if isinstance(vins, list) else vins!r}")
     vin = vins[0] if isinstance(vins[0], dict) else {}
-    if vin.get("is_coinbase"):
-        raise SignetError("release input is a coinbase, not the vault UTXO")
-    if not _is_txid(vin.get("txid")) or \
-            vin["txid"].lower() != lock_txid.lower() or \
-            vin.get("vout") != lock_vout_index:
-        raise SignetError(
-            f"release spends {vin.get('txid')!r}:{vin.get('vout')!r}, "
-            f"not this vault's lock UTXO {lock_txid}:{lock_vout_index}")
-    prevout = vin.get("prevout") or {}
-    if prevout.get("scriptpubkey_address") != vault_address:
-        raise SignetError(
-            "release prevout does not pay the vault address "
-            f"{vault_address}")
-    if prevout.get("value") != locked_sats:
-        raise SignetError(
-            f"release prevout holds {prevout.get('value')!r} sats, "
-            f"not the locked {locked_sats} sats")
+    _require_spend_vin(vin, "release", lock_txid,
+                       lock_vout_index, vault_address,
+                       locked_sats)
 
     vouts = tx.get("vout")
     if not isinstance(vouts, list) or len(vouts) != 1:
@@ -620,12 +697,7 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
             raise SignetError(
                 f"{label} address {address!r} is not a Signet tb1 "
                 "address; this prototype never touches mainnet")
-    if not _is_txid(lock_txid):
-        raise SignetError("lock txid must be 64 hex characters")
-    if not _is_int(lock_vout_index) or lock_vout_index < 0:
-        raise SignetError("lock vout index must be a non-negative int")
-    if not _is_int(locked_sats) or locked_sats <= 0:
-        raise SignetError("locked amount must be positive")
+    _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     if not _is_int(expected_locktime_unix) or \
             expected_locktime_unix < MIN_TIMESTAMP_LOCKTIME:
         raise SignetError(
@@ -640,12 +712,11 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
     txid = tx.get("txid")
     if not _is_txid(txid):
         raise SignetError("transaction payload has no valid txid")
-    if expected_txid is not None and txid.lower() != expected_txid.lower():
-        raise SignetError(
-            f"API returned tx {txid}, not the requested {expected_txid}")
+    _require_expected_txid(txid, expected_txid)
     if txid.lower() == lock_txid.lower():
         raise SignetError("refund tx is the lock tx itself")
-    if tx.get("locktime") != expected_locktime_unix:
+    if not _is_int(tx.get("locktime")) or \
+            tx["locktime"] != expected_locktime_unix:
         raise SignetError(
             f"refund locktime is {tx.get('locktime')!r}, not the "
             f"recorded {expected_locktime_unix}; a spend without "
@@ -660,27 +731,14 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
             "refund must have exactly one input (the vault UTXO); "
             f"got {len(vins) if isinstance(vins, list) else vins!r}")
     vin = vins[0] if isinstance(vins[0], dict) else {}
-    if vin.get("is_coinbase"):
-        raise SignetError("refund input is a coinbase, not the vault UTXO")
-    if not _is_txid(vin.get("txid")) or \
-            vin["txid"].lower() != lock_txid.lower() or \
-            vin.get("vout") != lock_vout_index:
-        raise SignetError(
-            f"refund spends {vin.get('txid')!r}:{vin.get('vout')!r}, "
-            f"not this vault's lock UTXO {lock_txid}:{lock_vout_index}")
-    if vin.get("sequence") != REFUND_SEQUENCE:
+    _require_spend_vin(vin, "refund", lock_txid,
+                       lock_vout_index, vault_address,
+                       locked_sats)
+    if not _is_int(vin.get("sequence")) or \
+            vin["sequence"] != REFUND_SEQUENCE:
         raise SignetError(
             f"refund sequence is {vin.get('sequence')!r}, not "
             f"{REFUND_SEQUENCE:#010x} (locktime enabled, no RBF)")
-    prevout = vin.get("prevout") or {}
-    if prevout.get("scriptpubkey_address") != vault_address:
-        raise SignetError(
-            "refund prevout does not pay the vault address "
-            f"{vault_address}")
-    if prevout.get("value") != locked_sats:
-        raise SignetError(
-            f"refund prevout holds {prevout.get('value')!r} sats, "
-            f"not the locked {locked_sats} sats")
 
     vouts = tx.get("vout")
     if not isinstance(vouts, list) or len(vouts) != 1:
@@ -755,12 +813,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
         raise SignetError(
             f"vault address {vault_address!r} is not a Signet tb1 "
             "address; this prototype never touches mainnet")
-    if not _is_txid(lock_txid):
-        raise SignetError("lock txid must be 64 hex characters")
-    if not _is_int(lock_vout_index) or lock_vout_index < 0:
-        raise SignetError("lock vout index must be a non-negative int")
-    if not _is_int(locked_sats) or locked_sats <= 0:
-        raise SignetError("locked amount must be positive")
+    _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     _require_fee_cap(max_onchain_fee_sats)
     if not _is_int(min_confirmations) or min_confirmations < 1:
         raise SignetError("min_confirmations must be at least 1")
@@ -769,12 +822,12 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
     txid = tx.get("txid")
     if not _is_txid(txid):
         raise SignetError("transaction payload has no valid txid")
-    if expected_txid is not None and txid.lower() != expected_txid.lower():
-        raise SignetError(
-            f"API returned tx {txid}, not the requested {expected_txid}")
+    _require_expected_txid(txid, expected_txid)
     if txid.lower() == lock_txid.lower():
         raise SignetError("seizure tx is the lock tx itself")
-    if tx.get("locktime") not in (0, None):
+    if tx.get("locktime") is not None and \
+            not (_is_int(tx.get("locktime"))
+                 and tx["locktime"] == 0):
         raise SignetError(
             f"seizure locktime is {tx.get('locktime')!r}, not 0; "
             "the only timelocked spend of this UTXO is the "
@@ -789,23 +842,9 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
             "seizure must have exactly one input (the vault UTXO); "
             f"got {len(vins) if isinstance(vins, list) else vins!r}")
     vin = vins[0] if isinstance(vins[0], dict) else {}
-    if vin.get("is_coinbase"):
-        raise SignetError("seizure input is a coinbase, not the vault UTXO")
-    if not _is_txid(vin.get("txid")) or \
-            vin["txid"].lower() != lock_txid.lower() or \
-            vin.get("vout") != lock_vout_index:
-        raise SignetError(
-            f"seizure spends {vin.get('txid')!r}:{vin.get('vout')!r}, "
-            f"not this vault's lock UTXO {lock_txid}:{lock_vout_index}")
-    prevout = vin.get("prevout") or {}
-    if prevout.get("scriptpubkey_address") != vault_address:
-        raise SignetError(
-            "seizure prevout does not pay the vault address "
-            f"{vault_address}")
-    if prevout.get("value") != locked_sats:
-        raise SignetError(
-            f"seizure prevout holds {prevout.get('value')!r} sats, "
-            f"not the locked {locked_sats} sats")
+    _require_spend_vin(vin, "seizure", lock_txid,
+                       lock_vout_index, vault_address,
+                       locked_sats)
 
     vouts = tx.get("vout")
     if not isinstance(vouts, list) or not vouts:
@@ -1356,8 +1395,11 @@ def verify_lock_unspent(outspend, tx_status, lock_txid, vout_index,
     """
     if not _is_txid(lock_txid):
         raise SignetError("lock txid must be 64 hex characters")
-    if not _is_int(vout_index) or vout_index < 0:
-        raise SignetError("lock vout index is not a non-negative int")
+    if not _is_int(vout_index) \
+            or not 0 <= vout_index <= MAX_VOUT_INDEX:
+        raise SignetError(
+            "lock vout index is not an int in "
+            f"0..{MAX_VOUT_INDEX} (the u32 a raw spend names)")
     if not isinstance(outspend, dict) or \
             not isinstance(outspend.get("spent"), bool):
         raise SignetError("outspend payload is malformed")
@@ -1389,6 +1431,10 @@ def verify_lock_unspent(outspend, tx_status, lock_txid, vout_index,
         # supply instead of refusing.
         raise SignetError("lock tx status payload is malformed")
     if expected_block_hash is not None and \
+            not _is_txid(expected_block_hash):
+        raise SignetError(
+            "expected block hash must be 64 hex characters")
+    if expected_block_hash is not None and \
             block_hash.lower() != expected_block_hash.lower():
         raise SignetError(
             f"lock tx now sits in block {block_hash}, not the "
@@ -1419,8 +1465,11 @@ def fetch_lock_unspent_evidence(lock_txid, vout_index,
     """
     if not _is_txid(lock_txid):
         raise SignetError("lock txid must be 64 hex characters")
-    if not _is_int(vout_index) or vout_index < 0:
-        raise SignetError("lock vout index is not a non-negative int")
+    if not _is_int(vout_index) \
+            or not 0 <= vout_index <= MAX_VOUT_INDEX:
+        raise SignetError(
+            "lock vout index is not an int in "
+            f"0..{MAX_VOUT_INDEX} (the u32 a raw spend names)")
     _check_signet_api_base(api_base)
     base = api_base.rstrip("/")
     try:
@@ -1903,12 +1952,7 @@ def _validate_raw_vault_spend(raw_hex, lock_txid, lock_vout_index,
     Taproot output key over the BIP 341 sighash — broadcast
     requires it (fail-closed), a dry run should pass it too.
     """
-    if not _is_txid(lock_txid):
-        raise SignetError("lock txid must be 64 hex characters")
-    if not _is_int(lock_vout_index) or lock_vout_index < 0:
-        raise SignetError("lock vout index must be a non-negative int")
-    if not _is_int(locked_sats) or locked_sats <= 0:
-        raise SignetError("locked amount must be positive")
+    _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     if not _is_int(expected_release_sats) or not (
             0 < expected_release_sats <= locked_sats):
         raise SignetError(
@@ -2172,12 +2216,7 @@ def validate_raw_seizure_tx(raw_hex, lock_txid, lock_vout_index,
     evidence (``broadcast: False``); raises SignetError on any
     mismatch, and nothing is sent then.
     """
-    if not _is_txid(lock_txid):
-        raise SignetError("lock txid must be 64 hex characters")
-    if not _is_int(lock_vout_index) or lock_vout_index < 0:
-        raise SignetError("lock vout index must be a non-negative int")
-    if not _is_int(locked_sats) or locked_sats <= 0:
-        raise SignetError("locked amount must be positive")
+    _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     _require_fee_cap(max_onchain_fee_sats, allow_none=True)
     vault_version, vault_program = decode_signet_address(vault_address)
     if vault_version != 1:

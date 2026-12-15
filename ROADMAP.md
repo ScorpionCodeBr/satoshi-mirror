@@ -2766,6 +2766,36 @@
   the JSON leg like everywhere else. 3 new Python tests (541
   total), `simulate.py` exit 0. Next unchanged: broadcast +
   lock-chain, mint, burn, release for mSPY, then mAAPL.
+- Confirmed means true; spend reference in raw-tx terms DONE
+  2026-12-15 (Mirror loop, auto-upload regime): premise check on
+  the WP5 bottleneck while the mSPY lock broadcast still waits on
+  operator-machine approval (re-attempted this round: the POST
+  was not performed, HTTP 403 policy_denied, and `lock-chain`
+  via blockstream.info again confirms the signed lock txid is
+  not on chain yet; width frozen, no new asset). The
+  lock-unspent recheck already required `confirmed is True`, but
+  `_confirmed` took any truthy value, so a saved `--tx-json`
+  payload with `confirmed: "false"` or `confirmed: 1` booked as
+  a confirmed lock/release/refund/seizure (reproduced). The
+  JSON spend verifiers also bounded neither the locked amount
+  (above MAX_MONEY verified) nor the output index (past u32
+  verified -- an outpoint no raw spend can name), and JSON
+  equality let `vout: true` match lock index 1, a float
+  prevout value match the lock, and `locktime: false`/`0.0`
+  pass as a seizure's zero locktime (all reproduced); a
+  non-string `expected_txid` crashed with AttributeError
+  instead of refusing. `_confirmed` now requires the boolean,
+  one `_require_lock_reference` judges lock txid/index/amount
+  for the JSON and raw spend verifiers alike (index ceiling
+  `MAX_VOUT_INDEX`, amount ceiling MAX_MONEY, also on the
+  lock-unspent recheck and the required lock), one
+  `_require_spend_vin` judges the spend input in raw-tx types
+  (boolean `is_coinbase`, int `vout`/prevout value), refund
+  locktime/sequence and seizure locktime must be ints, and
+  `expected_txid` / the recheck's expected block hash refuse
+  malformed instead of crashing. 2 new Python tests (543
+  total), `simulate.py` exit 0. Next unchanged: broadcast +
+  lock-chain, mint, burn, release for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
