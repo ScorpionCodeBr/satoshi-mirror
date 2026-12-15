@@ -2867,6 +2867,24 @@
   to inputs minus outputs. 1 new Python test (556 total),
   `simulate.py` exit 0. Next unchanged: broadcast +
   lock-chain, mint, burn, release for mSPY, then mAAPL.
+- Seizure sequence judged DONE 2026-12-15 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck while
+  the mSPY lock broadcast still waits on operator-machine
+  approval (re-attempted this round: HTTP 403 policy_denied,
+  POST not performed, and `lock-chain` via blockstream.info
+  confirms the signed lock is still not on chain; width frozen,
+  no new asset). The JSON seizure verifier judged locktime 0
+  but not the input sequence, while the raw seizure validator
+  requires sequence MAX: a locktime-enabled sequence
+  (0xFFFFFFFE, the refund's shape with the timelock zeroed), an
+  RBF-signaling sequence, and non-int spellings all booked
+  cleanly as a seizure (all reproduced) -- a disposition the
+  raw leg would never broadcast, replaceable after booking. A
+  present sequence must now spell 0xffffffff, as in
+  `verify_release_tx`; absent stays absent on saved fixtures.
+  1 new Python test (557 total), `simulate.py` exit 0. Next
+  unchanged: broadcast + lock-chain, mint, burn, release for
+  mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

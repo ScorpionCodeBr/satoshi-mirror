@@ -1704,6 +1704,21 @@ class TestVerifySeizureTx(unittest.TestCase):
             verify_seizure(seizure_tx(
                 outputs=[(VAULT, REQUIRED - 990)]))
 
+    def test_sequence_must_spell_the_seizure(self):
+        # The raw seizure shape is sequence MAX; the JSON leg
+        # judged locktime only, so the refund's locktime-enabled
+        # sequence (timelock zeroed), an RBF signal, and non-int
+        # spellings all booked cleanly (reproduced 2026-12-15).
+        for sequence in (0xFFFFFFFE, 0, -1, "max", True):
+            tx = seizure_tx(outputs=[(FUND, REQUIRED - 990)])
+            tx["vin"][0]["sequence"] = sequence
+            with self.assertRaises(S.SignetError):
+                verify_seizure(tx)
+        tx = seizure_tx(outputs=[(FUND, REQUIRED - 990)])
+        tx["vin"][0]["sequence"] = 0xFFFFFFFF
+        self.assertEqual(verify_seizure(tx)["seized_sats"],
+                         REQUIRED - 990)
+
     def test_fee_cap_and_wrong_utxo_refused(self):
         with self.assertRaises(S.SignetError):  # fee above cap
             verify_seizure(seizure_tx(

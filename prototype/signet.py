@@ -1188,6 +1188,22 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
     _require_spend_vin(vin, "seizure", lock_txid,
                        lock_vout_index, vault_address,
                        locked_sats)
+    # The raw seizure shape is locktime 0 + sequence MAX (see
+    # validate_raw_seizure_tx); the JSON leg judged the locktime
+    # but not the sequence, so a locktime-enabled sequence
+    # (0xFFFFFFFE, the refund's shape with the timelock zeroed)
+    # or an RBF-signaling one booked cleanly as a seizure
+    # (reproduced 2026-12-15) -- a disposition the raw leg would
+    # never broadcast, and replaceable after booking. Present
+    # fields must spell the seizure, as in verify_release_tx.
+    if vin.get("sequence") is not None and (
+            not _is_int(vin["sequence"])
+            or vin["sequence"] != 0xFFFFFFFF):
+        raise SignetError(
+            f"seizure sequence is {vin['sequence']!r}, not "
+            "0xffffffff (a locktime-enabled sequence is the "
+            "refund shape, and an RBF signal would let a booked "
+            "disposition be replaced)")
 
     vouts = tx.get("vout")
     if not isinstance(vouts, list) or not vouts:
