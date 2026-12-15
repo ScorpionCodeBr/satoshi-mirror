@@ -2185,3 +2185,109 @@ class TestApiResponseBounds(unittest.TestCase):
             S._read_bounded(io.BytesIO(body), "https://a.example/",
                             S.MAX_BROADCAST_ECHO_BYTES),
             body)
+
+
+class TestJsonWholePayloadJudged(unittest.TestCase):
+    """The JSON verifiers judged only the fields they consumed
+    until 2026-12-15: a lock payload with version "two",
+    locktime -5, fee -999, size 0, weight 10**12, a negative
+    or above-MAX_MONEY change output, or a coinbase input
+    verified cleanly beside a good vault output; a release
+    with a timelock/RBF sequence (the refund's shape) or a
+    fee field contradicting its own amounts booked cleanly;
+    and verify_raw_tx_matches let version: true / locktime:
+    false / vout: true / a float value match the raw bytes
+    by JSON equality (all reproduced). Present fields are
+    now judged in raw-tx domains, the whole lock payload is
+    judged, and a spend's fee field must equal the fee its
+    amounts imply."""
+
+    def test_lock_refuses_absurd_header_fields(self):
+        for over in ({"version": "two"}, {"version": 0},
+                     {"version": True}, {"locktime": -5},
+                     {"locktime": 2**32}, {"fee": -999},
+                     {"fee": 10**30}, {"size": 0},
+                     {"size": 100, "weight": 401},
+                     {"size": 100, "weight": 99}):
+            tx = lock_tx()
+            tx.update(over)
+            with self.assertRaises(S.SignetError, msg=repr(over)):
+                S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+
+    def test_lock_with_full_esplora_header_verifies(self):
+        tx = lock_tx()
+        tx.update(version=2, locktime=0, fee=1_530, size=153,
+                  weight=612)
+        tx["vin"] = [{"txid": "cd" * 32, "vout": 0,
+                      "sequence": 0xFFFFFFFF,
+                      "is_coinbase": False}]
+        ev = S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+        self.assertEqual(ev["locked_sats"], REQUIRED)
+
+    def test_lock_refuses_impossible_sibling_outputs(self):
+        for value in (-50_000, 0, 10**30, 37_895.0, True):
+            tx = lock_tx(extra_vouts=[{
+                "scriptpubkey_address": OTHER,
+                "scriptpubkey_type": "v0_p2wpkh",
+                "value": value}])
+            with self.assertRaises(S.SignetError, msg=repr(value)):
+                S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+
+    def test_lock_refuses_coinbase_or_duplicate_inputs(self):
+        coinbase = lock_tx()
+        coinbase["vin"] = [{"txid": "00" * 32,
+                            "vout": 0xFFFFFFFF,
+                            "is_coinbase": True}]
+        duplicate = lock_tx()
+        duplicate["vin"] = [
+            {"txid": "cd" * 32, "vout": 0, "is_coinbase": False},
+            {"txid": "cd" * 32, "vout": 0, "is_coinbase": False}]
+        for tx in (coinbase, duplicate):
+            with self.assertRaises(S.SignetError):
+                S.verify_lock_tx(tx, TIP, VAULT, REQUIRED)
+
+    def test_release_refuses_refund_shape_and_fee_lie(self):
+        timelocked = release_tx()
+        timelocked["locktime"] = NOW + 7 * 86_400
+        rbf = release_tx()
+        rbf["vin"][0]["sequence"] = 0xFFFFFFFD
+        fee_lie = release_tx()
+        fee_lie["fee"] = 0
+        for tx in (timelocked, rbf, fee_lie):
+            with self.assertRaises(S.SignetError):
+                verify_release(tx)
+        honest = release_tx()
+        honest.update(version=2, locktime=0, fee=1_148,
+                      size=111, weight=444)
+        honest["vin"][0]["sequence"] = 0xFFFFFFFF
+        self.assertEqual(
+            verify_release(honest)["miner_fee_sats"], 1_148)
+
+    def test_refund_and_seizure_fee_field_must_agree(self):
+        refund = refund_tx()
+        refund["fee"] = 0
+        with self.assertRaises(S.SignetError):
+            verify_refund(refund)
+        seizure = seizure_tx()
+        seizure["fee"] = 0
+        with self.assertRaises(S.SignetError):
+            verify_seizure(seizure)
+
+    def test_raw_match_refuses_bool_and_float_spellings(self):
+        # A minimal raw lock-shaped tx via the release fixture
+        # path: reuse json_matching_raw on a known raw spend.
+        raw = raw_release()
+        status = {"confirmed": True, "block_height": TIP - 1,
+                  "block_hash": "11" * 32}
+        good = json_matching_raw(raw, status)
+        S.verify_raw_tx_matches(good, raw)
+        for mutate in (
+                lambda tx: tx.update(version=True),
+                lambda tx: tx.update(locktime=False),
+                lambda tx: tx["vin"][0].update(vout=True),
+                lambda tx: tx["vout"][0].update(
+                    value=float(tx["vout"][0]["value"]))):
+            tx = json_matching_raw(raw, status)
+            mutate(tx)
+            with self.assertRaises(S.SignetError):
+                S.verify_raw_tx_matches(tx, raw)

@@ -507,6 +507,73 @@ def _require_spend_vin(vin, label, lock_txid, lock_vout_index,
                            f"{label} prevout")
 
 
+def _require_tx_header(tx, label):
+    """Tx-level JSON fields, when present, in raw-tx domains.
+
+    Esplora sends version/locktime/fee/size/weight beside the
+    vin/vout the verify_* functions judge; none of them was
+    read, so a saved ``--tx-json`` payload with ``version:
+    "two"``, ``locktime: -5``, ``fee: -999``, ``size: 0`` and
+    ``weight: 10**12`` verified cleanly as a lock (reproduced
+    2026-12-15) -- evidence for a transaction no raw bytes can
+    spell. Saved fixtures may omit the fields; present fields
+    must sit in the domains the raw validators enforce
+    (version 1-3 as in ``validate_raw_lock_tx``, locktime a
+    u32, fee within MAX_MONEY, and size <= weight <= 4*size,
+    the BIP 141 weight identity). The fee's exact value is
+    judged by ``_require_tx_fee`` where it is derivable.
+    """
+    version = tx.get("version")
+    if version is not None and (
+            not _is_int(version) or version not in (1, 2, 3)):
+        raise SignetError(
+            f"{label} version is {version!r}, expected 1-3")
+    locktime = tx.get("locktime")
+    if locktime is not None and (
+            not _is_int(locktime)
+            or not 0 <= locktime <= 0xFFFFFFFF):
+        raise SignetError(
+            f"{label} locktime is {locktime!r}, not a u32")
+    fee = tx.get("fee")
+    if fee is not None and (
+            not _is_int(fee) or not 0 <= fee <= MAX_MONEY_SATS):
+        raise SignetError(
+            f"{label} fee is {fee!r} sats, outside "
+            f"0..{MAX_MONEY_SATS}")
+    size = tx.get("size")
+    if size is not None and (not _is_int(size) or size < 1):
+        raise SignetError(f"{label} size is {size!r} bytes")
+    weight = tx.get("weight")
+    if weight is not None and (not _is_int(weight) or weight < 1):
+        raise SignetError(f"{label} weight is {weight!r}")
+    if size is not None and weight is not None and \
+            not size <= weight <= 4 * size:
+        raise SignetError(
+            f"{label} weight {weight} cannot belong to a "
+            f"{size}-byte tx (BIP 141: size <= weight <= "
+            "4*size); the payload does not describe one "
+            "transaction")
+
+
+def _require_tx_fee(tx, label, miner_fee_sats):
+    """A present ``fee`` must equal the fee the amounts imply.
+
+    The spend verifiers derive the miner fee from lock minus
+    paid and cap it, but never compared it with the payload's
+    own ``fee`` field: a saved payload could claim ``fee: 0``
+    beside amounts burning the whole cap to miners and book
+    cleanly (reproduced 2026-12-15). Two spellings of one
+    number must agree, or the payload is not one transaction.
+    """
+    fee = tx.get("fee")
+    if fee is not None and fee != miner_fee_sats:
+        raise SignetError(
+            f"{label} fee field claims {fee} sats, but the "
+            f"lock minus paid amounts leave {miner_fee_sats} "
+            "sats to miners; refusing a payload that does "
+            "not agree with itself")
+
+
 def _confirmed(tx, tip_height, min_confirmations, label):
     """(block_height, confirmations, block_hash), or raise.
 
@@ -593,12 +660,77 @@ def verify_lock_tx(tx, tip_height, vault_address, required_sats,
         raise SignetError("transaction payload has no valid txid")
     _require_expected_txid(txid, expected_txid)
 
+    _require_tx_header(tx, "lock")
     block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "lock")
 
+    # The whole payload is judged, not only the vault output:
+    # until 2026-12-15 a saved payload whose change output was
+    # negative or above MAX_MONEY, or whose single input was a
+    # coinbase, verified cleanly beside a good vault output
+    # (all reproduced) -- the raw lock validator refuses each
+    # of those shapes, and the JSON leg must not book what the
+    # raw leg would never broadcast. A present vin must name
+    # distinct non-coinbase prevouts; every vout must hold a
+    # positive in-range value and the outputs must sum within
+    # MAX_MONEY (zero-value/OP_RETURN outputs have no place in
+    # a funding tx, as validate_raw_lock_tx already holds).
+    vins = tx.get("vin")
+    if vins is not None:
+        if not isinstance(vins, list) or not vins:
+            raise SignetError("lock payload has no vin list")
+        seen_prevouts = set()
+        for vin in vins:
+            vin = vin if isinstance(vin, dict) else {}
+            if vin.get("is_coinbase") is True or \
+                    vin.get("txid") == "00" * 32:
+                raise SignetError(
+                    "lock input is coinbase-shaped; a funding "
+                    "tx spends real wallet UTXOs")
+            if vin.get("is_coinbase") is not False and \
+                    vin.get("is_coinbase") is not None:
+                raise SignetError(
+                    f"lock input is_coinbase is "
+                    f"{vin.get('is_coinbase')!r}, not a boolean")
+            if not _is_txid(vin.get("txid")) or \
+                    not _is_int(vin.get("vout")) or \
+                    not 0 <= vin["vout"] <= MAX_VOUT_INDEX:
+                raise SignetError(
+                    f"lock input spends {vin.get('txid')!r}:"
+                    f"{vin.get('vout')!r}, not a real prevout")
+            if vin.get("sequence") is not None and (
+                    not _is_int(vin["sequence"])
+                    or not 0 <= vin["sequence"] <= 0xFFFFFFFF):
+                raise SignetError(
+                    f"lock input sequence is "
+                    f"{vin['sequence']!r}, not a u32")
+            prevout = (vin["txid"].lower(), vin["vout"])
+            if prevout in seen_prevouts:
+                raise SignetError(
+                    "lock spends the same prevout twice; the "
+                    "tx is invalid and would never confirm")
+            seen_prevouts.add(prevout)
+
     vouts = tx.get("vout")
-    if not isinstance(vouts, list):
+    if not isinstance(vouts, list) or not vouts:
         raise SignetError("transaction payload has no vout list")
+    total_out = 0
+    for out in vouts:
+        out = out if isinstance(out, dict) else {}
+        out_value = out.get("value")
+        if not _is_int(out_value) or \
+                not 0 < out_value <= MAX_MONEY_SATS:
+            raise SignetError(
+                f"lock output holds {out_value!r} sats, "
+                f"outside 1..MAX_MONEY ({MAX_MONEY_SATS} "
+                "sats); refusing (zero-value/OP_RETURN "
+                "outputs have no place in a funding tx)")
+        total_out += out_value
+    if total_out > MAX_MONEY_SATS:
+        raise SignetError(
+            f"lock outputs sum to {total_out} sats, above "
+            f"Bitcoin's MAX_MONEY ({MAX_MONEY_SATS} sats); "
+            "no such transaction exists to book")
     paying = [(i, v) for i, v in enumerate(vouts)
               if isinstance(v, dict)
               and v.get("scriptpubkey_address") == vault_address]
@@ -678,6 +810,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
     if txid.lower() == lock_txid.lower():
         raise SignetError("release tx is the lock tx itself")
 
+    _require_tx_header(tx, "release")
     block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "release")
 
@@ -690,6 +823,23 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
     _require_spend_vin(vin, "release", lock_txid,
                        lock_vout_index, vault_address,
                        locked_sats)
+    # The raw release shape is locktime 0 + sequence MAX (no
+    # timelock, no RBF); the JSON leg judged neither, so a
+    # timelocked or RBF-signaling spend -- the refund's shape
+    # -- booked as a cooperative release (reproduced
+    # 2026-12-15). Present fields must spell the release.
+    if tx.get("locktime") is not None and tx["locktime"] != 0:
+        raise SignetError(
+            f"release locktime is {tx['locktime']!r}, not 0; "
+            "the only timelocked spend of this UTXO is the "
+            "pre-signed refund, never a release")
+    if vin.get("sequence") is not None and (
+            not _is_int(vin["sequence"])
+            or vin["sequence"] != 0xFFFFFFFF):
+        raise SignetError(
+            f"release sequence is {vin['sequence']!r}, not "
+            "0xffffffff (no RBF replacement of a broadcast "
+            "release)")
 
     vouts = tx.get("vout")
     if not isinstance(vouts, list) or len(vouts) != 1:
@@ -716,6 +866,7 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
             f"on-chain fee {onchain_fee} sats exceeds the cap "
             f"{max_onchain_fee_sats} sats; the user would be "
             "short-changed")
+    _require_tx_fee(tx, "release", locked_sats - paid)
 
     return {
         "txid": txid.lower(),
@@ -783,6 +934,7 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
             f"recorded {expected_locktime_unix}; a spend without "
             "the agreed timelock is not the pre-signed refund")
 
+    _require_tx_header(tx, "refund")
     block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "refund")
 
@@ -825,6 +977,7 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
             f"on-chain fee {onchain_fee} sats exceeds the cap "
             f"{max_onchain_fee_sats} sats; the user would be "
             "short-changed")
+    _require_tx_fee(tx, "refund", onchain_fee)
 
     return {
         "kind": "refund",
@@ -891,6 +1044,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
             "the only timelocked spend of this UTXO is the "
             "pre-signed refund, which is never a seizure")
 
+    _require_tx_header(tx, "seizure")
     block_height, confirmations, block_hash = _confirmed(
         tx, tip_height, min_confirmations, "seizure")
 
@@ -933,6 +1087,7 @@ def verify_seizure_tx(tx, tip_height, lock_txid, lock_vout_index,
             f"on-chain fee {miner_fee} sats exceeds the cap "
             f"{max_onchain_fee_sats} sats; seized collateral "
             "must not be burned to miners")
+    _require_tx_fee(tx, "seizure", miner_fee)
 
     return {
         "kind": "seizure",
@@ -1863,7 +2018,12 @@ def verify_raw_tx_matches(tx, raw_hex):
             f"txid {tx['txid'].lower()}; the API served contents "
             "for a different transaction, refusing")
     for field in ("version", "locktime"):
-        if tx.get(field) != parsed[field]:
+        # _is_int first: JSON equality is not type equality,
+        # so version: true matched raw version 1 and
+        # locktime: false matched raw locktime 0 until
+        # 2026-12-15 (reproduced), as vout: true / a float
+        # value did below.
+        if not _is_int(tx.get(field)) or tx[field] != parsed[field]:
             raise SignetError(
                 f"JSON {field} is {tx.get(field)!r}, raw tx says "
                 f"{parsed[field]}; refusing unbound contents")
@@ -1878,6 +2038,8 @@ def verify_raw_tx_matches(tx, raw_hex):
             value = claimed.get(field)
             if isinstance(value, str):
                 value = value.lower()
+            if field != "txid" and not _is_int(value):
+                value = None
             if value != actual[field]:
                 raise SignetError(
                     f"JSON vin[{index}].{field} is "
@@ -1897,7 +2059,8 @@ def verify_raw_tx_matches(tx, raw_hex):
     for index, (claimed, actual) in enumerate(
             zip(vouts, parsed["vout"])):
         claimed = claimed if isinstance(claimed, dict) else {}
-        if claimed.get("value") != actual["value"]:
+        if not _is_int(claimed.get("value")) or \
+                claimed["value"] != actual["value"]:
             raise SignetError(
                 f"JSON vout[{index}].value is "
                 f"{claimed.get('value')!r}, raw tx says "

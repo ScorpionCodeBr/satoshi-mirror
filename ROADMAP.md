@@ -2818,6 +2818,32 @@
   beside, prevout included. 5 new Python tests (548 total),
   `simulate.py` exit 0. Next unchanged: broadcast + lock-chain,
   mint, burn, release for mSPY, then mAAPL.
+- JSON whole payload judged DONE 2026-12-15 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck while
+  the mSPY lock broadcast still waits on operator-machine
+  approval (re-attempted this round: the broadcast session
+  ended without a result and `lock-chain` via blockstream.info
+  again confirms the signed lock txid is not on chain yet;
+  width frozen, no new asset). The JSON verifiers judged only
+  the fields they consumed: a lock payload with `version:
+  "two"`, `locktime: -5`, `fee: -999`, `size: 0`, `weight:
+  10**12`, a negative/zero/above-MAX_MONEY sibling output, or
+  a coinbase/duplicate input verified cleanly beside a good
+  vault output; a release carrying a timelock or RBF sequence
+  (the refund's shape) or a `fee` field contradicting its own
+  amounts booked cleanly; and `verify_raw_tx_matches` let
+  `version: true`, `locktime: false`, `vout: true` and a float
+  value match the raw bytes by JSON equality (all reproduced).
+  Present header fields are now judged in raw-tx domains
+  (`_require_tx_header`: version 1-3, u32 locktime, fee within
+  MAX_MONEY, BIP 141 size/weight identity), the whole lock
+  payload is judged like the raw lock validator judges it, a
+  spend's `fee` must equal the miner fee its amounts imply
+  (`_require_tx_fee`), release locktime/sequence must spell
+  the release shape, and the raw-match binding requires ints.
+  7 new Python tests (555 total), `simulate.py` exit 0. Next
+  unchanged: broadcast + lock-chain, mint, burn, release for
+  mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
