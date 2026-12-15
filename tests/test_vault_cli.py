@@ -467,6 +467,51 @@ class TestMirrorVaultCli(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, args)
             self.assertEqual(proc.stdout.read(), "", args)
 
+    def test_canonical_vault_id_spelling_gate(self):
+        # The vault id enters the mint/burn signed message as
+        # text, and the ledger rebuilds that message from the
+        # lowercase id it derived -- but hex::decode accepts
+        # uppercase, so an uppercase/mixed-case id signed
+        # silently over a different message (reproduced
+        # 2026-12-14): a valid signature the books must refuse.
+        # Lowercase hex only; the lowercase id still signs.
+        for args in (
+                ["mint-sign", "AB" * 32, "mSPY", "1000",
+                 str(LOCKED_SATS)],
+                ["burn-sign", "Ab" * 32, "mSPY", "1000",
+                 str(LOCKED_SATS)],
+                ["mint-sign", "ab" * 31, "mSPY", "1000",
+                 str(LOCKED_SATS)]):
+            proc = self.run_cli(args, SK1 + "\n")
+            self.assertEqual(proc.returncode, 2, (args, proc.stdout))
+            self.assertEqual(proc.stdout, "", args)
+            self.assertIn("lowercase hex", proc.stderr, args)
+        proc = self.run_cli(
+            ["mint-sign", "ab" * 32, "mSPY", "1000",
+             str(LOCKED_SATS)], SK1 + "\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(proc.stdout.split()), 1)
+
+    def test_refused_vault_id_spelling_never_reads_stdin(self):
+        # Judged with mode/arity/integer spelling, before the
+        # secret channel: with the pipe held open, a refused
+        # id spelling must refuse at once, not block on stdin.
+        proc = subprocess.Popen(
+            [_binary_or_none(), "burn-sign", "AB" * 32, "mSPY",
+             "1000", str(LOCKED_SATS)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            self.fail("refused vault_id blocked reading stdin")
+        proc.stdin.close()
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout.read(), "")
+        self.assertIn("lowercase hex", proc.stderr.read())
+
     def test_lock_sign_refuses_lock_to_self(self):
         proc = self.run_cli(
             ["lock-sign", UTXO_TXID, "0", "102000", FUNDING_ADDRESS,

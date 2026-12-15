@@ -185,6 +185,32 @@ fn parse_canonical_uint<T: FromStr>(text: &str, what: &str) -> Result<T, String>
     text.parse().map_err(|_| format!("{what} is out of range"))
 }
 
+/// One canonical spelling for the vault id mint-sign/burn-sign
+/// sign. Unlike a txid or an address -- whose spelling
+/// canonicalises to the same bytes/script either way -- the
+/// vault id enters the signed message as text
+/// (`satoshi-mirror/mint/v1|<vault_id>|...`), and the ledger
+/// rebuilds that message from the lowercase id it derived.
+/// `hex::decode` accepts uppercase, so an uppercase or
+/// mixed-case id signed silently over a different message
+/// than the ledger verifies (reproduced 2026-12-14): a valid
+/// signature the books must refuse, indistinguishable in the
+/// transcript from the real authorisation. Lowercase hex
+/// only, the spelling `derive_vault_id` emits.
+fn require_canonical_vault_id(text: &str) -> Result<(), String> {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("vault_id must be 32 bytes lowercase hex (canonical \
+             spelling; the signed message binds the spelling, \
+             and the ledger verifies the lowercase id)"
+            .into());
+    }
+    Ok(())
+}
+
 /// Judge every integer argument's spelling before stdin is
 /// read, like mode/arity already are: a refused spelling must
 /// not consume the secret channel. The branches re-parse with
@@ -226,6 +252,9 @@ fn require_canonical_argv_ints(args: &[String]) -> Result<(), String> {
         } else {
             parse_canonical_uint::<u64>(&args[*index], what)?;
         }
+    }
+    if mode == "mint-sign" || mode == "burn-sign" {
+        require_canonical_vault_id(&args[1])?;
     }
     if mode == "seizure-sign" {
         for spec in &args[6..] {
@@ -510,9 +539,7 @@ fn run() -> Result<Vec<String>, String> {
                 ));
             }
             let vault_id = &args[1];
-            if vault_id.len() != 64 || hex::decode(vault_id).is_err() {
-                return Err("vault_id must be 32 bytes hex".into());
-            }
+            require_canonical_vault_id(vault_id)?;
             let asset = &args[2];
             if asset != "mSPY" && asset != "mAAPL" {
                 return Err(format!("Phase 1 assets are mSPY/mAAPL, got {asset}"));

@@ -2498,6 +2498,26 @@
   channel; out-of-range refuses by name at the same gate.
   2 new Python tests (522 total), ``simulate.py`` exit 0.
   WP5 still blocked only on faucet coins.
+- Signed-id canonical-spelling gate DONE 2026-12-14 (Mirror
+  loop, auto-upload regime): premise check on the WP5
+  bottleneck (width frozen, no new asset). Amounts now have
+  one spelling in every CLI, but the vault id mint-sign/
+  burn-sign sign enters the message as text
+  (``satoshi-mirror/mint/v1|<vault_id>|...``) while
+  ``hex::decode`` accepts uppercase: an uppercase or
+  mixed-case id signed silently over a different message
+  than the ledger rebuilds from its lowercase derived id
+  (reproduced) -- a valid signature the books must refuse,
+  indistinguishable in the transcript from the real
+  authorisation. (A txid/address spelling canonicalises to
+  the same bytes/script either way; the signed id does
+  not.) The id now refuses unless it is 64 lowercase hex
+  characters (``require_canonical_vault_id``), judged with
+  mode/arity/integer spelling before stdin is read, so a
+  refused spelling never consumes the secret channel; the
+  branch re-judges as the second judge. 2 new Python tests
+  (524 total), ``simulate.py`` exit 0. WP5 still blocked
+  only on faucet coins.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
