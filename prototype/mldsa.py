@@ -56,6 +56,14 @@ BURN_DOMAIN = b"SATOSHI-MIRROR/ML-DSA-65/BURN/v1"
 MINT_DOMAIN = b"SATOSHI-MIRROR/ML-DSA-65/MINT/v1"
 _TIMEOUT_SECS = 30
 _SEED_BYTES = 32
+# Operator-CLI amount domains, mirroring ledger.py (which imports
+# this module, so the constants are duplicated, not imported):
+# a proposed vault's lock lives between the dust floor and
+# MAX_MONEY, minted value and BTC price are positive cents, and
+# the Class A collateral target is a floor, not a suggestion.
+_MIN_VAULT_LOCK_SATS = 330
+_MAX_VAULT_LOCK_SATS = 21_000_000 * 100_000_000
+_CLASS_A_TARGET_CR_BPS = 18_000
 # Legitimate output is tiny: verify prints nothing, pubkey one
 # 3,904-char hex line, sign one 6,618-char hex line. Caps leave
 # headroom while bounding what a broken binary can make us buffer.
@@ -415,8 +423,20 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         if len(args) == 3 and args[0] == "burn-digest":
-            print(burn_digest(
-                args[1], _canonical_cli_int(args[2])).hex())
+            # Amount domains, not only spelling: a zero or
+            # above-MAX_MONEY release printed a digest silently
+            # (reproduced 2026-12-14), so the post-quantum half
+            # could be signed over a burn the ledger must
+            # refuse. mirror-vault now judges the same domains
+            # for the Schnorr half; the library encoding stays
+            # general, as pqc.rs is.
+            release_sats = _canonical_cli_int(args[2])
+            if not 1 <= release_sats <= _MAX_VAULT_LOCK_SATS:
+                raise ValueError(
+                    f"release_sats {release_sats} is outside "
+                    f"1..{_MAX_VAULT_LOCK_SATS} (MAX_MONEY); no "
+                    f"vault release lives there")
+            print(burn_digest(args[1], release_sats).hex())
             return 0
         if len(args) == 8 and args[0] == "mint-digest":
             # The asset enters the digest as text, exactly as it
@@ -433,9 +453,35 @@ def main(argv=None):
             if args[2] not in ("mSPY", "mAAPL"):
                 raise ValueError(
                     f"Phase 1 assets are mSPY/mAAPL, got {args[2]}")
+            (value_cents, cr_bps, btc_price_cents, lock_sats,
+             created_at_unix) = [
+                _canonical_cli_int(arg) for arg in args[3:]]
+            # The propose domains (see burn-digest above): a
+            # zero value, a sub-Class-A collateral target, a
+            # zero BTC price or a dust/above-MAX_MONEY lock all
+            # printed a digest for a vault propose must refuse.
+            if value_cents < 1:
+                raise ValueError(
+                    "value_cents must be positive; a zero-value "
+                    "mint authorises nothing the ledger can book")
+            if cr_bps < _CLASS_A_TARGET_CR_BPS:
+                raise ValueError(
+                    f"cr_bps {cr_bps} is below the Class A target "
+                    f"{_CLASS_A_TARGET_CR_BPS} bps; Phase 1 assets "
+                    f"are Class A and the buffer is not negotiable")
+            if btc_price_cents < 1:
+                raise ValueError("btc_price_cents must be positive")
+            if not _MIN_VAULT_LOCK_SATS <= lock_sats \
+                    <= _MAX_VAULT_LOCK_SATS:
+                raise ValueError(
+                    f"lock_sats {lock_sats} is outside "
+                    f"{_MIN_VAULT_LOCK_SATS}..{_MAX_VAULT_LOCK_SATS} "
+                    f"(dust floor..MAX_MONEY); no vault lock "
+                    f"lives there")
             print(mint_digest(
-                args[1], args[2],
-                *[_canonical_cli_int(arg) for arg in args[3:]]).hex())
+                args[1], args[2], value_cents, cr_bps,
+                btc_price_cents, lock_sats,
+                created_at_unix).hex())
             return 0
     except (MldsaError, ValueError) as exc:
         print(f"mldsa: {exc}", file=sys.stderr)

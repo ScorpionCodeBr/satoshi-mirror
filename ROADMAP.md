@@ -2556,6 +2556,29 @@
   2026-12-14 (Babylon drip; distribution to the Mirror
   wallets scheduled the same evening), so the Signet
   mint/burn round trip is next.
+- Signing amount-domain gate DONE 2026-12-14 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  (width frozen, no new asset). Spelling, shape and asset
+  were judged before signing, but the amount domains were
+  not: ``mint-sign <id> mSPY 0 0``, a required lock above
+  MAX_MONEY, ``burn-sign ... 0``, a zero-fee release (a
+  pre-signed refund at 0 sat/vB would never relay), a
+  release of more sats than will ever exist and a spend of
+  the coinbase sentinel vout all signed silently (all
+  reproduced), and the ML-DSA digest CLI printed digests
+  for the same out-of-domain amounts plus a sub-Class-A
+  collateral target and a zero BTC price -- authorisations
+  for vaults the ledger must refuse, indistinguishable in
+  the transcript from the real ones. Both signing surfaces
+  now judge the propose/lock domains first (positive value
+  cents, locks between the dust floor and MAX_MONEY,
+  positive fee rate, real vout, seizure caps; Class A
+  floor on the digest CLI), before stdin in ``mirror-vault``.
+  2 new Python tests (530 total), ``simulate.py`` exit 0.
+  WP5 distribution to the Mirror wallets was scheduled
+  2026-12-14 evening; both wallets still read 0 sats at
+  tip 335206 this round, so the Signet mint/burn round
+  trip remains next once the coins land.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

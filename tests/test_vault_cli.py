@@ -565,6 +565,57 @@ class TestMirrorVaultCli(unittest.TestCase):
             self.assertEqual(proc.stdout.read(), "", args)
             self.assertIn(wording, proc.stderr.read(), args)
 
+    def test_amount_domains_refused_before_stdin(self):
+        # Spelling and shape were judged before stdin, but the
+        # amount domains were not: mint-sign 0 0, a lock above
+        # MAX_MONEY, a zero-fee release and a coinbase-sentinel
+        # vout all signed silently (all reproduced 2026-12-14)
+        # -- authorisations for vaults the ledger must refuse.
+        # With the pipe held open, each must refuse at once.
+        max_money = str(21_000_000 * 100_000_000)
+        cases = (
+            (["mint-sign", "ab" * 32, "mSPY", "0",
+              str(LOCKED_SATS)], "value_cents must be positive"),
+            (["mint-sign", "ab" * 32, "mSPY", "1000", "0"],
+             "dust floor"),
+            (["mint-sign", "ab" * 32, "mSPY", "1000",
+              str(int(max_money) + 1)], "MAX_MONEY"),
+            (["burn-sign", "ab" * 32, "mSPY", "1000", "0"],
+             "dust floor"),
+            (["lock-sign", UTXO_TXID, "4294967295", "102000",
+              VAULT_P2TR, str(LOCKED_SATS), "10"],
+             "coinbase sentinel"),
+            (["lock-sign", UTXO_TXID, "0",
+              str(int(max_money) + 1), VAULT_P2TR,
+              str(LOCKED_SATS), "10"], "MAX_MONEY"),
+            (["release-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              USER_ADDRESS, "0"], "fee_rate_sat_vb must be positive"),
+            (["release-sign", LOCK_TXID, "0",
+              str(int(max_money) + 1), USER_ADDRESS, "10"],
+             "MAX_MONEY"),
+            (["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              "10", USER_ADDRESS, f"{USER_ADDRESS}:100"],
+             "dust floor"),
+            (["seizure-sign", LOCK_TXID, "0", str(LOCKED_SATS),
+              "10", USER_ADDRESS, f"{USER_ADDRESS}:{LOCKED_SATS}"],
+             "at or above the full lock"),
+        )
+        for args, wording in cases:
+            proc = subprocess.Popen(
+                [_binary_or_none()] + args, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.fail(f"{args} blocked reading stdin")
+            proc.stdin.close()
+            self.assertEqual(proc.returncode, 2, args)
+            self.assertEqual(proc.stdout.read(), "", args)
+            self.assertIn(wording, proc.stderr.read(), args)
+
     def test_valid_argv_values_still_reach_signing(self):
         # The pre-stdin gate must not refuse the happy path:
         # a Phase 1 mint-sign with canonical values still

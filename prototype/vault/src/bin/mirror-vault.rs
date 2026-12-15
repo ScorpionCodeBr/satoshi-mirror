@@ -103,7 +103,7 @@ use mirror_vault::release::{
     sign_release, tweaked_key_agg_ctx, verify_release_signature, MIN_REFUND_DELAY_SECS,
 };
 use mirror_vault::taproot::{funding_address, taproot_output_key};
-use mirror_vault::terms::{release_sats, MIN_VAULT_LOCK_SATS, REDEEM_FEE_BPS};
+use mirror_vault::terms::{release_sats, MAX_VAULT_LOCK_SATS, MIN_VAULT_LOCK_SATS, REDEEM_FEE_BPS};
 use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
 
@@ -319,6 +319,111 @@ fn require_argv_values(args: &[String]) -> Result<(), String> {
             parse_canonical_uint::<u64>(sats_text, &format!("fixed output {spec:?} sats"))?;
             require_signet_address(addr_text, "fixed output")?;
         }
+    }
+    require_amount_domains(args)
+}
+
+/// Judge the amount domains the ledger itself books, before
+/// stdin. Spelling and shape were judged first, but the values
+/// were not: `mint-sign <id> mSPY 0 0` and a required lock above
+/// MAX_MONEY signed silently (both reproduced 2026-12-14), as
+/// did `burn-sign ... 0`, a zero-fee release (a pre-signed
+/// refund at 0 sat/vB would never relay -- discovered exactly
+/// when the unilateral exit is needed), a release of more sats
+/// than will ever exist, and a spend of the coinbase sentinel
+/// vout 0xffffffff, which is never a real output. Every one of
+/// those signatures authorises a vault the books must refuse,
+/// indistinguishable in the transcript from the real
+/// authorisation. Domains mirror `ledger.py` propose/lock:
+/// minted value positive cents, every lock between the dust
+/// floor and MAX_MONEY, fee rate positive, vout a real index.
+fn require_amount_domains(args: &[String]) -> Result<(), String> {
+    let mode = args.first().map(String::as_str).unwrap_or("");
+    let uint = |index: usize, what: &str| parse_canonical_uint::<u64>(&args[index], what);
+    let require_lock_domain = |sats: u64, what: &str| -> Result<(), String> {
+        if sats < MIN_VAULT_LOCK_SATS {
+            return Err(format!(
+                "{what} {sats} is below the {MIN_VAULT_LOCK_SATS}-sat P2TR/P2WSH dust floor; no vault lock lives there"
+            ));
+        }
+        if sats > MAX_VAULT_LOCK_SATS {
+            return Err(format!(
+                "{what} {sats} exceeds Bitcoin's MAX_MONEY ({MAX_VAULT_LOCK_SATS} sats, 21M BTC); no output can ever fund it"
+            ));
+        }
+        Ok(())
+    };
+    let require_real_vout = |index: usize| -> Result<(), String> {
+        if parse_canonical_uint::<u32>(&args[index], "vout")? == u32::MAX {
+            return Err("vout 4294967295 is the coinbase sentinel, never a real output".into());
+        }
+        Ok(())
+    };
+    match mode {
+        "mint-sign" | "burn-sign" => {
+            if uint(3, "value_cents")? == 0 {
+                return Err(
+                    "value_cents must be positive; a zero-value mint/burn authorises nothing the ledger can book"
+                        .into(),
+                );
+            }
+            let what = if mode == "mint-sign" {
+                "required_lock_sats"
+            } else {
+                "locked_sats"
+            };
+            require_lock_domain(uint(4, what)?, what)?;
+        }
+        "lock-sign" => {
+            require_real_vout(2)?;
+            let utxo_sats = uint(3, "utxo_sats")?;
+            if utxo_sats == 0 || utxo_sats > MAX_VAULT_LOCK_SATS {
+                return Err(format!(
+                    "utxo_sats {utxo_sats} is outside 1..={MAX_VAULT_LOCK_SATS} (MAX_MONEY); no UTXO holds that"
+                ));
+            }
+            require_lock_domain(uint(5, "lock_sats")?, "lock_sats")?;
+        }
+        "release-sign" | "refund-sign" | "seizure-sign" => {
+            require_real_vout(2)?;
+            let locked_sats = uint(3, "locked_sats")?;
+            require_lock_domain(locked_sats, "locked_sats")?;
+            let fee_index = if mode == "seizure-sign" { 4 } else { 5 };
+            if uint(fee_index, "fee_rate_sat_vb")? == 0 {
+                return Err(
+                    "fee_rate_sat_vb must be positive; a zero-fee vault spend is non-standard to relay"
+                        .into(),
+                );
+            }
+            if mode == "seizure-sign" {
+                // The builder's own caps, judged before the
+                // secret channel instead of after it.
+                if args.len() - 6 + 1 > 8 {
+                    return Err(format!(
+                        "seizure has {} outputs, above the cap of 8",
+                        args.len() - 6 + 1
+                    ));
+                }
+                let mut fixed_total: u64 = 0;
+                for spec in &args[6..] {
+                    let (_, sats_text) = spec.rsplit_once(':').unwrap_or(("", ""));
+                    let sats = parse_canonical_uint::<u64>(
+                        sats_text,
+                        &format!("fixed output {spec:?} sats"),
+                    )?;
+                    require_lock_domain(sats, "fixed output sats")?;
+                    fixed_total = fixed_total
+                        .checked_add(sats)
+                        .ok_or("seizure fixed outputs overflow u64")?;
+                }
+                if fixed_total >= locked_sats {
+                    return Err(format!(
+                        "seizure fixed outputs total {fixed_total} sats, at or above the full lock {locked_sats} sats; nothing would remain for the residual or the fee"
+                    ));
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

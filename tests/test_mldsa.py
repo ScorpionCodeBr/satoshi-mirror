@@ -373,6 +373,34 @@ class TestDigestCliCanonicalIntGate(unittest.TestCase):
             self.assertEqual(out, "", asset)
             self.assertIn("Phase 1 assets are mSPY/mAAPL", err, asset)
 
+    def test_out_of_domain_amounts_print_no_digest(self):
+        # Spelling and asset were judged, but the amount
+        # domains were not: a zero/above-MAX_MONEY release and
+        # a zero-value, sub-Class-A, zero-price or dust-lock
+        # mint all printed digests silently (reproduced
+        # 2026-12-14) for vaults propose must refuse.
+        max_money = str(21_000_000 * 100_000_000)
+        for text in ("0", str(int(max_money) + 1)):
+            rc, out, err = self._run(
+                ["burn-digest", VAULT_ID, text])
+            self.assertEqual(rc, 2, text)
+            self.assertEqual(out, "", text)
+            self.assertIn("MAX_MONEY", err, text)
+        terms = ["1000", "18000", "4750000", "37895", "1766000000"]
+        bad_terms = (
+            ["0"] + terms[1:],
+            [terms[0], "15100"] + terms[2:],
+            terms[:2] + ["0"] + terms[3:],
+            terms[:3] + ["100", terms[4]],
+            terms[:3] + [str(int(max_money) + 1), terms[4]],
+        )
+        for bad in bad_terms:
+            rc, out, err = self._run(
+                ["mint-digest", VAULT_ID, "mSPY"] + bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertEqual(out, "", bad)
+            self.assertNotEqual(err, "", bad)
+
     def test_maapl_digest_unchanged(self):
         rc, out, _ = self._run(
             ["mint-digest", VAULT_ID, "mAAPL", "1000", "18000",
