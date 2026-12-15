@@ -11,6 +11,16 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   to be accepted. Satoshi Dollar and Satoshi Forex DEX use 5-of-7;
   Mirror raises both numbers because the asset surface is far larger
   and a single corrupted feed can drain a whole asset class.
+  Implementation status (2026-12-15): the threshold signing
+  protocol is emulated in `prototype/frost_oracle.py` -- Shamir
+  sharing with Feldman VSS commitments, two-round FROST signing
+  with binding factors and identifiable aborts, aggregating to a
+  plain BIP 340 signature that the existing attestation verifier
+  accepts pinned to the group x-only key. Emulation limits,
+  stated in the module: trusted-dealer key generation (ChillDKG
+  not yet built), no ROAST coordinator/liveness, no transport,
+  throwaway keys only. The operator set itself -- identities,
+  bonds, rotation -- is not built.
 - **Rotation:** operators are reviewed annually; an operator that
   misses more than 5% of rounds in a quarter, or that signs a price
   more than 1% from the median twice in a quarter, is removed.

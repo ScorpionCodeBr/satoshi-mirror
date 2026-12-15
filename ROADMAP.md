@@ -3122,6 +3122,38 @@
 
 - 7-of-11 FROST oracle with BTC/USD and the first asset prices,
   auto-liquidation, mint/redeem on a Mirror Chain testnet.
+- Emulated FROST oracle signing DONE 2026-12-15 (Mirror loop,
+  auto-upload regime): first Phase 2 slice, attacked because
+  Phase 1's remainder is owner decisions only.
+  `prototype/frost_oracle.py` (Python stdlib only): trusted-dealer
+  Shamir sharing, 7-of-11 parameterised, with Feldman VSS
+  commitments (a corrupted share is detected; each signer's
+  verification share is derivable from the commitments);
+  two-round signing with hiding + binding nonce commitments,
+  binding factors over the group key, message hash and commitment
+  list, the BIP 340 challenge with even-y adjustments on both the
+  group key and the group commitment, and per-share verification
+  so a bad share is an identifiable abort naming the signer and
+  aggregation refuses. Sessions are single-use with fresh CSPRNG
+  nonces and no injection/export/reuse API. The aggregate is a
+  plain 64-byte BIP 340 signature: a threshold-signed mSPY
+  attestation verifies through the existing
+  `ledger.verify_attestation` pinned to the group x-only key --
+  no verifier change, only the pinned key, which is the
+  threshold-ready property oracle.rs was built for. Six signers
+  cannot sign (the session refuses below threshold; six shares do
+  not reconstruct the secret); a different 7-subset and a
+  9-signer superset also verify. Honest limits, recorded in the
+  module: trusted dealer (the dealer knows the group secret --
+  emulation only; ChillDKG is a later slice, not built), no ROAST
+  coordinator or liveness guarantee, no network transport, no
+  operator set/bonds/rotation, the binding-factor hash is local
+  domain separation in the RFC 9591 shape (no wire-compatibility
+  claim; BIP-445 is still a draft), Python curve math is not
+  constant-time, throwaway keys only. 19 new Python tests
+  (610 total), `simulate.py` exit 0. Next Phase 2 slices:
+  ChillDKG emulation, then a ROAST coordinator emulation;
+  operator economics remain the owner's decisions.
 - First AMM pools: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC. Public
   testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,
