@@ -171,6 +171,7 @@ or broadcast to mainnet, plain HTTP, or another host either.
 import hashlib
 import json
 import time
+import urllib.error
 import urllib.request
 
 SIGNET_API_BASE = "https://mempool.space/signet/api"
@@ -2221,8 +2222,51 @@ def _check_signet_api_base(api_base):
         "other endpoint")
 
 
+# Bitcoin Core's sendrawtransaction answers for a transaction the
+# node already has: in its mempool (``txn-already-in-mempool`` /
+# ``txn-already-known``) or already confirmed (RPC -27, "Transaction
+# already in block chain" / "Transaction outputs already in utxo
+# set"). Both canonical Esplora bases surface these as HTTP 400 with
+# the Core text in the body. That answer is not a rejection and not
+# an unknown outcome: the node has this exact txid (the txid commits
+# to the inputs and outputs the local validation just checked), so
+# re-broadcasting the same signed transaction -- the documented
+# resolution after an unknown-outcome POST -- is idempotent and
+# records the broadcast. Settlement is unchanged: the *-chain
+# command still has to confirm the txid on chain, so a channel
+# lying about already-known can record a broadcast that never
+# landed (the same trust the txid echo already carries) but can
+# never settle a vault.
+_ALREADY_KNOWN_MARKERS = (
+    "txn-already-in-mempool",
+    "txn-already-known",
+    "Transaction already in block chain",
+    "Transaction outputs already in utxo set",
+)
+
+
+def _broadcast_error_body(exc, url):
+    """Bounded, printable snippet of an HTTP error body, or ''."""
+    try:
+        raw = _read_bounded(exc, url, MAX_BROADCAST_ECHO_BYTES)
+    except Exception:
+        return ""
+    text = raw.decode("utf-8", "replace")
+    text = "".join(c if c.isprintable() else " " for c in text)
+    return " ".join(text.split())[:300]
+
+
 def _post_broadcast(evidence, raw_hex, opener, api_base):
-    """POST a locally validated tx; the API must echo its txid."""
+    """POST a locally validated tx; the API must echo its txid.
+
+    An HTTP 400 whose body carries a Core already-known answer (see
+    ``_ALREADY_KNOWN_MARKERS``) also records the broadcast: the
+    node already has this exact transaction. Every other failure
+    is an unknown outcome, reported with the node's own reason
+    when the error body carries one, so a definitive rejection
+    (``bad-txns-inputs-missingorspent``, ``min relay fee not
+    met``) is not hidden behind a bare "HTTP Error 400".
+    """
     request = urllib.request.Request(
         f"{api_base.rstrip('/')}/tx",
         data=raw_hex.strip().lower().encode(),
@@ -2236,7 +2280,21 @@ def _post_broadcast(evidence, raw_hex, opener, api_base):
             body = _read_bounded(
                 response, request.full_url,
                 MAX_BROADCAST_ECHO_BYTES).decode().strip()
-    except Exception as exc:  # network / HTTP rejection
+    except urllib.error.HTTPError as exc:
+        detail = _broadcast_error_body(exc, request.full_url)
+        if exc.code == 400 and any(
+                marker in detail
+                for marker in _ALREADY_KNOWN_MARKERS):
+            evidence["broadcast"] = True
+            evidence["source"] = _check_signet_api_base(api_base)
+            return evidence
+        raise SignetBroadcastUnknownError(
+            f"Signet broadcast failed ({exc}"
+            + (f": {detail}" if detail else "")
+            + f"); outcome unknown — check txid "
+            f"{evidence['txid']} before retrying",
+            evidence["txid"]) from exc
+    except Exception as exc:  # network failure
         raise SignetBroadcastUnknownError(
             f"Signet broadcast failed ({exc}); outcome unknown — "
             f"check txid {evidence['txid']} before retrying",

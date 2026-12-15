@@ -1134,6 +1134,59 @@ class TestRawLockBroadcast(unittest.TestCase):
                 api_base="https://mempool.space/api")
         self.assertEqual(calls, [])
 
+    def _http_error_opener(self, code, body):
+        import urllib.error
+
+        def opener(request, timeout=None):
+            raise urllib.error.HTTPError(
+                request.full_url, code, "Bad Request", {},
+                io.BytesIO(body))
+        return opener
+
+    def test_rebroadcast_already_known_records_broadcast(self):
+        # Re-sending the same signed lock after an unknown-outcome
+        # POST is the documented resolution, but Core answers a
+        # tx it already has with HTTP 400 (mempool:
+        # txn-already-in-mempool; confirmed: RPC -27). That used
+        # to surface as unknown forever, body discarded.
+        for body in (
+                b'sendrawtransaction RPC error: {"code":-26,'
+                b'"message":"txn-already-in-mempool"}',
+                b'sendrawtransaction RPC error: {"code":-27,'
+                b'"message":"Transaction outputs already in '
+                b'utxo set"}',
+                b"txn-already-known",
+                b"Transaction already in block chain"):
+            ev = S.broadcast_lock_tx(
+                raw_lock(), VAULT_TAPROOT, REQUIRED,
+                opener=self._http_error_opener(400, body),
+                api_base="https://blockstream.info/signet/api")
+            self.assertTrue(ev["broadcast"])
+            self.assertEqual(ev["source"],
+                             "blockstream.info-signet")
+
+    def test_definitive_rejection_stays_unknown_with_reason(self):
+        # A real rejection is still an unknown outcome (a proxy
+        # could answer after acceptance), but the node's reason
+        # must reach the operator, not a bare "HTTP Error 400";
+        # and an already-known text on a non-400 answer (a 5xx
+        # proxy page quoting it) records nothing.
+        with self.assertRaises(
+                S.SignetBroadcastUnknownError) as caught:
+            S.broadcast_lock_tx(
+                raw_lock(), VAULT_TAPROOT, REQUIRED,
+                opener=self._http_error_opener(
+                    400, b'sendrawtransaction RPC error: '
+                    b'{"code":-26,"message":'
+                    b'"bad-txns-inputs-missingorspent"}'))
+        self.assertIn("bad-txns-inputs-missingorspent",
+                      str(caught.exception))
+        with self.assertRaises(S.SignetBroadcastUnknownError):
+            S.broadcast_lock_tx(
+                raw_lock(), VAULT_TAPROOT, REQUIRED,
+                opener=self._http_error_opener(
+                    502, b"txn-already-in-mempool"))
+
     def _proposed(self):
         ledger = L.Ledger()
         vault = ledger.propose("mSPY", 1_000, 4_750_000, NOW,

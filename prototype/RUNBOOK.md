@@ -266,8 +266,11 @@ acceptance evidence.
    `status` flags `broadcast_attempt_unresolved_vaults` and the
    vault refuses any different spend until that same txid is
    re-broadcast, recorded, or chain-confirmed with its
-   `*-chain` command. Never sign a replacement while an attempt
-   is unresolved:
+   `*-chain` command. Re-broadcasting the same signed
+   transaction is idempotent: if the node already has it
+   (mempool or confirmed), its already-known answer records the
+   broadcast instead of failing as outcome-unknown. Never sign
+   a replacement while an attempt is unresolved:
 
    ```bash
    python3 prototype/ledger.py lock-broadcast "$VAULT_ID" "$VAULT_ADDR" lock-tx.hex --dry-run

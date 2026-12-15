@@ -2627,6 +2627,28 @@
   names the signed lock txid and re-running `lock-broadcast`
   with the same lock resolves it. Next: broadcast + lock-chain,
   mint, burn, release for mSPY, then mAAPL.
+- Idempotent re-broadcast DONE 2026-12-15 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck while
+  the mSPY lock broadcast waits on operator-machine approval
+  (width frozen, no new asset). Re-sending the same signed
+  transaction is the documented resolution after an
+  unknown-outcome POST, but Bitcoin Core answers a transaction
+  it already has with HTTP 400 (`txn-already-in-mempool` in the
+  mempool, RPC -27 once confirmed) and `_post_broadcast`
+  discarded the error body, so the resolution path itself
+  surfaced as outcome-unknown forever and a definitive rejection
+  (`bad-txns-inputs-missingorspent`, `min relay fee not met`)
+  hid behind a bare "HTTP Error 400" (reproduced). An HTTP 400
+  carrying a Core already-known answer now records the broadcast
+  (the node has this exact txid; settlement still requires the
+  `*-chain` confirmation, so a lying channel can record a
+  broadcast but never settle a vault), an already-known text on
+  a non-400 answer records nothing, and every other failure
+  stays outcome-unknown with the node's bounded reason in the
+  report. Applies to lock/release/refund/seizure broadcasts
+  alike (one `_post_broadcast`). 2 new Python tests (533 total),
+  `simulate.py` exit 0. Next unchanged: broadcast + lock-chain,
+  mint, burn, release for mSPY, then mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,
