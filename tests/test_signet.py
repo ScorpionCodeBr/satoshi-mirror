@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import unittest
+import urllib.error
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
 
@@ -1213,6 +1214,56 @@ class TestRawLockBroadcast(unittest.TestCase):
                     400, b"z" * 2_000
                     + b" bad-txns-inputs-missingorspent"))
         self.assertLess(len(str(caught.exception)), 600)
+
+    def test_unknown_tx_404_names_the_state_not_a_bare_error(self):
+        # *-chain before the broadcast lands (or before this API
+        # sees it) is an expected WP5 state, but Esplora's 404
+        # surfaced as a bare "HTTP Error 404" -- indistinguishable
+        # from a broken endpoint, inviting the one dangerous move
+        # (signing a replacement). The refusal must name the
+        # state and the safe resolution, and stay fail-closed.
+        txid = "ab" * 32
+        with self.assertRaises(S.SignetError) as caught:
+            S.fetch_lock_evidence(
+                txid, VAULT_TAPROOT, REQUIRED,
+                opener=self._http_error_opener(
+                    404, b"Transaction not found"))
+        message = str(caught.exception)
+        self.assertIn("does not know tx " + txid, message)
+        self.assertIn("do not sign a replacement", message)
+        # The mint-time unspent re-check gets the same naming,
+        # with advice that fits a booked lock.
+        with self.assertRaises(S.SignetError) as caught:
+            S.fetch_lock_unspent_evidence(
+                txid, 0,
+                opener=self._http_error_opener(
+                    404, b"Transaction not found"))
+        self.assertIn("does not know tx " + txid,
+                      str(caught.exception))
+        self.assertIn("cannot be re-checked",
+                      str(caught.exception))
+        # A non-404 tx lookup and a 404 on the tip endpoint keep
+        # the generic message: a broken endpoint must never be
+        # mislabelled as an unknown transaction.
+        with self.assertRaises(S.SignetError) as caught:
+            S.fetch_lock_evidence(
+                txid, VAULT_TAPROOT, REQUIRED,
+                opener=self._http_error_opener(500, b"boom"))
+        self.assertNotIn("does not know tx",
+                         str(caught.exception))
+
+        def tip_404(request, timeout=None):
+            if request.full_url.endswith("/blocks/tip/height"):
+                raise urllib.error.HTTPError(
+                    request.full_url, 404, "Not Found", {},
+                    io.BytesIO(b"nope"))
+            return io.BytesIO(b"{}")
+
+        with self.assertRaises(S.SignetError) as caught:
+            S.fetch_lock_evidence(
+                txid, VAULT_TAPROOT, REQUIRED, opener=tip_404)
+        self.assertNotIn("does not know tx",
+                         str(caught.exception))
 
     def _proposed(self):
         ledger = L.Ledger()

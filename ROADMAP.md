@@ -2666,6 +2666,26 @@
   the total deadline still applies. 1 new Python test (534
   total), `simulate.py` exit 0. Next unchanged: broadcast +
   lock-chain, mint, burn, release for mSPY, then mAAPL.
+- Unknown-tx 404 naming DONE 2026-12-15 (Mirror loop,
+  auto-upload regime): premise check on the WP5 bottleneck
+  while the mSPY lock broadcast waits on operator-machine
+  approval (re-attempted this round: the POST was not
+  performed, and `lock-chain` via blockstream.info again
+  confirms the signed lock txid is not on chain yet; width
+  frozen, no new asset). That confirmation surfaced as a bare
+  "HTTP Error 404" -- indistinguishable from a broken
+  endpoint, inviting the one dangerous move (signing a
+  replacement lock) -- although an unknown txid is an
+  expected state in the resolution loop. A 404 on a tx-scoped
+  lookup (`*-chain`, mint-time unspent re-check) now refuses
+  naming the state (not broadcast yet, not yet propagated to
+  this API, or wrong txid) and the safe resolution, still
+  fail-closed; a 404 on the tip endpoint and non-404 tx
+  failures keep the generic message, so a broken endpoint is
+  never mislabelled as an unknown transaction. 1 new Python
+  test (535 total), `simulate.py` exit 0. Next unchanged:
+  broadcast + lock-chain, mint, burn, release for mSPY, then
+  mAAPL.
 - qBTC mint/burn on Signet: Taproot MuSig2 vault, ZK proof of lock,
   hybrid Schnorr + ML-DSA-65 authorisation, fresh address per lock.
 - Single-asset vault: mSPY only, single-oracle, manual liquidation,

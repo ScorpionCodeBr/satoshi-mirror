@@ -277,7 +277,13 @@ acceptance evidence.
    python3 prototype/ledger.py lock-broadcast "$VAULT_ID" "$VAULT_ADDR" lock-tx.hex
    ```
 
-5. **Confirm the lock** after at least 1 confirmation. Evidence
+5. **Confirm the lock** after at least 1 confirmation. If the
+   API does not know the txid yet it answers HTTP 404 and the
+   command refuses naming that state (not broadcast yet, not
+   yet propagated to this API, or wrong txid) — that is not an
+   endpoint failure and never a reason to sign a replacement:
+   re-broadcast the same signed lock (step 4) or check the
+   other canonical base. Evidence
    includes a Merkle inclusion proof folded locally to the block
    header and a raw-content binding (the raw transaction parsed
    locally, txid recomputed, every consumed JSON field matched

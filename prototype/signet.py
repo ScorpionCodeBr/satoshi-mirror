@@ -1067,6 +1067,32 @@ def _attach_merkle_proof(evidence, opener, api_base):
     return evidence
 
 
+def _fetch_known_tx(url, txid, opener, advice):
+    """Fetch a tx-scoped payload; a 404 names what it means.
+
+    Esplora answers ``/tx/<txid>...`` for a transaction it does
+    not know with HTTP 404, which is an expected state in the
+    WP5 resolution loop (not broadcast yet, or not yet
+    propagated to this API), not an endpoint failure. A bare
+    "HTTP Error 404" leaves the operator unable to tell those
+    apart -- and guessing "endpoint broken, sign a replacement"
+    is exactly the dangerous move. Still fail-closed: no
+    evidence is recorded either way. A 404 on any other path
+    (tip height, block header) keeps the generic message, so a
+    broken endpoint is never mislabelled as an unknown tx.
+    """
+    try:
+        return _fetch(url, opener)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise SignetError(
+                f"Signet API does not know tx {txid.lower()} "
+                "(HTTP 404): "
+                "not broadcast yet, not yet propagated to this "
+                f"API, or wrong txid -- {advice}") from exc
+        raise
+
+
 def _fetch_tx_tip_raw(txid, opener, api_base, require_raw_tx):
     """(tx JSON, tip height, raw hex or None) from the Signet API.
 
@@ -1079,7 +1105,11 @@ def _fetch_tx_tip_raw(txid, opener, api_base, require_raw_tx):
     base = api_base.rstrip("/")
     try:
         tx = _strict_json_loads(
-            _fetch(f"{base}/tx/{txid.lower()}", opener),
+            _fetch_known_tx(
+                f"{base}/tx/{txid.lower()}", txid, opener,
+                "do not sign a replacement; re-broadcast the "
+                "same signed transaction or check the other "
+                "canonical base (--signet-api)"),
             "tx payload")
         tip_height = int(_fetch(f"{base}/blocks/tip/height", opener))
         raw_hex = (_fetch(f"{base}/tx/{txid.lower()}/hex", opener)
@@ -1302,9 +1332,13 @@ def fetch_lock_unspent_evidence(lock_txid, vout_index,
     _check_signet_api_base(api_base)
     base = api_base.rstrip("/")
     try:
-        outspend = _strict_json_loads(_fetch(
+        outspend = _strict_json_loads(_fetch_known_tx(
             f"{base}/tx/{lock_txid.lower()}/outspend/{vout_index}",
-            opener), "outspend payload")
+            lock_txid, opener,
+            "the booked lock cannot be re-checked on this API, "
+            "so nothing may proceed on it; check the other "
+            "canonical base (--signet-api)"),
+            "outspend payload")
         tx_status = _strict_json_loads(_fetch(
             f"{base}/tx/{lock_txid.lower()}/status", opener),
             "tx status payload")
