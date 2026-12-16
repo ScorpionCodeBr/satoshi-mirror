@@ -26,11 +26,12 @@ Honest limits -- this is an emulation slice, not a deployment:
   acceptable only to emulate the signing protocol in-process.
   ChillDKG (the draft distributed key generation the research
   note, research/sota-oracles.md section 1.1, names as the SOTA
-  pairing) is a later slice and is NOT built here.
-- No ROAST coordinator and no liveness guarantee: vanilla FROST
+  pairing) is emulated separately in chilldkg.py.
+- No liveness guarantee in this module alone: vanilla FROST
   gives identifiable aborts (a disruptive signer is named) but a
-  signer who simply refuses still stalls the round. ROAST is the
-  wrapper that turns identification into completion; not built.
+  signer who simply refuses still stalls the round. The ROAST
+  coordinator that turns identification into completion is
+  emulated separately in roast.py.
 - No network transport, no operator set, no bonds, no rotation:
   the Phase 2 economic/operational layer (ORACLE_SPEC.md
   sections 1 and 7) is not built. All eleven "operators" are
@@ -528,6 +529,13 @@ class SigningSession:
             self._lambdas[index] * self.public.group_sign
             * self.challenge)
         return _point_mul(_G, z) == _point_add(nonce_term, key_term)
+
+    def abort(self):
+        """Spend the session without aggregating (coordinator
+        retry path): nonces are wiped and can never sign again,
+        so a restarted session must be a fresh one."""
+        self._spent = True
+        self._wipe_nonces()
 
     def aggregate(self, shares):
         """Coordinator: verify every share, then aggregate into

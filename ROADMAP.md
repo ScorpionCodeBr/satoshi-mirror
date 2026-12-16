@@ -3171,8 +3171,33 @@
   protection beyond the PoP), Feldman not hiding, no wire claim
   (ChillDKG/BIP-445 drafts), no operator set/bonds/resharing,
   not constant-time, throwaway keys. 12 new Python tests.
-  Next Phase 2 slice: ROAST coordinator emulation; operator
-  economics remain the owner's decisions.
+  Next Phase 2 slice was the ROAST coordinator (below);
+  operator economics remain the owner's decisions.
+- Emulated ROAST coordinator DONE 2026-12-15 (Mirror loop):
+  `prototype/roast.py` turns FROST's identifiable aborts into
+  liveness -- every attempt is a fresh `SigningSession`
+  (nonces never reused across retries), silent (emulated
+  timeout), bad-share and aborting signers are excluded by
+  name and replaced from the remaining pool, each failed
+  attempt excludes at least one signer so a request terminates
+  within n-t+1 attempts, succeeding whenever at least 7 honest
+  responsive signers exist (4 disruptions absorbed at 7-of-11)
+  and failing closed with an auditable transcript otherwise.
+  The coordinator is untrusted for safety: aggregation still
+  verifies every share, honest signers carry an approval
+  predicate over the exact bytes, and a policy refusal aborts
+  the whole request instead of letting the coordinator shop
+  for a subset approving a substituted attestation (refusal is
+  never recorded as disruption). Attempts are hash-chained
+  (signer set, nonce-commitment hash, exclusions, outcome).
+  End-to-end: ChillDKG key + ROAST over disruptive signers
+  signs an mSPY attestation the existing ledger verifier
+  accepts. Honest limits in the module: synchronous in-process
+  emulation (no transport, timeouts, parallel sessions or
+  signer authentication), per-request exclusion only (bonds,
+  reputation, removal are the owner's economic layer), a
+  coordinator can delay but not forge or redirect. 14 new
+  Python tests.
 - First AMM pools: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC. Public
   testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,

@@ -17,8 +17,7 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   with binding factors and identifiable aborts, aggregating to a
   plain BIP 340 signature that the existing attestation verifier
   accepts pinned to the group x-only key. Emulation limits,
-  stated in the module: no ROAST coordinator/liveness, no
-  transport, throwaway keys only. Key generation no longer needs
+  stated in the module: no transport, throwaway keys only. Key generation no longer needs
   a trusted dealer: `prototype/chilldkg.py` (2026-12-15) emulates
   the ChillDKG shape -- every participant deals its own polynomial
   with Feldman commitments and a Schnorr proof of possession,
@@ -26,8 +25,21 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   qualified dealers aborts, and the summed shares sign through
   the same FROST session. Still emulation: simulated share
   delivery (no encryption/transport/complaint deadlines), no
-  wire-compatibility claim (ChillDKG/BIP-445 are drafts). The operator set itself -- identities,
-  bonds, rotation -- is not built.
+  wire-compatibility claim (ChillDKG/BIP-445 are drafts).
+  Liveness no longer stalls on one disruptive operator:
+  `prototype/roast.py` (2026-12-15) emulates the ROAST
+  coordinator -- each attempt is a fresh FROST session (nonces
+  never reused), silent/bad-share/aborting signers are excluded
+  by name and replaced, the request succeeds whenever at least
+  7 honest responsive signers exist and fails closed otherwise,
+  an honest signer's policy refusal aborts the whole request
+  (the coordinator cannot shop for a subset approving a
+  substituted attestation), and every attempt is recorded in a
+  hash-chained transcript. Still emulation: synchronous
+  in-process calls (silence is a returned None, not a network
+  timeout), no parallel sessions, no authenticated transport,
+  exclusion is per-request. The operator set itself --
+  identities, bonds, rotation -- is not built.
 - **Rotation:** operators are reviewed annually; an operator that
   misses more than 5% of rounds in a quarter, or that signs a price
   more than 1% from the median twice in a quarter, is removed.
