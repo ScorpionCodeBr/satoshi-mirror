@@ -3378,8 +3378,32 @@
   bias is not prevented (a real ceremony needs deadlines
   plus identifiable-abort/penalty or a robust DKG);
   in-process board/channels, throwaway keys. 11 new Python
-  tests. Next attackable: per-LP AMM ranges, or DKG
-  deadlines with identifiable abort.
+  tests. Next attackable was per-LP AMM ranges, or DKG
+  deadlines with identifiable abort (done below).
+- Emulated DKG deadlines with identifiable abort DONE
+  2026-12-16 (Mirror loop): `DeadlinePolicy(commit_by,
+  reveal_by)` in `prototype/dkg_board.py` turns the logical
+  commit-then-reveal barrier into a caller-supplied logical
+  tick clock -- a first commitment after `commit_by` or a
+  first reveal after `reveal_by` is refused as
+  `IdentifiableAbort` naming the dealer (identical re-posts
+  stay idempotent retries), a reveal attempted while
+  committers are missing past `commit_by` blames the
+  missing committers, not the revealer, and `abort_report`
+  classifies the signed board at any tick: pending before a
+  deadline, culprits after it, faulty openings (signed
+  transcript/opening that does not open the commitment)
+  identifiable immediately, and nobody blamed for not
+  revealing while the barrier rightly kept reveals closed.
+  `run_commit_reveal_dkg` takes the policy plus a clock
+  callable checked before every post and refused if it runs
+  backwards. Honest limits in the module: ticks are emulated
+  (board entries carry no time, so the report proves who is
+  missing at a stated tick, not when anyone posted), abort
+  bias is attributable, not prevented -- penalty/exclusion
+  of named culprits and a robust DKG remain operational /
+  future work. 9 new Python tests. Next attackable: per-LP
+  AMM ranges.
 - First AMM pools live: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC.
   Public testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,

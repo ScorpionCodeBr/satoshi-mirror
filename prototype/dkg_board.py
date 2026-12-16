@@ -33,6 +33,17 @@ resharing transcripts:
   aborts, because there is no public transcript to fix on the
   board; that is a ceremony fault, not a disqualification.
 
+Deadline rounds (DeadlinePolicy) turn the logical barrier
+into an emulated logical clock: commitments are due by
+``commit_by`` ticks and reveals by ``reveal_by`` ticks, a
+late post is refused, and ``abort_report`` names exactly who
+is at fault once a deadline passes -- missing committers in
+phase 1, non-revealers (or dealers whose opening does not
+open their commitment) in phase 2. That is identifiable
+abort: the ceremony still fails closed with no output, but
+the fault is attributable from the signed board alone, which
+is what an operational penalty/exclusion rule would consume.
+
 Commit-then-reveal rounds (run_commit_reveal_dkg) close the
 rushing window the plain board ceremony leaves open: posting
 transcripts one after another lets a late dealer choose its
@@ -57,18 +68,22 @@ Honest limits -- emulation, not deployment:
   withhold (fail-closed stall) or fork views, and a fork is
   detectable only when participants gossip and compare
   snapshots (bulletin_board.check_common_view).
-- The commit-then-reveal barrier is a logical phase barrier,
-  not a clock: there are no deadlines, so a dealer that never
-  commits or never reveals stalls the ceremony fail-closed
-  (named, with no output) instead of being timed out and
-  excluded. Abort bias is therefore NOT prevented: a dealer
-  can still refuse to reveal and force a restart, and repeated
-  aborts can bias which key a restarted ceremony lands on. A
-  real ceremony needs deadlines plus an identifiable-abort /
-  penalty rule (or a robust DKG that completes without the
-  aborting dealer) for that; the plain run_board_dkg path
-  additionally leaves the rushing window open and exists only
-  as the simpler board-transcript slice.
+- Deadlines here are an emulated logical tick clock supplied
+  by the caller, not wall time, block height or a replicated
+  timestamp: the board entries themselves carry no time, so
+  ``abort_report`` proves who is missing at a stated tick,
+  not when anyone posted. Identifiable abort makes a
+  refusal attributable; it does not prevent abort bias -- a
+  dealer can still refuse to reveal and force a restart, now
+  identifiably, and repeated aborts can bias which key a
+  restarted ceremony lands on unless the operational layer
+  actually penalises/excludes named culprits, or a robust
+  DKG completes without them. Neither penalty nor exclusion
+  is implemented here, and without a DeadlinePolicy the
+  barrier is purely logical and a non-revealer stalls
+  fail-closed. The plain run_board_dkg path additionally
+  leaves the rushing window open and exists only as the
+  simpler board-transcript slice.
 - In this emulation contributions are generated in one
   process; the board enforces the VISIBLE order (all
   commitments before any transcript), which is the order a
@@ -84,6 +99,7 @@ import hmac
 import os
 import secrets
 import sys
+from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import auth_transport as A  # noqa: E402
@@ -95,6 +111,79 @@ _TRANSCRIPT_MAGIC = b"SMDKGT01"
 _COMMIT_MAGIC = b"SMDKGC01"
 _OPENING_MAGIC = b"SMDKGO01"
 _SALT_LEN = 32
+
+
+@dataclass(frozen=True)
+class DeadlinePolicy:
+    """Emulated logical deadlines, in caller-supplied ticks.
+
+    Commitments are due at ticks <= ``commit_by`` and reveals
+    at ticks <= ``reveal_by``; the reveal window must open
+    after the commit window closes, so no dealer is ever
+    asked to reveal before everyone had their full commit
+    window. Ticks are an emulation of a clock (block height
+    or wall time in deployment), never read from the board.
+    """
+
+    commit_by: int
+    reveal_by: int
+
+    def __post_init__(self):
+        for name in ("commit_by", "reveal_by"):
+            value = getattr(self, name)
+            if not isinstance(value, int) \
+                    or isinstance(value, bool) or value < 0:
+                raise A.TransportError(
+                    f"deadline {name} must be a tick >= 0")
+        if self.reveal_by <= self.commit_by:
+            raise A.TransportError(
+                "reveal deadline must be after the commit "
+                "deadline")
+
+
+class IdentifiableAbort(A.TransportError):
+    """A deadline passed with named culprits on the board.
+
+    ``phase`` is "commit" or "reveal", ``culprits`` the exact
+    dealers at fault (missing committers, non-revealers, or
+    dealers whose opening does not open their commitment),
+    and ``deadline`` the tick that passed. The signed board
+    entries -- and the signed absence the snapshot proves at
+    that tick -- are the evidence an operational penalty or
+    exclusion rule would consume; this module imposes
+    neither.
+    """
+
+    def __init__(self, phase, culprits, deadline):
+        self.phase = phase
+        self.culprits = tuple(culprits)
+        self.deadline = deadline
+        super().__init__(
+            f"identifiable abort in {phase} phase: dealers "
+            f"{self.culprits} at fault after tick {deadline}")
+
+
+def _check_tick(now):
+    if not isinstance(now, int) or isinstance(now, bool) \
+            or now < 0:
+        raise A.TransportError("tick must be an int >= 0")
+    return now
+
+
+def _check_deadline_args(policy, now):
+    """Policy and tick come together or not at all: a tick
+    without deadlines, or deadlines without a tick to judge
+    them against, would silently mean different things to
+    different callers."""
+    if (policy is None) != (now is None):
+        raise A.TransportError(
+            "deadline policy and tick must be given together")
+    if policy is not None:
+        if not isinstance(policy, DeadlinePolicy):
+            raise A.TransportError(
+                "policy must be a DeadlinePolicy")
+        _check_tick(now)
+    return policy, now
 
 
 def transcript_slot(dealer_index):
@@ -341,19 +430,31 @@ def _reveal_started(board, num_signers):
 
 
 def post_commitment(board, identity, contribution, threshold,
-                    num_signers, salt):
+                    num_signers, salt, *, policy=None, now=None):
     """Post one dealer's commitment. Refused once any reveal
     is on the board -- a commitment made after seeing another
     dealer's transcript is exactly the rushing this round
-    exists to prevent."""
+    exists to prevent. With a DeadlinePolicy, a commitment
+    first posted after ``commit_by`` is refused as an
+    identifiable abort naming the dealer; re-posting the
+    identical commitment already on the board stays an
+    idempotent retry even after the deadline, because it
+    fixes nothing new."""
+    _check_deadline_args(policy, now)
     if _reveal_started(board, num_signers):
         raise A.TransportError(
             "commitment phase is closed: a reveal is already "
             "on the board")
-    return board.post(
-        identity, commitment_slot(contribution.dealer_index),
-        encode_commitment(board.roster, contribution, threshold,
-                          num_signers, salt))
+    payload = encode_commitment(board.roster, contribution,
+                                threshold, num_signers, salt)
+    dealer = contribution.dealer_index
+    existing = board.get(dealer, commitment_slot(dealer))
+    if policy is not None and now > policy.commit_by and not (
+            existing is not None
+            and bytes(existing.payload) == payload):
+        raise IdentifiableAbort("commit", (dealer,),
+                                policy.commit_by)
+    return board.post(identity, commitment_slot(dealer), payload)
 
 
 def missing_commitments(board, threshold, num_signers):
@@ -374,19 +475,145 @@ def missing_commitments(board, threshold, num_signers):
     return tuple(missing)
 
 
+def abort_report(board, threshold, num_signers, policy, now):
+    """Who is at fault at tick ``now``, from the board alone.
+
+    Verifies the snapshot, then classifies every dealer:
+    missing commitment, missing reveal (transcript or
+    opening absent), or faulty reveal (signed transcript /
+    opening that does not name this ceremony or does not
+    open the commitment -- identifiable immediately, no
+    deadline needed). Missing committers become culprits
+    only once ``commit_by`` has passed, and non-revealers
+    only once ``reveal_by`` has passed; before that they are
+    merely pending and the status is "in_progress". Dealers
+    are never blamed for not revealing while a commitment is
+    still missing, because the barrier rightly kept the
+    reveal phase closed. Returns a dict with status
+    ("complete" / "in_progress" / "aborted"), phase,
+    culprits and the pending/faulty sets."""
+    _check_deadline_args(policy, now)
+    if policy is None:
+        raise A.TransportError(
+            "abort_report needs a deadline policy and tick")
+    BB.verify_snapshot(board.roster, board.snapshot())
+    missing_commit = []
+    for dealer in range(1, num_signers + 1):
+        entry = board.get(dealer, commitment_slot(dealer))
+        if entry is None:
+            missing_commit.append(dealer)
+            continue
+        try:
+            commitment = decode_commitment(entry.payload)
+        except A.TransportError:
+            missing_commit.append(dealer)
+            continue
+        if commitment["threshold"] != threshold \
+                or commitment["num_signers"] != num_signers \
+                or commitment["dealer_index"] != dealer:
+            missing_commit.append(dealer)
+    missing_reveal, faulty_reveal = [], []
+    if not missing_commit:
+        for dealer in range(1, num_signers + 1):
+            transcript_entry = board.get(
+                dealer, transcript_slot(dealer))
+            opening_entry = board.get(dealer,
+                                      opening_slot(dealer))
+            if transcript_entry is None \
+                    or opening_entry is None:
+                missing_reveal.append(dealer)
+                continue
+            try:
+                transcript = decode_transcript(
+                    transcript_entry.payload)
+                opening = decode_opening(opening_entry.payload)
+                commitment = decode_commitment(board.get(
+                    dealer, commitment_slot(dealer)).payload)
+                digest = _commitment_digest(
+                    board.roster,
+                    bytes(transcript_entry.payload),
+                    opening["salt"])
+                ok = transcript["threshold"] == threshold \
+                    and transcript["num_signers"] == num_signers \
+                    and transcript["dealer_index"] == dealer \
+                    and opening["dealer_index"] == dealer \
+                    and hmac.compare_digest(
+                        digest, commitment["digest"])
+            except A.TransportError:
+                ok = False
+            if not ok:
+                faulty_reveal.append(dealer)
+    culprits = list(faulty_reveal)
+    if missing_commit and now > policy.commit_by:
+        culprits = list(missing_commit)
+        phase, deadline = "commit", policy.commit_by
+    elif missing_reveal and now > policy.reveal_by:
+        culprits = sorted(set(culprits) | set(missing_reveal))
+        phase, deadline = "reveal", policy.reveal_by
+    elif faulty_reveal:
+        phase, deadline = "reveal", policy.reveal_by
+    elif missing_commit:
+        phase, deadline = "commit", policy.commit_by
+    elif missing_reveal:
+        phase, deadline = "reveal", policy.reveal_by
+    else:
+        phase, deadline = "complete", policy.reveal_by
+    status = "aborted" if culprits else (
+        "complete" if phase == "complete" else "in_progress")
+    return {"status": status, "phase": phase,
+            "culprits": tuple(culprits), "deadline": deadline,
+            "now": now,
+            "missing_commitments": tuple(missing_commit),
+            "missing_reveals": tuple(missing_reveal),
+            "faulty_reveals": tuple(faulty_reveal)}
+
+
+def require_not_aborted(board, threshold, num_signers, policy,
+                        now):
+    """The abort_report, or IdentifiableAbort naming the
+    culprits if a deadline has passed with dealers at
+    fault."""
+    report = abort_report(board, threshold, num_signers,
+                          policy, now)
+    if report["status"] == "aborted":
+        raise IdentifiableAbort(report["phase"],
+                                report["culprits"],
+                                report["deadline"])
+    return report
+
+
 def post_reveal(board, identity, contribution, threshold,
-                num_signers, salt):
+                num_signers, salt, *, policy=None, now=None):
     """Reveal one dealer's transcript and opening salt.
 
     Refused until every dealer has committed (the phase
     barrier), and refused -- before anything is posted -- if
     the transcript and salt do not open the commitment on the
-    board: what was committed is what must be revealed."""
+    board: what was committed is what must be revealed. With
+    a DeadlinePolicy, a reveal attempted while committers
+    are still missing after ``commit_by`` raises
+    IdentifiableAbort naming those committers (not the
+    revealer), and a first reveal after ``reveal_by`` raises
+    it naming the late dealer; an identical reveal already
+    on the board stays an idempotent retry."""
+    _check_deadline_args(policy, now)
     missing = missing_commitments(board, threshold, num_signers)
     if missing:
+        if policy is not None and now > policy.commit_by:
+            raise IdentifiableAbort("commit", missing,
+                                    policy.commit_by)
         raise A.TransportError(
             f"reveal phase is closed: dealers {missing} have "
             f"not committed yet")
+    dealer0 = contribution.dealer_index
+    if policy is not None and now > policy.reveal_by:
+        already = board.get(dealer0,
+                            transcript_slot(dealer0)) is not None \
+            and board.get(dealer0,
+                          opening_slot(dealer0)) is not None
+        if not already:
+            raise IdentifiableAbort("reveal", (dealer0,),
+                                    policy.reveal_by)
     dealer = contribution.dealer_index
     entry = board.get(dealer, commitment_slot(dealer))
     commitment = decode_commitment(entry.payload)
@@ -562,7 +789,8 @@ def run_board_dkg(roster, identities, session_id, board,
 def run_commit_reveal_dkg(roster, identities, session_id, board,
                           threshold=F.DEFAULT_THRESHOLD,
                           num_signers=F.DEFAULT_NUM_SIGNERS, *,
-                          contributions=None, salts=None):
+                          contributions=None, salts=None,
+                          deadline_policy=None, clock=None):
     """Full ChillDKG ceremony with commit-then-reveal rounds on
     the board, then authenticated share delivery.
 
@@ -581,9 +809,15 @@ def run_commit_reveal_dkg(roster, identities, session_id, board,
     disqualify by name in finalisation.
 
     ``salts`` maps dealer index to its 32-byte salt; generated
-    fresh when omitted. Abort bias is not prevented (see the
-    module limits): a dealer that never reveals stalls the
-    ceremony fail-closed rather than being timed out.
+    fresh when omitted. With ``deadline_policy``, ``clock``
+    (a callable returning the current emulated tick, checked
+    before every post and refused if it ever runs backwards)
+    judges each post against the deadlines: a late commit or
+    reveal aborts identifiably, naming the dealer, with no
+    output. Without a policy the barrier is purely logical
+    and a dealer that never reveals stalls the ceremony
+    fail-closed. Abort bias is attributable, not prevented
+    (see the module limits).
     """
     session_id, expected_ids = _validate_ceremony(
         roster, identities, session_id, board, num_signers)
@@ -604,10 +838,27 @@ def run_commit_reveal_dkg(roster, identities, session_id, board,
             "a transcript or opening is already on the board "
             "before the commitment phase; the rushing window "
             "was already opened, ceremony aborted")
+    if clock is not None and deadline_policy is None:
+        raise A.TransportError(
+            "a clock without a deadline policy judges nothing")
+    last_tick = [None]
+
+    def tick():
+        if deadline_policy is None:
+            return None
+        now = _check_tick(clock() if clock is not None else 0)
+        if last_tick[0] is not None and now < last_tick[0]:
+            raise A.TransportError(
+                "ceremony clock ran backwards; a deadline "
+                "already passed cannot un-pass")
+        last_tick[0] = now
+        return now
+
     for dealer in expected_ids:
         post_commitment(board, identities[dealer],
                         by_dealer[dealer], threshold, num_signers,
-                        salts[dealer])
+                        salts[dealer], policy=deadline_policy,
+                        now=tick())
     missing = missing_commitments(board, threshold, num_signers)
     if missing:
         raise A.TransportError(
@@ -615,7 +866,11 @@ def run_commit_reveal_dkg(roster, identities, session_id, board,
             f"stays closed")
     for dealer in expected_ids:
         post_reveal(board, identities[dealer], by_dealer[dealer],
-                    threshold, num_signers, salts[dealer])
+                    threshold, num_signers, salts[dealer],
+                    policy=deadline_policy, now=tick())
+    if deadline_policy is not None:
+        require_not_aborted(board, threshold, num_signers,
+                            deadline_policy, tick())
     verify_commit_reveal(board, threshold, num_signers)
     return _deliver(roster, identities, session_id, board,
                     threshold, num_signers, contributions,

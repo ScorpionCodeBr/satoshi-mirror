@@ -437,5 +437,163 @@ class TestCommitReveal(unittest.TestCase):
         self.assertEqual(len(board), 0)
 
 
+class TestDeadlinesIdentifiableAbort(unittest.TestCase):
+    POLICY = DB.DeadlinePolicy(commit_by=10, reveal_by=20)
+
+    def committed_board(self, dealers=range(1, N + 1)):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        for dealer in dealers:
+            DB.post_commitment(
+                board, identities[dealer],
+                contributions[dealer - 1], T, N, SALTS[dealer],
+                policy=self.POLICY, now=dealer)
+        return identities, roster, contributions, board
+
+    def test_policy_validation(self):
+        for bad in ((10, 10), (20, 10), (-1, 10), (True, 10),
+                    (10, "20")):
+            with self.assertRaises(A.TransportError):
+                DB.DeadlinePolicy(*bad)
+        identities, roster, contributions, board = \
+            self.committed_board()
+        with self.assertRaises(A.TransportError):
+            DB.post_commitment(board, identities[1],
+                               contributions[0], T, N, SALTS[1],
+                               policy=self.POLICY)  # no tick
+        with self.assertRaises(A.TransportError):
+            DB.abort_report(board, T, N, None, None)
+
+    def test_missing_committer_pending_then_culprit(self):
+        _i, _r, _c, board = self.committed_board(
+            dealers=(1, 2, 3, 4))
+        early = DB.abort_report(board, T, N, self.POLICY, 10)
+        self.assertEqual(early["status"], "in_progress")
+        self.assertEqual(early["culprits"], ())
+        self.assertEqual(early["missing_commitments"], (5,))
+        # Even past the reveal deadline, only the missing
+        # committer is blamed: the barrier kept reveals closed.
+        late = DB.abort_report(board, T, N, self.POLICY, 99)
+        self.assertEqual(late["status"], "aborted")
+        self.assertEqual(late["phase"], "commit")
+        self.assertEqual(late["culprits"], (5,))
+        self.assertEqual(late["missing_reveals"], ())
+        with self.assertRaises(DB.IdentifiableAbort) as caught:
+            DB.require_not_aborted(board, T, N, self.POLICY, 11)
+        self.assertEqual(caught.exception.culprits, (5,))
+        self.assertEqual(caught.exception.deadline, 10)
+
+    def test_late_commit_refused_identical_retry_allowed(self):
+        identities, roster, contributions, board = \
+            self.committed_board(dealers=(1, 2, 3, 4))
+        with self.assertRaises(DB.IdentifiableAbort) as caught:
+            DB.post_commitment(board, identities[5],
+                               contributions[4], T, N, SALTS[5],
+                               policy=self.POLICY, now=11)
+        self.assertEqual(caught.exception.culprits, (5,))
+        self.assertIsNone(board.get(5, DB.commitment_slot(5)))
+        # Identical re-post of an on-time commitment is a
+        # retry, not a late commit.
+        entry = DB.post_commitment(
+            board, identities[1], contributions[0], T, N,
+            SALTS[1], policy=self.POLICY, now=99)
+        self.assertEqual(entry.author_id, 1)
+
+    def test_non_revealer_pending_then_culprit(self):
+        identities, _r, contributions, board = \
+            self.committed_board()
+        for dealer in range(1, N):
+            DB.post_reveal(board, identities[dealer],
+                           contributions[dealer - 1], T, N,
+                           SALTS[dealer], policy=self.POLICY,
+                           now=15)
+        early = DB.abort_report(board, T, N, self.POLICY, 20)
+        self.assertEqual(early["status"], "in_progress")
+        self.assertEqual(early["missing_reveals"], (5,))
+        late = DB.abort_report(board, T, N, self.POLICY, 21)
+        self.assertEqual((late["status"], late["phase"],
+                          late["culprits"]),
+                         ("aborted", "reveal", (5,)))
+        with self.assertRaises(DB.IdentifiableAbort):
+            DB.post_reveal(board, identities[5],
+                           contributions[4], T, N, SALTS[5],
+                           policy=self.POLICY, now=21)
+        self.assertIsNone(board.get(5, DB.transcript_slot(5)))
+        # Identical reveal already on board retries fine late.
+        DB.post_reveal(board, identities[1], contributions[0],
+                       T, N, SALTS[1], policy=self.POLICY, now=99)
+
+    def test_faulty_reveal_culprit_without_deadline(self):
+        identities, _r, contributions, board = \
+            self.committed_board()
+        # Dealer 2 bypasses post_reveal and posts a transcript
+        # its commitment does not open, with a signed opening.
+        other = D.generate_contribution(
+            2, T, N, polynomial=[55_001, 55_101, 55_201])
+        board.post(identities[2], DB.transcript_slot(2),
+                   DB.encode_transcript(other, T, N))
+        board.post(identities[2], DB.opening_slot(2),
+                   DB.encode_opening(2, SALTS[2]))
+        report = DB.abort_report(board, T, N, self.POLICY, 12)
+        self.assertEqual(report["status"], "aborted")
+        self.assertEqual(report["faulty_reveals"], (2,))
+        self.assertEqual(report["culprits"], (2,))
+
+    def test_reveal_after_commit_deadline_blames_missing(self):
+        identities, _r, contributions, board = \
+            self.committed_board(dealers=(1, 2, 3, 4))
+        with self.assertRaises(DB.IdentifiableAbort) as caught:
+            DB.post_reveal(board, identities[1],
+                           contributions[0], T, N, SALTS[1],
+                           policy=self.POLICY, now=11)
+        self.assertEqual(caught.exception.phase, "commit")
+        self.assertEqual(caught.exception.culprits, (5,))
+
+    def test_full_ceremony_under_deadlines(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        ticks = iter([1, 2, 3, 4, 5, 11, 12, 13, 14, 15, 16])
+        out = DB.run_commit_reveal_dkg(
+            roster, identities, SESSION, board, T, N,
+            contributions=contributions, salts=SALTS,
+            deadline_policy=self.POLICY,
+            clock=lambda: next(ticks))
+        self.assertEqual(out.qualified_dealers,
+                         tuple(range(1, N + 1)))
+        report = DB.abort_report(board, T, N, self.POLICY, 99)
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["culprits"], ())
+
+    def test_ceremony_clock_late_reveal_aborts_named(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        ticks = iter([1, 2, 3, 4, 5, 11, 12, 13, 14, 21])
+        with self.assertRaises(DB.IdentifiableAbort) as caught:
+            DB.run_commit_reveal_dkg(
+                roster, identities, SESSION, board, T, N,
+                contributions=contributions, salts=SALTS,
+                deadline_policy=self.POLICY,
+                clock=lambda: next(ticks))
+        self.assertEqual(caught.exception.culprits, (5,))
+        report = DB.abort_report(board, T, N, self.POLICY, 21)
+        self.assertEqual(report["culprits"], (5,))
+
+    def test_ceremony_clock_backwards_refused(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        ticks = iter([5, 4])
+        with self.assertRaises(A.TransportError):
+            DB.run_commit_reveal_dkg(
+                roster, identities, SESSION, board, T, N,
+                contributions=contributions, salts=SALTS,
+                deadline_policy=self.POLICY,
+                clock=lambda: next(ticks))
+        with self.assertRaises(A.TransportError):
+            DB.run_commit_reveal_dkg(
+                roster, identities, SESSION, board, T, N,
+                contributions=contributions, salts=SALTS,
+                clock=lambda: 0)
+
+
 if __name__ == "__main__":
     unittest.main()
