@@ -10,7 +10,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
 
 from amm import AmmError  # noqa: E402
 from amm_testnet import (  # noqa: E402
-    LAUNCH_SYMBOLS, AmmTestnet, launch_prices_from_usd,
+    EXPANSION_SYMBOLS, FIRST_SIX_SYMBOLS, LAUNCH_SYMBOLS,
+    SECOND_WAVE_SYMBOLS, AmmTestnet, launch_prices_from_usd,
 )
 
 # Round-number qBTC prices: mSPY 2, mAAPL 1, mPETR4 1/2.
@@ -198,6 +199,117 @@ class TestDepegCriterion(unittest.TestCase):
         self.assertTrue(all(
             v["observed_ticks"] == 0
             for v in report["per_symbol"].values()))
+
+
+# Round-number qBTC prices for the expansion/second waves.
+EXPANSION_PRICES = {"mVALE3": Fraction(1, 4), "mMSFT": Fraction(3),
+                    "mQQQ": Fraction(4)}
+
+
+def make_first_six():
+    net = make_testnet()
+    net.deploy_expansion_pools(EXPANSION_PRICES)
+    net.add_liquidity("mVALE3", "lp", 1_000_000, 250_000)
+    net.add_liquidity("mMSFT", "lp", 1_000_000, 3_000_000)
+    net.add_liquidity("mQQQ", "lp", 1_000_000, 4_000_000)
+    return net
+
+
+class TestFirstSixWaves(unittest.TestCase):
+    def test_expansion_gated_on_seeded_launch_pools(self):
+        net = AmmTestnet()
+        with self.assertRaises(AmmError):
+            net.deploy_expansion_pools(EXPANSION_PRICES)
+        net.deploy_launch_pools(PRICES)  # deployed, not seeded
+        with self.assertRaises(AmmError):
+            net.deploy_expansion_pools(EXPANSION_PRICES)
+        net.add_liquidity("mSPY", "lp", 1_000_000, 2_000_000)
+        net.add_liquidity("mAAPL", "lp", 1_000_000, 1_000_000)
+        with self.assertRaises(AmmError):  # mPETR4 still empty
+            net.deploy_expansion_pools(EXPANSION_PRICES)
+        self.assertEqual(sorted(net.pools), sorted(LAUNCH_SYMBOLS))
+
+    def test_halted_launch_pool_still_counts_as_live(self):
+        net = make_testnet()
+        net.update_oracle("mPETR4", Fraction(2))  # uncorroborated
+        self.assertTrue(net.pool("mPETR4").halted)
+        pools = net.deploy_expansion_pools(EXPANSION_PRICES)
+        self.assertEqual(sorted(pools), sorted(EXPANSION_SYMBOLS))
+
+    def test_partial_extra_or_bad_expansion_deploys_nothing(self):
+        net = make_testnet()
+        with self.assertRaises(AmmError):
+            net.deploy_expansion_pools({"mVALE3": Fraction(1)})
+        with self.assertRaises(AmmError):
+            net.deploy_expansion_pools(
+                dict(EXPANSION_PRICES, mMXRF11=Fraction(1)))
+        with self.assertRaises(AmmError):
+            net.deploy_expansion_pools(
+                dict(EXPANSION_PRICES, mMSFT=3.0))
+        self.assertEqual(sorted(net.pools), sorted(LAUNCH_SYMBOLS))
+
+    def test_first_six_cross_route_and_halt_isolation(self):
+        net = make_first_six()
+        self.assertEqual(sorted(net.pools),
+                         sorted(FIRST_SIX_SYMBOLS))
+        quote = net.quote_cross("mVALE3", "mQQQ", 10_000)
+        executed = net.swap_cross("mVALE3", "mQQQ", 10_000)
+        self.assertEqual(quote, executed)
+        self.assertGreater(executed.amount_out, 0)
+        net.update_oracle("mMSFT", Fraction(30))  # bad feed
+        self.assertEqual(net.status()["halted"], ["mMSFT"])
+        # The other five still trade; withdrawal never halts.
+        net.swap("mQQQ", "m_to_q", 1_000)
+        shares = net.pool("mMSFT").shares["lp"]
+        out_m, out_q = net.remove_liquidity("mMSFT", "lp", shares)
+        self.assertGreater(out_m, 0)
+        self.assertGreater(out_q, 0)
+
+    def test_unseeded_expansion_pool_fails_criterion(self):
+        net = make_testnet()
+        net.deploy_expansion_pools(EXPANSION_PRICES)  # never seeded
+        net.observe(0)
+        report = net.depeg_report(max_stretch_ticks=10)
+        self.assertFalse(report["criterion_met"])
+        self.assertEqual(
+            report["per_symbol"]["mQQQ"]["observed_ticks"], 0)
+        self.assertEqual(
+            report["per_symbol"]["mSPY"]["observed_ticks"], 1)
+
+    def test_second_wave_gated_on_all_six_seeded(self):
+        net = make_testnet()
+        with self.assertRaises(AmmError):
+            net.deploy_second_wave({"mMXRF11": Fraction(1, 8)})
+        net.deploy_expansion_pools(EXPANSION_PRICES)  # unseeded
+        with self.assertRaises(AmmError):
+            net.deploy_second_wave({"mMXRF11": Fraction(1, 8)})
+        net = make_first_six()
+        pools = net.deploy_second_wave({"mMXRF11": Fraction(1, 8)})
+        self.assertEqual(sorted(pools), list(SECOND_WAVE_SYMBOLS))
+        with self.assertRaises(AmmError):  # exact set, no extras
+            net.deploy_second_wave({"mMXRF11": Fraction(1, 8),
+                                    "mNVDA": Fraction(1)})
+
+    def test_waves_report_rollout_state(self):
+        net = AmmTestnet()
+        self.assertEqual(net.waves()["next_wave"], "launch")
+        net = make_testnet()
+        waves = net.waves()
+        self.assertTrue(waves["launch"]["live"])
+        self.assertFalse(waves["expansion"]["live"])
+        self.assertEqual(waves["next_wave"], "expansion")
+        net = make_first_six()
+        net.deploy_second_wave({"mMXRF11": Fraction(1, 8)})
+        waves = net.waves()
+        self.assertEqual(waves["next_wave"], "second_wave")
+        net.add_liquidity("mMXRF11", "lp", 1_000_000, 125_000)
+        waves = net.waves()
+        self.assertTrue(waves["second_wave"]["live"])
+        self.assertIsNone(waves["next_wave"])
+        self.assertEqual(waves["off_wave"], [])
+        net.deploy("mNVDA", Fraction(1))  # generic, off-wave
+        self.assertEqual(net.waves()["off_wave"], ["mNVDA"])
+        self.assertIsNone(net.waves()["next_wave"])
 
 
 if __name__ == "__main__":

@@ -3462,14 +3462,38 @@
   module: no rollup/token contracts/public testnet/bug bounty
   (external-actor items, post-v1.0 under the owner's rule), no
   MEV model, oracle prices are caller inputs. 15 new Python
-  tests. Next attackable: first six assets emulated live
-  (below), or fee tiers / tick grid if the design comparison
-  needs them.
+  tests. Next attackable was first six assets emulated live
+  (done below), or fee tiers / tick grid if the design
+  comparison needs them.
+- Emulated first-six rollout DONE 2026-12-16 (Mirror loop):
+  wave-gated expansion in `prototype/amm_testnet.py` --
+  `deploy_expansion_pools` adds mVALE3/mMSFT/mQQQ atomically
+  (exact set, constructed before registering, bad price
+  deploys none) only once every launch pool is deployed
+  *and seeded*, so "first six live" means depth exists and
+  expanding over an empty venue is refused; a halted launch
+  pool still counts as live (depth and withdrawal exist).
+  `deploy_second_wave` adds mMXRF11, the FII and
+  corporate-action proof, only once all six are seeded.
+  `waves()` reports each wave's deployed/seeded/live state
+  and the next wave owed; a pool deployed off-wave via the
+  generic `deploy` is named `off_wave` and counts toward
+  no wave. Cross routing, halt isolation, the insurance
+  sweep and depeg measurement cover the expansion pools
+  unchanged -- an unseeded expansion pool fails the Phase 2
+  success criterion exactly like a launch pool. Honest
+  limits unchanged: emulation, no rollup/contracts/public
+  testnet/bug bounty (external actors, post-v1.0), no MEV.
+  7 new Python tests. Next attackable: listing proposal
+  flow emulated (bond, 7-day challenge, oracle-diversity
+  review), or fee tiers / tick grid.
 - First AMM pools live on a public testnet with a bug bounty
   (external actors; post-v1.0 limit under the owner's rule,
   the emulated deployment above is the v1.0 form).
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,
-  mMSFT, mQQQ); mMXRF11 second, as the FII and corporate-action proof.
+  mMSFT, mQQQ); mMXRF11 second, as the FII and corporate-action
+  proof (external-actor form; the emulated wave-gated rollout
+  above is the v1.0 form).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review.
 - Success criterion: 3 months of testnet operation with no

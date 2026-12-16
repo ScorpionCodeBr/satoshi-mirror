@@ -42,15 +42,36 @@ cannot express:
   catch. Ticks must not run backwards, and a skipped tick
   breaks a stretch (unobserved time proves nothing).
 
+- **Wave-gated expansion to the first six.** The roadmap's
+  next Phase 2 step is the first six assets live (mSPY,
+  mAAPL, mPETR4, mVALE3, mMSFT, mQQQ), with mMXRF11 second
+  as the FII and corporate-action proof. ``deploy_expansion_
+  pools`` adds mVALE3/mMSFT/mQQQ atomically, but only once
+  every launch pool is deployed *and seeded* -- "live"
+  means depth exists, so expanding over an empty venue is
+  refused; ``deploy_second_wave`` adds mMXRF11 only once
+  all six are seeded. A halted pool still counts as seeded
+  (its depth and withdrawal path exist; the breaker is a
+  feed event, not an absence). ``waves()`` reports each
+  wave's deployed/seeded counts and the next wave owed, so
+  the venue's rollout state is one auditable answer instead
+  of a pool list the reader must interpret. Cross routing,
+  halt isolation, the insurance sweep and depeg measurement
+  cover every deployed pool unchanged -- an expansion pool
+  left unseeded or unobserved fails the success criterion
+  exactly like a launch pool would.
+
 Honest limits -- emulation, not deployment: no rollup, no
 token contracts, no public testnet, no bug bounty (all
 post-v1.0 / external-actor items under the owner's rule), no
 MEV/ordering model, oracle prices are caller inputs, amounts
-are throwaway minor units, never real funds. The three launch
-symbols are the roadmap's; deploying a fourth pool is allowed
-by the registry (the listing flow that would gate it on
-testnet is a later Phase 2 slice), so the registry enforces
-uniqueness, not the launch list.
+are throwaway minor units, never real funds. The wave
+symbols are the roadmap's; the generic ``deploy`` still
+allows an arbitrary pool (the listing flow that would gate
+it on testnet is a later Phase 2 slice), so wave gating
+binds the named rollout path, not the registry's uniqueness
+rule -- a pool deployed off-wave shows in ``waves()`` as
+``off_wave`` rather than silently counting toward a wave.
 """
 
 import copy
@@ -60,6 +81,12 @@ from fractions import Fraction
 from amm import AmmError, AmmPool
 
 LAUNCH_SYMBOLS = ("mSPY", "mAAPL", "mPETR4")
+EXPANSION_SYMBOLS = ("mVALE3", "mMSFT", "mQQQ")
+FIRST_SIX_SYMBOLS = LAUNCH_SYMBOLS + EXPANSION_SYMBOLS
+SECOND_WAVE_SYMBOLS = ("mMXRF11",)
+WAVES = (("launch", LAUNCH_SYMBOLS),
+         ("expansion", EXPANSION_SYMBOLS),
+         ("second_wave", SECOND_WAVE_SYMBOLS))
 DEPEG_LIMIT_BPS = 100  # 1%, the Phase 2 success criterion
 
 
@@ -119,6 +146,91 @@ class AmmTestnet:
             self.pools[symbol] = pool
             self._observations[symbol] = []
         return dict(built)
+
+    def _deploy_wave(self, wave, symbols, requires_seeded,
+                     oracle_prices, concentration):
+        """Deploy one named wave atomically behind its gate.
+
+        The gate is the previous waves being live: every
+        symbol in ``requires_seeded`` deployed and seeded
+        (halted counts -- depth exists). The wave's own set
+        is exact, all or none, constructed before any pool
+        is registered so a bad price deploys nothing.
+        """
+        unseeded = [s for s in requires_seeded
+                    if s not in self.pools
+                    or self.pools[s].total_shares == 0]
+        if unseeded:
+            raise AmmError(
+                f"{wave} wave is gated on the previous pools "
+                f"being live (deployed and seeded); not live: "
+                f"{unseeded}")
+        missing = [s for s in symbols if s not in oracle_prices]
+        extra = [s for s in oracle_prices if s not in symbols]
+        if missing or extra:
+            raise AmmError(
+                f"{wave} set is exactly {symbols}; "
+                f"missing={missing} extra={extra}")
+        for symbol in symbols:
+            if symbol in self.pools:
+                raise AmmError(f"pool {symbol} already deployed")
+        built = {s: AmmPool(s, oracle_prices[s],
+                            concentration=concentration)
+                 for s in symbols}
+        for symbol, pool in built.items():
+            self.pools[symbol] = pool
+            self._observations[symbol] = []
+        return dict(built)
+
+    def deploy_expansion_pools(self, oracle_prices,
+                               concentration=10):
+        """First six live: add mVALE3/mMSFT/mQQQ atomically.
+
+        Gated on all three launch pools being seeded; the
+        expansion set is exact (all three or none).
+        """
+        return self._deploy_wave(
+            "expansion", EXPANSION_SYMBOLS, LAUNCH_SYMBOLS,
+            oracle_prices, concentration)
+
+    def deploy_second_wave(self, oracle_prices, concentration=10):
+        """mMXRF11 second, as the FII/corporate-action proof.
+
+        Gated on all six first assets being seeded.
+        """
+        return self._deploy_wave(
+            "second_wave", SECOND_WAVE_SYMBOLS, FIRST_SIX_SYMBOLS,
+            oracle_prices, concentration)
+
+    def waves(self):
+        """Rollout state per wave plus the next wave owed.
+
+        A wave is ``live`` when every symbol is deployed and
+        seeded. ``next_wave`` is the first wave not yet live
+        (``None`` once all are). Pools deployed off-wave via
+        the generic ``deploy`` are named in ``off_wave`` and
+        count toward no wave.
+        """
+        report = {}
+        next_wave = None
+        for name, symbols in WAVES:
+            deployed = [s for s in symbols if s in self.pools]
+            seeded = [s for s in deployed
+                      if self.pools[s].total_shares > 0]
+            live = len(seeded) == len(symbols)
+            report[name] = {
+                "symbols": list(symbols),
+                "deployed": deployed,
+                "seeded": seeded,
+                "live": live,
+            }
+            if not live and next_wave is None:
+                next_wave = name
+        wave_symbols = {s for _, symbols in WAVES for s in symbols}
+        report["off_wave"] = sorted(
+            s for s in self.pools if s not in wave_symbols)
+        report["next_wave"] = next_wave
+        return report
 
     def pool(self, symbol):
         try:
@@ -295,6 +407,7 @@ class AmmTestnet:
                                   if pool.total_shares else None),
             }
         return {"pools": pools,
+                "waves": self.waves(),
                 "halted": sorted(s for s, p in self.pools.items()
                                  if p.halted)}
 
