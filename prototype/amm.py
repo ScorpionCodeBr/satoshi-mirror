@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Emulated oracle-centred AMM pool (mASSET/qBTC).
+
+Phase 2 slice (ROADMAP.md "First AMM pools: mSPY/qBTC,
+mAAPL/qBTC, mPETR4/qBTC"): the fast path of WHITEPAPER.md
+section 7.2, emulated in exact integer/Fraction arithmetic --
+no floats anywhere near money.
+
+Model: concentrated liquidity as virtual reserves. Real
+reserves are ``x`` (mASSET minor units) and ``y`` (qBTC minor
+units); the curve trades against ``(x + a) * (y + b) = k``
+where the virtual offsets ``a``/``b`` amplify depth by the
+pool's concentration multiplier at the centre and are not
+owned by anyone -- they can never be withdrawn, and a swap
+that would pay out the last real unit is refused (the range
+is exhausted, however much virtual depth remains). The
+marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
+
+- The pool is centred on the oracle price: the first deposit
+  must match the oracle ratio (within 1%), and ``recentre``
+  re-solves the offsets for a moved oracle while preserving
+  real reserves and ``k`` exactly. Recentring is not magic:
+  if the oracle has moved beyond what non-negative offsets
+  can express (a factor of roughly multiplier**2 from the
+  centre), it refuses -- the pool must first be arbitraged
+  back into range or wound down by its LPs. Whether
+  auto-recentring (the documented design) beats LP-chosen
+  ranges is recorded in ROADMAP.md as an open design
+  question this emulation now makes measurable.
+- Swap fee is 0.05% (5 bps) of the input, rounded up so a
+  swap never trades for free. 80% of the fee stays in the
+  reserves for LPs; 20% is skimmed to an insurance
+  accumulator in the input token (WHITEPAPER.md section 9.1;
+  integer rounding of the split favours LPs by <5 minor
+  units). Output is floored: rounding always favours the
+  pool, and ``k`` never decreases across a swap.
+- Depeg guard: a swap whose post-trade price would sit more
+  than ``max_deviation_bps`` (default 100 = the 1% Phase 2
+  success criterion) from the oracle *and* further from it
+  than before the trade is refused. A corrective arbitrage
+  trade that moves the price back toward the oracle is
+  always allowed, however far out the pool starts -- the
+  guard must never trap the peg it protects.
+- Circuit breaker (WHITEPAPER.md section 5.3): an oracle
+  move over 10% without corroboration halts trading and
+  keeps the last good oracle; LP withdrawal is never halted
+  (the exit asymmetry: holders can always leave). A
+  corroborated move updates the oracle and recentres.
+- Router (ARCHITECTURE.md): ``quote_router`` compares the
+  AMM quote against the mint/redeem backstop (0.10% fee at
+  the oracle price) and names the better path with both
+  quotes shown; it never silently picks the worse one. This
+  is the arbitrage bound that makes the peg real: a pool
+  quoting worse than mint/redeem simply loses the flow.
+
+Honest limits -- emulation, not deployment: one pool, one
+range, all LPs share it pro-rata (no per-LP ranges, ticks or
+fee tiers); no rollup, no token contracts, no MEV/ordering
+model, no timestamps (the 5-minute TWAP and the 5-minute
+circuit-breaker window are caller inputs, not clocks here);
+insurance collection has no authorisation model; throwaway
+amounts only, never real funds.
+"""
+
+import re
+from dataclasses import dataclass
+from fractions import Fraction
+from math import isqrt
+
+SWAP_FEE_BPS = 5            # 0.05%, WHITEPAPER.md section 9.1
+MINT_REDEEM_FEE_BPS = 10    # 0.10% backstop fee
+INSURANCE_SHARE_BPS = 2_000  # 20% of the swap fee
+BPS = 10_000
+CIRCUIT_BREAKER_BPS = 1_000  # >10% uncorroborated oracle move halts
+DEFAULT_MAX_DEVIATION_BPS = 100  # 1% depeg success criterion
+_SYMBOL = re.compile(r"^m[A-Z0-9]{2,12}$")
+
+
+class AmmError(Exception):
+    """Refused pool operation; state is unchanged."""
+
+
+def _require_int(value, label, minimum=1):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AmmError(f"{label} must be an integer, got {value!r}")
+    if value < minimum:
+        raise AmmError(f"{label} must be >= {minimum}, got {value}")
+    return value
+
+
+def _require_price(value, label="oracle price"):
+    if isinstance(value, bool) or not isinstance(value, (int, Fraction)):
+        raise AmmError(
+            f"{label} must be an int or Fraction (no floats near "
+            f"money), got {value!r}")
+    price = Fraction(value)
+    if price <= 0:
+        raise AmmError(f"{label} must be positive, got {value}")
+    return price
+
+
+def _deviation_bps(price, oracle):
+    """Signed deviation of price from oracle, in bps (Fraction)."""
+    return (price - oracle) * BPS / oracle
+
+
+@dataclass(frozen=True)
+class Quote:
+    direction: str            # "q_to_m" or "m_to_q"
+    amount_in: int
+    fee: int
+    insurance_fee: int
+    lp_fee: int
+    amount_out: int
+    price_before: Fraction    # qBTC per mASSET, marginal
+    price_after: Fraction
+    deviation_after_bps: Fraction
+
+
+@dataclass(frozen=True)
+class RouterQuote:
+    path: str                 # "amm" or "mint" / "redeem"
+    amount_out: int
+    amm_quote: Quote
+    backstop_out: int
+
+
+class AmmPool:
+    """One mASSET/qBTC pool. Amounts are integer minor units."""
+
+    def __init__(self, symbol, oracle_price, concentration=10):
+        if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
+            raise AmmError(f"bad asset symbol {symbol!r}")
+        _require_int(concentration, "concentration")
+        if concentration > 1_000:
+            raise AmmError("concentration above 1000 is not emulated")
+        self.symbol = symbol
+        self.oracle_price = _require_price(oracle_price)
+        self.concentration = concentration
+        self.reserve_m = 0
+        self.reserve_q = 0
+        self._offset_m = Fraction(0)
+        self._offset_q = Fraction(0)
+        self.total_shares = 0
+        self.shares = {}
+        self.insurance_m = 0
+        self.insurance_q = 0
+        self.halted = False
+        self.halt_reason = None
+
+    # -- views -------------------------------------------------------
+
+    @property
+    def _virtual_m(self):
+        return self.reserve_m + self._offset_m
+
+    @property
+    def _virtual_q(self):
+        return self.reserve_q + self._offset_q
+
+    @property
+    def k(self):
+        return self._virtual_m * self._virtual_q
+
+    def spot_price(self):
+        if self.total_shares == 0:
+            raise AmmError("empty pool has no price")
+        return self._virtual_q / self._virtual_m
+
+    def deviation_bps(self):
+        return _deviation_bps(self.spot_price(), self.oracle_price)
+
+    # -- liquidity ---------------------------------------------------
+
+    def add_liquidity(self, provider, amount_m, amount_q):
+        if self.halted:
+            raise AmmError(f"pool halted: {self.halt_reason}")
+        if not isinstance(provider, str) or not provider:
+            raise AmmError("provider must be a non-empty string")
+        _require_int(amount_m, "amount_m")
+        _require_int(amount_q, "amount_q")
+        if self.total_shares == 0:
+            ratio = Fraction(amount_q, amount_m)
+            if abs(_deviation_bps(ratio, self.oracle_price)) > 100:
+                raise AmmError(
+                    "first deposit must match the oracle ratio "
+                    "within 1% -- the pool is centred on the oracle, "
+                    "not on the first LP's opinion")
+            minted = isqrt(amount_m * amount_q)
+            if minted == 0:
+                raise AmmError("first deposit too small to mint a share")
+            self._offset_m = Fraction(amount_m * (self.concentration - 1))
+            self._offset_q = Fraction(amount_q * (self.concentration - 1))
+        else:
+            minted = min(
+                amount_m * self.total_shares // self.reserve_m,
+                amount_q * self.total_shares // self.reserve_q)
+            if minted == 0:
+                raise AmmError("deposit too small to mint a share")
+            # Refuse imbalanced deposits instead of silently
+            # donating the excess side to existing LPs.
+            fair_m = Fraction(minted * self.reserve_m, self.total_shares)
+            fair_q = Fraction(minted * self.reserve_q, self.total_shares)
+            if (amount_m > fair_m * Fraction(101, 100)
+                    or amount_q > fair_q * Fraction(101, 100)):
+                raise AmmError(
+                    "imbalanced deposit: amounts must match the "
+                    "pool ratio within 1%")
+            scale = Fraction(self.total_shares + minted, self.total_shares)
+            self._offset_m *= scale
+            self._offset_q *= scale
+        self.reserve_m += amount_m
+        self.reserve_q += amount_q
+        self.total_shares += minted
+        self.shares[provider] = self.shares.get(provider, 0) + minted
+        return minted
+
+    def remove_liquidity(self, provider, shares):
+        # Never halted: exit is always open (section 5.3 asymmetry).
+        _require_int(shares, "shares")
+        held = self.shares.get(provider, 0)
+        if shares > held:
+            raise AmmError(f"{provider} holds {held} shares, not {shares}")
+        if shares == self.total_shares:
+            out_m, out_q = self.reserve_m, self.reserve_q
+            self._offset_m = Fraction(0)
+            self._offset_q = Fraction(0)
+        else:
+            out_m = shares * self.reserve_m // self.total_shares
+            out_q = shares * self.reserve_q // self.total_shares
+            scale = Fraction(self.total_shares - shares, self.total_shares)
+            self._offset_m *= scale
+            self._offset_q *= scale
+        self.reserve_m -= out_m
+        self.reserve_q -= out_q
+        self.total_shares -= shares
+        self.shares[provider] = held - shares
+        if self.shares[provider] == 0:
+            del self.shares[provider]
+        return out_m, out_q
+
+    def collect_insurance(self):
+        """Hand the skimmed 20% fees to the insurance fund.
+
+        No authorisation model in the emulation: the caller is
+        trusted to be the fund. LP withdrawal never touches this.
+        """
+        collected = (self.insurance_m, self.insurance_q)
+        self.insurance_m = 0
+        self.insurance_q = 0
+        return collected
+
+    # -- oracle / circuit breaker ------------------------------------
+
+    def update_oracle(self, new_price, corroborated=False):
+        """Accept a TWAP update, or trip the circuit breaker.
+
+        A move over 10% without corroboration halts trading and
+        keeps the last good oracle (returns False). Otherwise
+        the oracle updates and the pool recentres (returns True);
+        if the move is beyond the recentring range the oracle
+        still updates -- the truth is the truth -- and the pool
+        stays off-centre until arbitraged, with the deviation
+        guard refusing trades that push it further out.
+        """
+        new_price = _require_price(new_price, "new oracle price")
+        move_bps = abs(_deviation_bps(new_price, self.oracle_price))
+        if move_bps > CIRCUIT_BREAKER_BPS and not corroborated:
+            self.halted = True
+            self.halt_reason = (
+                f"oracle move of {float(move_bps):.0f} bps without "
+                "corroboration (WHITEPAPER.md section 5.3)")
+            return False
+        self.oracle_price = new_price
+        self.halted = False
+        self.halt_reason = None
+        if self.total_shares:
+            try:
+                self.recentre()
+            except AmmError:
+                pass  # off-centre is a state, not a failure to hide
+        return True
+
+    def recentre(self):
+        """Re-solve virtual offsets for the current oracle price.
+
+        Preserves real reserves and k. Refuses when the oracle
+        is beyond the range non-negative offsets can express.
+        """
+        if self.total_shares == 0:
+            raise AmmError("empty pool cannot recentre")
+        k = self.k
+        # virtual_m = sqrt(k / p), virtual_q = sqrt(k * p), in
+        # scaled integers so the result stays exact-rational.
+        scale = 10 ** 12
+        ratio = k / self.oracle_price
+        virtual_m = Fraction(
+            isqrt(ratio.numerator * scale * scale // ratio.denominator),
+            scale)
+        if virtual_m == 0:
+            raise AmmError("oracle price beyond recentring range")
+        virtual_q = k / virtual_m
+        offset_m = virtual_m - self.reserve_m
+        offset_q = virtual_q - self.reserve_q
+        if offset_m < 0 or offset_q < 0:
+            raise AmmError(
+                "oracle beyond recentring range: arbitrate the "
+                "pool back into range or wind it down")
+        self._offset_m = offset_m
+        self._offset_q = offset_q
+
+    # -- swaps ---------------------------------------------------------
+
+    def quote(self, direction, amount_in):
+        if direction not in ("q_to_m", "m_to_q"):
+            raise AmmError(f"bad direction {direction!r}")
+        _require_int(amount_in, "amount_in")
+        if self.total_shares == 0:
+            raise AmmError("empty pool cannot quote")
+        fee = -(-amount_in * SWAP_FEE_BPS // BPS)  # ceil: never free
+        insurance_fee = fee * INSURANCE_SHARE_BPS // BPS
+        lp_fee = fee - insurance_fee
+        net_in = amount_in - fee
+        if net_in <= 0:
+            raise AmmError("amount is all fee (dust)")
+        price_before = self.spot_price()
+        if direction == "q_to_m":
+            new_virtual_q = self._virtual_q + net_in
+            out_exact = self._virtual_m - self.k / new_virtual_q
+            reserve_out = self.reserve_m
+        else:
+            new_virtual_m = self._virtual_m + net_in
+            out_exact = self._virtual_q - self.k / new_virtual_m
+            reserve_out = self.reserve_q
+        amount_out = out_exact.numerator // out_exact.denominator
+        if amount_out <= 0:
+            raise AmmError("amount too small to buy one minor unit (dust)")
+        if amount_out >= reserve_out:
+            raise AmmError(
+                "range exhausted: swap would drain the real reserve")
+        # Post-trade marginal price, LP fee included in reserves.
+        if direction == "q_to_m":
+            price_after = ((self._virtual_q + amount_in - insurance_fee)
+                           / (self._virtual_m - amount_out))
+        else:
+            price_after = ((self._virtual_q - amount_out)
+                           / (self._virtual_m + amount_in - insurance_fee))
+        return Quote(
+            direction=direction, amount_in=amount_in, fee=fee,
+            insurance_fee=insurance_fee, lp_fee=lp_fee,
+            amount_out=amount_out, price_before=price_before,
+            price_after=price_after,
+            deviation_after_bps=_deviation_bps(
+                price_after, self.oracle_price))
+
+    def swap(self, direction, amount_in, min_out=1,
+             max_deviation_bps=DEFAULT_MAX_DEVIATION_BPS):
+        if self.halted:
+            raise AmmError(f"pool halted: {self.halt_reason}")
+        _require_int(min_out, "min_out")
+        _require_int(max_deviation_bps, "max_deviation_bps", minimum=0)
+        quote = self.quote(direction, amount_in)
+        if quote.amount_out < min_out:
+            raise AmmError(
+                f"slippage: {quote.amount_out} out is below "
+                f"min_out {min_out}")
+        before = abs(self.deviation_bps())
+        after = abs(quote.deviation_after_bps)
+        if after > max_deviation_bps and after > before:
+            raise AmmError(
+                f"depeg guard: post-trade deviation "
+                f"{float(after):.1f} bps exceeds "
+                f"{max_deviation_bps} bps and worsens the peg; "
+                "use the mint/redeem backstop or a smaller size")
+        if direction == "q_to_m":
+            self.reserve_q += amount_in - quote.insurance_fee
+            self.reserve_m -= quote.amount_out
+            self.insurance_q += quote.insurance_fee
+        else:
+            self.reserve_m += amount_in - quote.insurance_fee
+            self.reserve_q -= quote.amount_out
+            self.insurance_m += quote.insurance_fee
+        return quote
+
+
+def backstop_out(direction, amount_in, oracle_price):
+    """Mint/redeem output at the oracle price, 0.10% fee."""
+    price = _require_price(oracle_price)
+    _require_int(amount_in, "amount_in")
+    net = Fraction(amount_in * (BPS - MINT_REDEEM_FEE_BPS), BPS)
+    out = net / price if direction == "q_to_m" else net * price
+    return out.numerator // out.denominator
+
+
+def quote_router(pool, direction, amount_in):
+    """Best of AMM vs mint/redeem backstop, both quotes shown.
+
+    Never silently picks the worse path (ARCHITECTURE.md); a
+    halted or exhausted pool routes to the backstop, which is
+    the point of having one.
+    """
+    backstop = backstop_out(direction, amount_in, pool.oracle_price)
+    try:
+        amm = pool.quote(direction, amount_in)
+    except AmmError:
+        amm = None
+    if amm is not None and not pool.halted and amm.amount_out >= backstop:
+        return RouterQuote("amm", amm.amount_out, amm, backstop)
+    path = "mint" if direction == "q_to_m" else "redeem"
+    return RouterQuote(path, backstop, amm, backstop)

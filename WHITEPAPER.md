@@ -609,6 +609,19 @@ US$ 9,995.00 = 37.0185 mAAPL. A US$ 2,000.00 swap costs US$ 1.00 and
 nets US$ 1,999.00. The fee is the same percentage at US$ 50 as at
 US$ 5 million — the market is not priced for size.
 
+Emulated 2026-12-16 (`prototype/amm.py`, exact integer/Fraction
+arithmetic): concentrated liquidity as virtual reserves centred on
+the oracle, the 80/20 LP/insurance fee split, a 1% depeg guard that
+refuses trades pushing the price further from the oracle while
+always allowing corrective arbitrage, the §5.3 circuit breaker
+halting trading (never LP withdrawal) on an uncorroborated >10%
+oracle move, and a router that quotes the pool against the
+mint/redeem backstop and names the better path. Recentring for a
+moved oracle preserves real reserves and the invariant, and refuses
+beyond roughly multiplier² from the centre — auto-recentring has a
+range, and whether it beats LP-chosen ranges is an open design
+question the emulation now makes measurable.
+
 ### 7.3 Short: the inverse mint
 
 A short is an inverse mint, not a borrowed asset. To short US$ 10,000

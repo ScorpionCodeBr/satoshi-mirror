@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Tests for prototype/amm.py (emulated mASSET/qBTC pool)."""
+
+import os
+import sys
+import unittest
+from fractions import Fraction
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+from amm import (  # noqa: E402
+    AmmError, AmmPool, backstop_out, quote_router,
+)
+
+# mSPY centred at 2 qBTC-minor per mSPY-minor for round numbers.
+PRICE = Fraction(2)
+
+
+def make_pool(concentration=10, amount_m=1_000_000):
+    pool = AmmPool("mSPY", PRICE, concentration=concentration)
+    pool.add_liquidity("lp1", amount_m, amount_m * 2)
+    return pool
+
+
+class TestCreationAndLiquidity(unittest.TestCase):
+    def test_first_deposit_must_match_oracle_ratio(self):
+        pool = AmmPool("mSPY", PRICE)
+        with self.assertRaises(AmmError):
+            pool.add_liquidity("lp", 1_000_000, 1_000_000)  # 1.0, not 2.0
+        self.assertEqual(pool.total_shares, 0)
+
+    def test_bad_symbol_and_float_price_refused(self):
+        with self.assertRaises(AmmError):
+            AmmPool("SPY", PRICE)
+        with self.assertRaises(AmmError):
+            AmmPool("mSPY", 2.0)  # no floats near money
+
+    def test_spot_price_is_oracle_at_centre(self):
+        pool = make_pool()
+        self.assertEqual(pool.spot_price(), PRICE)
+        self.assertEqual(pool.deviation_bps(), 0)
+
+    def test_second_lp_pro_rata_and_imbalance_refused(self):
+        pool = make_pool()
+        shares = pool.add_liquidity("lp2", 500_000, 1_000_000)
+        self.assertAlmostEqual(shares * 2, pool.shares["lp1"], delta=2)
+        with self.assertRaises(AmmError):
+            pool.add_liquidity("lp3", 500_000, 2_000_000)
+
+    def test_remove_pro_rata_and_last_lp_drains(self):
+        pool = make_pool()
+        pool.add_liquidity("lp2", 500_000, 1_000_000)
+        out_m, out_q = pool.remove_liquidity("lp2", pool.shares["lp2"])
+        self.assertAlmostEqual(out_m, 500_000, delta=2)
+        self.assertAlmostEqual(out_q, 1_000_000, delta=2)
+        out_m, out_q = pool.remove_liquidity("lp1", pool.shares["lp1"])
+        self.assertAlmostEqual(out_m, 1_000_000, delta=2)
+        self.assertAlmostEqual(out_q, 2_000_000, delta=2)
+        self.assertEqual(pool.total_shares, 0)
+        with self.assertRaises(AmmError):
+            pool.spot_price()
+
+    def test_cannot_remove_more_than_held(self):
+        pool = make_pool()
+        with self.assertRaises(AmmError):
+            pool.remove_liquidity("lp1", pool.shares["lp1"] + 1)
+        with self.assertRaises(AmmError):
+            pool.remove_liquidity("nobody", 1)
+
+
+class TestSwaps(unittest.TestCase):
+    def test_fee_split_80_20(self):
+        # WHITEPAPER worked shape: 10,000 in, 0.05% fee = 5,
+        # of which 20% (1) to insurance, 80% (4) to LPs.
+        pool = make_pool()
+        quote = pool.quote("q_to_m", 1_000_000)
+        self.assertEqual(quote.fee, 500)
+        self.assertEqual(quote.insurance_fee, 100)
+        self.assertEqual(quote.lp_fee, 400)
+
+    def test_swap_moves_price_and_k_never_decreases(self):
+        pool = make_pool()
+        k_before = pool.k
+        quote = pool.swap("q_to_m", 50_000)
+        self.assertGreater(quote.amount_out, 0)
+        self.assertGreater(pool.spot_price(), PRICE)
+        self.assertGreaterEqual(pool.k, k_before)
+        self.assertEqual(pool.insurance_q, quote.insurance_fee)
+
+    def test_concentration_reduces_price_impact(self):
+        thin = make_pool(concentration=1)
+        deep = make_pool(concentration=10)
+        self.assertGreater(
+            deep.quote("q_to_m", 100_000).amount_out,
+            thin.quote("q_to_m", 100_000).amount_out)
+
+    def test_min_out_refusal_leaves_state_unchanged(self):
+        pool = make_pool()
+        before = (pool.reserve_m, pool.reserve_q, pool.insurance_q)
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 100_000, min_out=10 ** 9)
+        self.assertEqual(
+            (pool.reserve_m, pool.reserve_q, pool.insurance_q), before)
+
+    def test_dust_and_range_exhaustion_refused(self):
+        pool = make_pool()
+        with self.assertRaises(AmmError):
+            pool.quote("q_to_m", 1)
+        with self.assertRaises(AmmError):
+            pool.quote("q_to_m", 10 ** 12)  # would drain real reserve
+
+    def test_round_trip_costs_about_two_fees(self):
+        pool = make_pool()
+        bought = pool.swap("q_to_m", 100_000,
+                           max_deviation_bps=10_000).amount_out
+        back = pool.swap("m_to_q", bought,
+                         max_deviation_bps=10_000).amount_out
+        # Two 0.05% fees on 100,000 is ~100; impact adds a little.
+        self.assertLess(back, 100_000)
+        self.assertGreater(back, 99_800)
+
+    def test_lp_fees_accrue_to_shares_not_insurance(self):
+        pool = make_pool()
+        for _ in range(10):
+            pool.swap("q_to_m", 50_000, max_deviation_bps=10_000)
+            pool.swap("m_to_q", 25_000, max_deviation_bps=10_000)
+        insurance_m, insurance_q = pool.collect_insurance()
+        self.assertGreater(insurance_m + insurance_q, 0)
+        self.assertEqual(pool.collect_insurance(), (0, 0))
+        out_m, out_q = pool.remove_liquidity("lp1", pool.shares["lp1"])
+        # LP withdraws more total value (at oracle) than deposited:
+        # the 80% fee share stayed in the reserves.
+        self.assertGreater(out_m * 2 + out_q, 1_000_000 * 2 + 2_000_000)
+
+
+class TestDepegGuardAndBreaker(unittest.TestCase):
+    def test_guard_blocks_worsening_beyond_one_percent(self):
+        pool = make_pool(concentration=1)
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 200_000)  # pushes price far off oracle
+        # Same trade with an explicit wider limit goes through.
+        pool.swap("q_to_m", 200_000, max_deviation_bps=10_000)
+        self.assertGreater(abs(pool.deviation_bps()), 100)
+
+    def test_guard_allows_corrective_arbitrage(self):
+        pool = make_pool(concentration=1)
+        pool.swap("q_to_m", 200_000, max_deviation_bps=10_000)
+        self.assertGreater(pool.deviation_bps(), 100)
+        # Selling m back moves price toward the oracle: allowed
+        # even though the pool is still >1% out afterwards.
+        pool.swap("m_to_q", 10_000)
+
+    def test_uncorroborated_jump_halts_but_exit_stays_open(self):
+        pool = make_pool()
+        accepted = pool.update_oracle(Fraction(23, 10))  # +15%
+        self.assertFalse(accepted)
+        self.assertTrue(pool.halted)
+        self.assertEqual(pool.oracle_price, PRICE)  # last good kept
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 10_000)
+        with self.assertRaises(AmmError):
+            pool.add_liquidity("lp2", 1_000, 2_000)
+        out = pool.remove_liquidity("lp1", pool.shares["lp1"] // 2)
+        self.assertGreater(out[0], 0)
+
+    def test_corroborated_move_recentres(self):
+        pool = make_pool()
+        reserves = (pool.reserve_m, pool.reserve_q)
+        accepted = pool.update_oracle(Fraction(23, 10), corroborated=True)
+        self.assertTrue(accepted)
+        self.assertFalse(pool.halted)
+        self.assertEqual((pool.reserve_m, pool.reserve_q), reserves)
+        self.assertLess(abs(pool.deviation_bps()), 1)
+
+    def test_recentring_beyond_range_refuses(self):
+        pool = make_pool(concentration=2)
+        # Oracle x100: offsets cannot express it; oracle still
+        # updates (truth is truth), pool stays off-centre.
+        accepted = pool.update_oracle(Fraction(200), corroborated=True)
+        self.assertTrue(accepted)
+        self.assertGreater(abs(pool.deviation_bps()), 1_000)
+        with self.assertRaises(AmmError):
+            pool.recentre()
+
+
+class TestRouter(unittest.TestCase):
+    def test_backstop_math(self):
+        # Mint: 100,000 q at price 2, 0.10% fee -> 49,950 m.
+        self.assertEqual(backstop_out("q_to_m", 100_000, PRICE), 49_950)
+        # Redeem: 50,000 m at price 2, 0.10% fee -> 99,900 q.
+        self.assertEqual(backstop_out("m_to_q", 50_000, PRICE), 99_900)
+
+    def test_router_picks_amm_when_deep(self):
+        pool = make_pool()
+        routed = quote_router(pool, "q_to_m", 10_000)
+        self.assertEqual(routed.path, "amm")  # 5 bps beats 10 bps
+        self.assertGreaterEqual(routed.amount_out, routed.backstop_out)
+
+    def test_router_picks_backstop_when_pool_thin(self):
+        pool = make_pool(concentration=1, amount_m=10_000)
+        routed = quote_router(pool, "q_to_m", 100_000)
+        self.assertEqual(routed.path, "mint")
+        self.assertEqual(routed.amount_out, routed.backstop_out)
+
+    def test_router_picks_backstop_when_halted(self):
+        pool = make_pool()
+        pool.update_oracle(Fraction(23, 10))  # trips breaker
+        routed = quote_router(pool, "m_to_q", 10_000)
+        self.assertEqual(routed.path, "redeem")
+
+
+if __name__ == "__main__":
+    unittest.main()

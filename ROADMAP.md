@@ -3296,10 +3296,39 @@
   stall) or fork views (detectable only when participants
   gossip and compare snapshots; no canonical-fork rule),
   roster trust operational, throwaway keys. 13 new Python
-  tests. Next attackable: first AMM pools emulated
-  (mSPY/qBTC) or DKG transcripts on the same board.
-- First AMM pools: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC. Public
-  testnet, bug bounty.
+  tests. Next attackable was first AMM pools emulated
+  (mSPY/qBTC), done below.
+- Emulated AMM pool DONE 2026-12-16 (Mirror loop):
+  `prototype/amm.py` is the section 7.2 fast path in exact
+  integer/Fraction arithmetic (no floats near money) --
+  concentrated liquidity as virtual reserves
+  `(x + a)(y + b) = k`, centred on the oracle (first deposit
+  must match the oracle ratio within 1%), 0.05% swap fee
+  rounded up, split 80% to LPs (stays in reserves) / 20% to
+  an insurance accumulator, output floored so `k` never
+  decreases. Recentring re-solves the offsets for a moved
+  oracle preserving real reserves and `k`, and refuses beyond
+  the range non-negative offsets can express (about
+  multiplier**2 from the centre) -- auto-recentring is not
+  magic, and whether it beats LP-chosen ranges is now a
+  measurable open design question, not an assumption. A
+  depeg guard refuses swaps that push the price more than
+  1% from the oracle and further out, while always allowing
+  corrective arbitrage back toward it; the section 5.3
+  circuit breaker halts trading on an uncorroborated >10%
+  oracle move, keeps the last good oracle, and never halts
+  LP withdrawal. The router quotes AMM vs the mint/redeem
+  backstop (0.10% at the oracle) and names the better path
+  with both quotes shown -- a thin, depegged or halted pool
+  loses flow to the backstop, which is the arbitrage bound
+  that makes the peg real. Honest limits in the module: one
+  pool, one shared range (no per-LP ranges/ticks/fee tiers),
+  no rollup/token contracts/MEV model, TWAP windows are
+  caller inputs not clocks, insurance collection has no
+  authorisation model. 22 new Python tests. Next attackable:
+  DKG transcripts on the bulletin board, or per-LP ranges.
+- First AMM pools live: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC.
+  Public testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,
   mMSFT, mQQQ); mMXRF11 second, as the FII and corporate-action proof.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
