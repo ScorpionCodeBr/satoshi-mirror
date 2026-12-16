@@ -705,7 +705,17 @@ was booked. Honest limits: no order book or market maker for
 unmatched interest, no decided opening/closing fee, caller
 prices, logical hours — and the launch gate stands: no
 perpetuals before spot has 6 clean months, whatever the
-emulation shows.
+emulation shows. Run long 2026-12-16
+(`prototype/perp_run.py`): 2,160 logical hours, one matched
+pair per wave symbol at the class cap, US$ 100,000 a side,
+sub-funds seeded at the 5% target, scheduled BTC crashes
+(−20%/−25%) and two manipulated +3% mark prints — 1,883
+funding settlements (US$ 380,094 gross, net longs-pay
+−US$ 1,325), only the two manipulated prints clamped, 17
+liquidations of passive owners, each replaced next hour,
+no insurance draw. A property of the seeded model, not
+evidence about real prices; replacement entrants always
+arriving with full margin is its named optimism.
 
 - **Forwards and options** (Phase 4–5): DLC-based forwards for
   hedging a known future exposure (an exporter, a fund rebalance),

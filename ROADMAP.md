@@ -3758,6 +3758,43 @@
   wiring perps into a long funding/liquidation run, or the
   Phase 2 success-criterion run extended with derivatives
   books.
+- Perps wired into a long funding/liquidation run DONE
+  2026-12-16 (Mirror loop): `prototype/perp_run.py` runs one
+  matched long/short pair per wave symbol at the decided
+  class cap (2x A/B, 1x C), US$ 100,000 a side, per-class
+  sub-funds seeded at the 5% target, for 2,160 logical
+  hours: seeded BTC/asset walks, scheduled BTC crashes
+  (-20% h1000, -25% h1700, partial recoveries), hourly
+  variation-margin settlement, funding every 8 hours at a
+  seeded mark premium with two scheduled manipulated +3%
+  mark prints, hourly keeper liquidation, passive owners
+  (no top-ups) and a liquidated side replaced next hour by
+  a new entrant at full margin, counted -- the book cannot
+  look calm by emptying. Default run: 1,883 funding
+  settlements, US$ 380,094 gross funding (net longs-pay
+  -US$ 1,325), only the two manipulated prints hit the
+  proposed +/-1% clamp, 17 liquidations and 17 reopenings,
+  14 positions open at the end, no insurance draw, sub-funds
+  untouched, conservation exact. Fault injections prove the
+  other legs: a -30% BTC gap liquidates all 14 sides with
+  no draw (margins stay positive), an mSPY +150% bucket
+  gaps the short through zero, exhausts the class A
+  sub-fund and haircuts the winning long, other classes
+  untouched. Two premise findings fixed on the way: flooring
+  bps moves on cheap assets biased prices down to a few
+  cents until a 1-cent mark tick alone breached the funding
+  clamp (round half up now), and unquantised BTC cent prices
+  compounded exact-Fraction margin denominators without
+  bound (BTC quantised to a US$ 10 grid, as phase2_run
+  quantises oracle prices). Honest limits: seeded paths are
+  not market data, same-hour liquidation (no keeper
+  latency/gas), replacement entrants always arrive (a real
+  post-crash book may stay one-sided), clamp proposed not
+  decided, no decided perp fee so sub-funds only deplete,
+  launch gate unchanged. 6 new Python tests (915 total).
+  Next attackable: the Phase 2 success-criterion run
+  extended with derivatives books, or forwards/options
+  settled inside a long run at 7/30/90-day expiries.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
