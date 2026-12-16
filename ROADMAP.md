@@ -3494,8 +3494,39 @@
   mMSFT, mQQQ); mMXRF11 second, as the FII and corporate-action
   proof (external-actor form; the emulated wave-gated rollout
   above is the v1.0 form).
+- Emulated listing proposal flow DONE 2026-12-16 (Mirror loop):
+  `prototype/listing.py` -- permissionless proposal gated on a
+  public ticker/ISIN, at least 2 genuinely independent public
+  price sources (two front-ends for one upstream feed count as
+  one), public corporate-action data, 90-day average daily
+  volume above the market threshold (US$ 1M/day equities/ETFs,
+  R$ 500k/day B3) and no insider-only pricing. Class-tiered
+  bond escrow per DECISIONS.md section 7: crowdfundable,
+  exact-cent pro-rata refunds (50% on listing, 50% after 90
+  clean days), slash 100% fraud / 25% spam-incomplete / 0%
+  good-faith. Seven-day challenge window, challenger bond 10%
+  of the listing bond (returned if upheld, paid to the proposer
+  if it fails, so griefing is not free); oracle-diversity
+  review after the window and before any listing, annual
+  re-check anchored to the review day. Listed life: 30
+  consecutive below-threshold days or loss of the second
+  independent source opens a delisting review -- minting
+  freezes, redemption never does -- and locks the second bond
+  half pending adjudication. One live proposal per symbol;
+  rejected symbols may be re-proposed with a fresh bond.
+  Honest limits: emulation with logical day ticks; the verdicts
+  (fraud/spam/good faith, challenge upheld) are inputs from an
+  adjudication layer that is not built -- who adjudicates
+  remains an open governance question, recorded not assumed;
+  source independence is checked over declared upstream feeds,
+  so a lying declaration is the fraud case for challenge, not
+  something this check catches; no real bond, no chain.
+  15 new Python tests. Next attackable: fee tiers / tick grid
+  for the AMM ranges, or the Phase 2 success-criterion
+  measurement over a longer emulated run.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
-  oracle-diversity review.
+  oracle-diversity review (external-actor form; the emulated
+  flow above is the v1.0 form).
 - Success criterion: 3 months of testnet operation with no
   insurance-fund draw and no depeg >1% for >1 hour on any asset.
 

@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Emulated Phase 2 listing proposal flow (WHITEPAPER.md section 6.1,
+DECISIONS.md section 7, ASSET_REGISTRY.md sections 3-4).
+
+Permissionless proposal, not permissionless listing: anyone may
+propose an asset, but no asset lists itself. A proposal must show a
+public ticker/ISIN, at least two genuinely independent public price
+sources (not two front-ends for the same feed -- ORACLE_SPEC.md
+section 2), public corporate-action data, 90-day average daily volume
+above the market threshold, and no insider-only pricing. The proposer
+posts the class-tiered listing bond (crowdfundable, refunded pro-rata:
+50% on listing, 50% after 90 clean days; slashed 100% on fraud, 25%
+on spam/incomplete, 0% on a good-faith proposal that does not list).
+A 7-day challenge period follows -- a challenger posts 10% of the
+listing bond, returned if the challenge succeeds and paid to the
+proposer if it fails, so griefing is not free -- then an
+oracle-diversity review confirms the sources are independent before
+the asset lists. A listed asset whose volume stays below threshold
+for 30 consecutive days, or that loses its second independent source,
+enters delisting review: minting freezes, redemption never does.
+
+Emulation only, logical day ticks supplied by the caller, integer
+cents throughout. Honest limits: this module enforces bond accounting
+and sequencing given a verdict; it does not decide truth. Whether a
+proposal is fraud, spam, or good faith, and whether a challenge is
+upheld, are inputs from an adjudication layer that is not built --
+who adjudicates is an open governance question (ADVERSARIAL_REVIEW
+2026-12-09), recorded here rather than silently assumed. Source
+independence is checked over declared upstream feed identities; a
+proposer who lies about an upstream feed is exactly the fraud case,
+caught by challenge/adjudication, not by this check. No bond here is
+real money; nothing touches a chain.
+"""
+
+import decisions
+
+CHALLENGE_DAYS = 7
+CLEAN_DAYS_FOR_SECOND_HALF = 90
+DELISTING_VOLUME_DAYS = 30
+DIVERSITY_RECHECK_DAYS = 365
+
+# 90-day average daily volume thresholds (WHITEPAPER.md section 6.1),
+# in cents of the market's own currency: US$ 1,000,000/day for
+# equities/ETFs, R$ 500,000/day for B3 stocks and FIIs.
+VOLUME_THRESHOLD_CENTS = {"equity_etf": 1_000_000_00, "b3": 500_000_00}
+
+OUTCOMES = ("listed", "fraud", "spam_or_incomplete", "good_faith_no_list")
+
+
+class ListingError(ValueError):
+    pass
+
+
+def _allocate(total_cents, weights):
+    """Split total_cents pro-rata by weights, conserving every cent.
+
+    Largest-remainder allocation, ties broken by payee name so the
+    split is deterministic and reproducible by any observer.
+    """
+    if total_cents < 0 or not weights or any(w <= 0 for w in weights.values()):
+        raise ListingError("allocation needs a non-negative total and "
+                           "positive weights")
+    total_weight = sum(weights.values())
+    shares = {name: total_cents * w // total_weight
+              for name, w in weights.items()}
+    remainder = total_cents - sum(shares.values())
+    by_fraction = sorted(
+        weights,
+        key=lambda n: (-(total_cents * weights[n] % total_weight), n))
+    for name in by_fraction[:remainder]:
+        shares[name] += 1
+    return shares
+
+
+def _check_sources(sources):
+    """Validate declared price sources; return the independent count.
+
+    Each source is a dict with name, upstream_feed (the feed it
+    republishes, itself if first-party) and public (bool). Two
+    front-ends for one feed are one source, however many names they
+    wear.
+    """
+    if not sources:
+        raise ListingError("a proposal needs price sources")
+    names = set()
+    upstreams = set()
+    for source in sources:
+        name = source.get("name")
+        upstream = source.get("upstream_feed")
+        if not name or not upstream:
+            raise ListingError("each source needs a name and an "
+                               "upstream_feed identity")
+        if name in names:
+            raise ListingError(f"duplicate source name: {name!r}")
+        if not source.get("public"):
+            raise ListingError(f"source {name!r} is not public; "
+                               "insider-only pricing cannot be mirrored")
+        names.add(name)
+        upstreams.add(upstream)
+    return len(upstreams)
+
+
+class Proposal:
+    """One listing proposal and its bond escrow, in logical days."""
+
+    def __init__(self, symbol, ticker_or_isin, market, asset_class,
+                 sources, corporate_action_source, avg_daily_volume_cents,
+                 settlement_fix, bond_contributors, day,
+                 insider_only_pricing=False, conflicts=()):
+        if not symbol or not symbol.startswith("m") or len(symbol) < 2:
+            raise ListingError(f"symbol must look like m<TICKER>: {symbol!r}")
+        if not ticker_or_isin:
+            raise ListingError("a public ticker / ISIN is required")
+        if market not in VOLUME_THRESHOLD_CENTS:
+            raise ListingError(f"unknown market: {market!r}")
+        if asset_class not in decisions.CLASSES:
+            raise ListingError(f"unknown asset class: {asset_class!r}")
+        if insider_only_pricing:
+            raise ListingError("insider-only pricing cannot be mirrored")
+        if not corporate_action_source:
+            raise ListingError("public corporate-action data is required "
+                               "(splits and ex-dates, WHITEPAPER 6.1)")
+        if not settlement_fix:
+            raise ListingError("a settlement fix is required")
+        if avg_daily_volume_cents < VOLUME_THRESHOLD_CENTS[market]:
+            raise ListingError(
+                "90-day average daily volume below the "
+                f"{market} threshold")
+        self.independent_sources = _check_sources(sources)
+        if self.independent_sources < 2:
+            raise ListingError(
+                "at least 2 independent public price sources are "
+                "required; two front-ends for the same feed are one")
+        bond = decisions.LISTING_BOND_CENTS[asset_class]
+        if not bond_contributors or any(
+                v <= 0 for v in bond_contributors.values()):
+            raise ListingError("bond contributors must post positive amounts")
+        if sum(bond_contributors.values()) != bond:
+            raise ListingError(
+                f"listing bond for class {asset_class} is {bond} cents; "
+                f"contributors posted {sum(bond_contributors.values())}")
+        self.symbol = symbol
+        self.ticker_or_isin = ticker_or_isin
+        self.market = market
+        self.asset_class = asset_class
+        self.sources = [dict(s) for s in sources]
+        self.corporate_action_source = corporate_action_source
+        self.avg_daily_volume_cents = avg_daily_volume_cents
+        self.settlement_fix = settlement_fix
+        self.bond_contributors = dict(bond_contributors)
+        self.bond_cents = bond
+        self.conflicts = tuple(conflicts)
+        self.proposed_day = day
+        self._last_day = day
+        self.challenges = {}          # challenger -> bond cents
+        self.diversity_review = None  # {"day":..., "independent": int}
+        self.outcome = None
+        self.resolved_day = None
+        self.payouts = {}             # payee -> cents paid out
+        self.slashed_cents = 0        # to treasury
+        self.locked_cents = bond      # proposer bond still in escrow
+        self.second_half_released = False
+        self.delisting_review_day = None
+        self._below_threshold_streak = 0
+
+    # -- sequencing -------------------------------------------------
+    def _tick(self, day):
+        if day < self._last_day:
+            raise ListingError("logical days do not run backwards")
+        self._last_day = day
+
+    @property
+    def challenge_closes_day(self):
+        return self.proposed_day + CHALLENGE_DAYS
+
+    def challenge(self, challenger, bond_cents, day):
+        """Contest the proposal inside the 7-day window, bond posted."""
+        self._tick(day)
+        if self.outcome is not None:
+            raise ListingError("proposal already resolved")
+        if day >= self.challenge_closes_day:
+            raise ListingError("the 7-day challenge period has closed")
+        if not challenger or challenger in self.challenges:
+            raise ListingError("each challenger challenges once")
+        required = decisions.challenge_bond_cents(self.asset_class)
+        if bond_cents != required:
+            raise ListingError(
+                f"challenge bond is 10% of the listing bond: "
+                f"{required} cents")
+        self.challenges[challenger] = bond_cents
+
+    def oracle_diversity_review(self, day):
+        """Confirm source independence after the challenge period.
+
+        Recomputed from the declared sources, never taken on the
+        proposer's word; the verdict is recorded with its day so the
+        annual re-check (ORACLE_SPEC.md section 2) has an anchor.
+        """
+        self._tick(day)
+        if self.outcome is not None:
+            raise ListingError("proposal already resolved")
+        if day < self.challenge_closes_day:
+            raise ListingError(
+                "diversity review follows the 7-day challenge period")
+        independent = _check_sources(self.sources)
+        if independent < 2:
+            raise ListingError("sources are not genuinely independent")
+        self.diversity_review = {"day": day, "independent": independent}
+        return dict(self.diversity_review)
+
+    # -- resolution -------------------------------------------------
+    def _pay(self, payee, cents):
+        if cents:
+            self.payouts[payee] = self.payouts.get(payee, 0) + cents
+
+    def _pay_contributors(self, total_cents):
+        for name, cents in _allocate(total_cents,
+                                     self.bond_contributors).items():
+            self._pay(name, cents)
+
+    def resolve(self, day, outcome, challenge_upheld=None):
+        """Settle the escrow under an adjudicated outcome.
+
+        `challenge_upheld` is required whenever a challenge exists and
+        must cohere with the outcome: a listing means the challenge
+        failed; a fraud/spam finding means it succeeded. A good-faith
+        no-list may go either way -- the challenge may have shown an
+        honest shortfall, or failed while the proposal still did not
+        list for another reason.
+        """
+        self._tick(day)
+        if self.outcome is not None:
+            raise ListingError("proposal already resolved")
+        if outcome not in OUTCOMES:
+            raise ListingError(f"unknown outcome: {outcome!r}")
+        if day < self.challenge_closes_day:
+            raise ListingError(
+                "no resolution inside the 7-day challenge period")
+        if self.challenges:
+            if challenge_upheld is None:
+                raise ListingError(
+                    "a challenged proposal resolves with an explicit "
+                    "challenge verdict")
+            if outcome == "listed" and challenge_upheld:
+                raise ListingError(
+                    "an upheld challenge cannot end in a listing")
+            if outcome in ("fraud", "spam_or_incomplete") \
+                    and not challenge_upheld:
+                raise ListingError(
+                    "a fraud/spam finding means the challenge succeeded")
+        elif challenge_upheld is not None:
+            raise ListingError("no challenge exists to uphold or reject")
+        if outcome == "listed" and self.diversity_review is None:
+            raise ListingError(
+                "no asset lists without its oracle-diversity review")
+
+        challenge_bonds = sum(self.challenges.values())
+        if outcome == "listed":
+            first_half = self.bond_cents // 2
+            self._pay_contributors(first_half)
+            self.locked_cents = self.bond_cents - first_half
+            # Failed challenges pay the proposer: griefing is not free.
+            if challenge_bonds:
+                self._pay_contributors(challenge_bonds)
+        else:
+            slash = decisions.listing_slash_cents(self.asset_class, outcome)
+            self.slashed_cents = slash
+            self._pay_contributors(self.bond_cents - slash)
+            self.locked_cents = 0
+            if challenge_bonds:
+                if challenge_upheld:
+                    for challenger, cents in self.challenges.items():
+                        self._pay(challenger, cents)
+                else:
+                    self._pay_contributors(challenge_bonds)
+        self.outcome = outcome
+        self.resolved_day = day
+        return self.state()
+
+    def release_second_half(self, day):
+        """Refund the locked half after 90 clean days listed.
+
+        Clean means no delisting review was triggered in the window.
+        If one was, the half stays locked pending adjudication --
+        this module does not invent a cure policy the design has not
+        adopted.
+        """
+        self._tick(day)
+        if self.outcome != "listed" or self.second_half_released:
+            raise ListingError("no locked second half to release")
+        if day < self.resolved_day + CLEAN_DAYS_FOR_SECOND_HALF:
+            raise ListingError("90 clean days have not elapsed")
+        if self.delisting_review_day is not None:
+            raise ListingError(
+                "a delisting review was triggered; the second half "
+                "stays locked pending adjudication")
+        self._pay_contributors(self.locked_cents)
+        self.locked_cents = 0
+        self.second_half_released = True
+        return self.state()
+
+    # -- listed life ------------------------------------------------
+    def record_daily_volume(self, day, volume_cents):
+        """Feed one day's volume; 30 straight below threshold opens
+        a delisting review (ASSET_REGISTRY.md section 4)."""
+        self._tick(day)
+        if self.outcome != "listed":
+            raise ListingError("only a listed asset records volume")
+        if volume_cents < 0:
+            raise ListingError("volume cannot be negative")
+        if volume_cents < VOLUME_THRESHOLD_CENTS[self.market]:
+            self._below_threshold_streak += 1
+        else:
+            self._below_threshold_streak = 0
+        if self._below_threshold_streak >= DELISTING_VOLUME_DAYS \
+                and self.delisting_review_day is None:
+            self.delisting_review_day = day
+        return self.state()
+
+    def record_source_loss(self, day, sources):
+        """Re-declare the live sources; dropping below two independent
+        ones opens a delisting review the same day."""
+        self._tick(day)
+        if self.outcome != "listed":
+            raise ListingError("only a listed asset records source loss")
+        self.independent_sources = _check_sources(sources)
+        self.sources = [dict(s) for s in sources]
+        if self.independent_sources < 2 \
+                and self.delisting_review_day is None:
+            self.delisting_review_day = day
+        return self.state()
+
+    def diversity_recheck_due_day(self):
+        if self.diversity_review is None:
+            return None
+        return self.diversity_review["day"] + DIVERSITY_RECHECK_DAYS
+
+    def state(self):
+        listed = self.outcome == "listed"
+        in_review = self.delisting_review_day is not None
+        return {
+            "symbol": self.symbol,
+            "asset_class": self.asset_class,
+            "outcome": self.outcome,
+            "challenge_closes_day": self.challenge_closes_day,
+            "challenges": dict(self.challenges),
+            "diversity_review": (dict(self.diversity_review)
+                                 if self.diversity_review else None),
+            "diversity_recheck_due_day": self.diversity_recheck_due_day(),
+            "payouts": dict(self.payouts),
+            "slashed_cents": self.slashed_cents,
+            "locked_cents": self.locked_cents,
+            "delisting_review_day": self.delisting_review_day,
+            # Delisting freezes minting, never redemption.
+            "minting_open": listed and not in_review,
+            "redemption_open": listed,
+        }
+
+
+class ListingRegistry:
+    """All proposals, one live proposal or listing per symbol.
+
+    A rejected symbol may be proposed again with a fresh bond; a
+    symbol under challenge or already listed may not be proposed
+    twice, so two escrows never compete for one name.
+    """
+
+    def __init__(self):
+        self._live = {}       # symbol -> Proposal (proposed or listed)
+        self._history = []    # resolved rejections, in order
+
+    def propose(self, **kwargs):
+        symbol = kwargs.get("symbol")
+        if symbol in self._live:
+            raise ListingError(
+                f"{symbol} already has a live proposal or listing")
+        proposal = Proposal(**kwargs)
+        self._live[symbol] = proposal
+        return proposal
+
+    def resolve(self, symbol, day, outcome, challenge_upheld=None):
+        proposal = self._live.get(symbol)
+        if proposal is None:
+            raise ListingError(f"no live proposal for {symbol!r}")
+        state = proposal.resolve(day, outcome, challenge_upheld)
+        if outcome != "listed":
+            del self._live[symbol]
+            self._history.append(proposal)
+        return state
+
+    def get(self, symbol):
+        return self._live.get(symbol)
+
+    def listed(self):
+        return sorted(s for s, p in self._live.items()
+                      if p.outcome == "listed")
+
+    def history(self):
+        return [{"symbol": p.symbol, "outcome": p.outcome,
+                 "resolved_day": p.resolved_day} for p in self._history]
