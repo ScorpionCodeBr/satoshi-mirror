@@ -3793,8 +3793,33 @@
   decided, no decided perp fee so sub-funds only deplete,
   launch gate unchanged. 6 new Python tests (915 total).
   Next attackable: the Phase 2 success-criterion run
-  extended with derivatives books, or forwards/options
-  settled inside a long run at 7/30/90-day expiries.
+  extended with derivatives books.
+- Forwards/options settled inside a long rolling run DONE
+  2026-12-16 (Mirror loop): `prototype/derivative_run.py`
+  runs 90 logical days over the seven wave symbols at
+  US$ 100,000 a contract -- forwards at every tenor
+  (7/30/90 days) plus 30-day European calls and puts,
+  each settled at expiry and immediately rolled at the
+  then-current price (cap twice inception price and a 2%
+  premium are agreed-term emulation inputs, not decided
+  parameters). Seeded walks with BTC -20% (day 42) and
+  -25% (day 71): 154 settlements (112 forwards, 21 calls,
+  21 puts), 126 rolls, no cap bound, no collateral poster
+  wiped, conservation exact, premiums US$ 84,000. The
+  BTC-float converse is numeric: settled pots worth
+  US$ 26.6M at inception paid out about US$ 25.1M of USD
+  value at settlement-day BTC prices, yet every pot split
+  in full -- no shortfall for any fund to cover. Fault
+  injections: an asset +150% gap binds the cap three
+  times and wipes exactly the shorts/writers' own
+  collateral; a -99.9% crash and a BTC -60% crash settle
+  with conservation intact. Honest limits: seeded paths
+  are not market data, rolls always find a counterparty,
+  cap/premium are agreed terms, no DLC/CET construction,
+  no decided fee, Phase 4-5 launch gates unchanged.
+  7 new Python tests (922 total). Next attackable: the
+  Phase 2 success-criterion run extended with derivatives
+  books.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

@@ -119,7 +119,8 @@ full collateral -- the DLC payout-curve bound). Put writer posts
 units x strike; call writer units x (cap - strike); buyer pays
 the agreed premium up front. The locked qBTC pot splits in the
 exact USD payout fractions at expiry, so no BTC path creates a
-shortfall. Emulated in `prototype/derivatives.py`; see
+shortfall. Emulated in `prototype/derivatives.py`, run as a
+90-day rolling book in `prototype/derivative_run.py`; see
 WHITEPAPER.md §8.
 
 ## Data flow — buying mPETR4 (AMM path)

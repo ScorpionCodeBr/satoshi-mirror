@@ -744,7 +744,17 @@ arriving with full margin is its named optimism.
   contract's life, as in any BTC-collateralized contract. Honest
   limits: no DLC construction/CET signing, caller-supplied fix
   (the §5 oracle set would produce it), no premium model, no
-  secondary market, no decided fee.
+  secondary market, no decided fee. Run long 2026-12-16
+  (`prototype/derivative_run.py`): 90 logical days, forwards at
+  every tenor plus 30-day calls/puts per wave symbol at
+  US$ 100,000 a contract, settled and rolled at each expiry,
+  BTC −20%/−25% scheduled — 154 settlements, 126 rolls, no cap
+  bound, no collateral poster wiped, conservation exact; settled
+  pots worth US$ 26.6M at inception paid about US$ 25.1M of USD
+  value at settlement-day BTC prices, every pot still splitting
+  in full. A property of the seeded model, not evidence about
+  real prices; rolls always finding a counterparty is its named
+  optimism.
 
 ## 9. Fees and the cost proof
 
