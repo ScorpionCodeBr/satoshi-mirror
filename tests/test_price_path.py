@@ -425,22 +425,34 @@ class TestFactorModel(unittest.TestCase):
                             Fraction(1, 1000), symbol)
 
     def test_volatility_clusters_after_scheduled_crash(self):
-        # Exact two-step regime: x2 for 24h after each
+        # Exact three-step regime: x2 for 24h after each
         # scheduled crash (-20% BTC at 1000, -10% equity at
         # 1300, -25% BTC at 1700), x3/2 for the next 24h,
-        # x1 elsewhere -- the crash hour itself and the
-        # +12%/+6%/+15% recoveries open no cluster (the
-        # equity recovery at 1350 lands after its crash's
-        # cluster has ended at 1348).
+        # x5/4 for a third 24h (the excess halving at each
+        # step), x1 elsewhere -- the crash hour itself and
+        # the +12%/+6%/+15% recoveries open no cluster (the
+        # equity recovery at 1350, age 50, now lands inside
+        # its crash's third window, so the scale there is
+        # x5/4: the vol scale has no scheduled-hour
+        # exemption and applies to that hour's ordinary
+        # component, while its propagation stays unscaled).
         for hour, expected in ((999, 1), (1000, 1), (1001, 2),
                                (1024, 2), (1025, Fraction(3, 2)),
-                               (1048, Fraction(3, 2)), (1049, 1),
+                               (1048, Fraction(3, 2)),
+                               (1049, Fraction(5, 4)),
+                               (1072, Fraction(5, 4)), (1073, 1),
                                (1100, 1), (1101, 1), (1299, 1),
                                (1300, 1), (1301, 2), (1324, 2),
                                (1325, Fraction(3, 2)),
-                               (1348, Fraction(3, 2)), (1349, 1),
-                               (1350, 1), (1351, 1), (1701, 2),
-                               (1725, Fraction(3, 2)), (1749, 1),
+                               (1348, Fraction(3, 2)),
+                               (1349, Fraction(5, 4)),
+                               (1350, Fraction(5, 4)),
+                               (1351, Fraction(5, 4)),
+                               (1372, Fraction(5, 4)), (1373, 1),
+                               (1701, 2),
+                               (1725, Fraction(3, 2)),
+                               (1749, Fraction(5, 4)),
+                               (1772, Fraction(5, 4)), (1773, 1),
                                (1801, 1)):
             self.assertEqual(_vol_multiplier(hour),
                              Fraction(expected), hour)
@@ -454,7 +466,7 @@ class TestFactorModel(unittest.TestCase):
                                     path.btc_at(h)) - 1)
                        for h in range(first, last)) / (last - first)
         self.assertGreater(mean_abs_bps(1001, 1025),
-                           mean_abs_bps(1049, 1097))
+                           mean_abs_bps(1073, 1100))
         # Scheduled moves are never scaled: BTC still lands
         # exactly on -20% at hour 1000 with factors off, and
         # propagation that hour is the unscaled, crash-
@@ -470,34 +482,44 @@ class TestFactorModel(unittest.TestCase):
     def test_cluster_loading_amplification_schedule(self):
         # Ordinary hours inside a post-crash cluster amplify
         # the crashed factor's loading x3/2 for 24h, then
-        # x5/4 for 24h -- the same windows as the volatility
-        # cluster, the excess over calm halving at the
-        # second step -- after each scheduled crash (BTC
-        # 1000/1700 crypto, equity 1300), and the other
-        # factor receives a direction-dependent fraction of
-        # the crashed factor's excess as cross-factor
-        # spillover: an equity crash spills 2/3 into crypto
-        # (x4/3 first window, x7/6 second), a crypto crash
-        # 1/3 into equity (x7/6, then x13/12) -- assumed
-        # fractions averaging to 1/2, same in both windows.
+        # x5/4 for 24h, then x9/8 for a third 24h -- the
+        # same windows as the volatility cluster, the
+        # excess over calm halving at each step -- after
+        # each scheduled crash (BTC 1000/1700 crypto,
+        # equity 1300), and the other factor receives a
+        # direction-dependent fraction of the crashed
+        # factor's excess as cross-factor spillover: an
+        # equity crash spills 2/3 into crypto (x4/3 first
+        # window, x7/6 second, x13/12 third), a crypto
+        # crash 1/3 into equity (x7/6, then x13/12, then
+        # x25/24) -- assumed fractions averaging to 1/2,
+        # same in all three windows. Hour 1350 below is the
+        # raw schedule value inside the equity cluster's
+        # third window; generation passes scheduled_shock
+        # there (the +600 recovery), which returns (1, 1)
+        # -- pinned in the precedence check below.
         # Crash hours, recovery hours and calm hours amplify
         # nothing. Expected pairs are (crypto, equity)
         # multipliers, hand-computed literals.
-        one, first, second = Fraction(1), Fraction(3, 2), \
-            Fraction(5, 4)
+        one, first, second, third = Fraction(1), \
+            Fraction(3, 2), Fraction(5, 4), Fraction(9, 8)
         # Equity spillover inside a BTC (crypto) cluster:
-        btc_spill_first, btc_spill_second = Fraction(7, 6), \
-            Fraction(13, 12)
+        btc_spill_first, btc_spill_second, \
+            btc_spill_third = Fraction(7, 6), \
+            Fraction(13, 12), Fraction(25, 24)
         # Crypto spillover inside an equity cluster:
-        eq_spill_first, eq_spill_second = Fraction(4, 3), \
-            Fraction(7, 6)
+        eq_spill_first, eq_spill_second, \
+            eq_spill_third = Fraction(4, 3), \
+            Fraction(7, 6), Fraction(13, 12)
         for hour, expected in ((999, (one, one)),
                                (1000, (one, one)),
                                (1001, (first, btc_spill_first)),
                                (1024, (first, btc_spill_first)),
                                (1025, (second, btc_spill_second)),
                                (1048, (second, btc_spill_second)),
-                               (1049, (one, one)),
+                               (1049, (third, btc_spill_third)),
+                               (1072, (third, btc_spill_third)),
+                               (1073, (one, one)),
                                (1100, (one, one)),
                                (1101, (one, one)),
                                (1299, (one, one)),
@@ -506,12 +528,16 @@ class TestFactorModel(unittest.TestCase):
                                (1324, (eq_spill_first, first)),
                                (1325, (eq_spill_second, second)),
                                (1348, (eq_spill_second, second)),
-                               (1349, (one, one)),
-                               (1350, (one, one)),
-                               (1351, (one, one)),
+                               (1349, (eq_spill_third, third)),
+                               (1350, (eq_spill_third, third)),
+                               (1351, (eq_spill_third, third)),
+                               (1372, (eq_spill_third, third)),
+                               (1373, (one, one)),
                                (1701, (first, btc_spill_first)),
                                (1725, (second, btc_spill_second)),
-                               (1749, (one, one)),
+                               (1749, (third, btc_spill_third)),
+                               (1772, (third, btc_spill_third)),
+                               (1773, (one, one)),
                                (1800, (one, one)),
                                (1801, (one, one))):
             self.assertEqual(_cluster_loading_multipliers(hour),
@@ -522,7 +548,7 @@ class TestFactorModel(unittest.TestCase):
         # stacks on the crash hour's existing x2 propagation
         # rule (pinned in the propagation tests) and
         # recoveries stay calm.
-        for hour in (1001, 1025, 1301):
+        for hour in (1001, 1025, 1049, 1301, 1350):
             self.assertEqual(
                 _cluster_loading_multipliers(
                     hour, scheduled_shock=True),
@@ -616,7 +642,16 @@ class TestFactorModel(unittest.TestCase):
                                (130, (eq_spill_first, first)),
                                (145, (second, second)),
                                (149, (eq_spill_second, second)),
-                               (169, (one, one)),
+                               # Hour 169: both clusters in
+                               # their third window (ages 69
+                               # and 49, direct x9/8 each), so
+                               # each factor keeps its own
+                               # x9/8 over the spillover (x13/12
+                               # into crypto, x25/24 into
+                               # equity).
+                               (169, (Fraction(9, 8),
+                                      Fraction(9, 8))),
+                               (193, (one, one)),
                                (201, (one, one))):
             self.assertEqual(
                 _cluster_loading_multipliers(
@@ -822,7 +857,8 @@ class TestFactorModel(unittest.TestCase):
         # hand-computed literals: the assumed fractions
         # are 2/3 equity-to-crypto and 1/3
         # crypto-to-equity (averaging to the previous
-        # symmetric 1/2), the same in both windows, so an
+        # symmetric 1/2), the same in all three windows,
+        # so an
         # equity cluster's crypto spillover multiplier
         # exceeds a BTC cluster's equity spillover
         # multiplier in each window.
@@ -860,6 +896,125 @@ class TestFactorModel(unittest.TestCase):
         self.assertEqual(_ordinary_composed_bps(
             60, 0, 20, 0, 0, Fraction(1),
             _cluster_loading_multipliers(1301)), 16)
+
+    def test_cluster_third_window_decay_schedule(self):
+        # Third 24h decay window (ages 49-72), continuing
+        # the geometric excess-halving: vol scale x5/4
+        # (excess 1 -> 1/2 -> 1/4), crashed-factor direct
+        # loading x9/8 (excess 1/2 -> 1/4 -> 1/8), the
+        # spillover fractions unchanged -- so a BTC cluster
+        # runs (crypto x9/8, equity x25/24) and an equity
+        # cluster (crypto x13/12, equity x9/8) in the third
+        # window, and calm returns only at age 73. Every
+        # expected value below is a hand-computed literal.
+        # Boundary ages 48/49/72/73, BTC crash at 1000:
+        for hour, vol, pair in (
+                (1048, Fraction(3, 2),
+                 (Fraction(5, 4), Fraction(13, 12))),
+                (1049, Fraction(5, 4),
+                 (Fraction(9, 8), Fraction(25, 24))),
+                (1072, Fraction(5, 4),
+                 (Fraction(9, 8), Fraction(25, 24))),
+                (1073, Fraction(1),
+                 (Fraction(1), Fraction(1)))):
+            self.assertEqual(_vol_multiplier(hour), vol, hour)
+            self.assertEqual(_cluster_loading_multipliers(hour),
+                             pair, hour)
+        # Boundary ages 48/49/72/73, equity crash at 1300:
+        for hour, vol, pair in (
+                (1348, Fraction(3, 2),
+                 (Fraction(7, 6), Fraction(5, 4))),
+                (1349, Fraction(5, 4),
+                 (Fraction(13, 12), Fraction(9, 8))),
+                (1372, Fraction(5, 4),
+                 (Fraction(13, 12), Fraction(9, 8))),
+                (1373, Fraction(1),
+                 (Fraction(1), Fraction(1)))):
+            self.assertEqual(_vol_multiplier(hour), vol, hour)
+            self.assertEqual(_cluster_loading_multipliers(hour),
+                             pair, hour)
+        # A scheduled hour inside the third window still
+        # takes no loading amplification: the +600 equity
+        # recovery at 1350 (age 50) is (1, 1) under
+        # scheduled-shock precedence, while the vol scale
+        # keeps its existing rule (no scheduled exemption:
+        # x5/4 on the ordinary component, propagation
+        # itself unscaled).
+        self.assertEqual(
+            _cluster_loading_multipliers(
+                1350, scheduled_shock=True),
+            (Fraction(1), Fraction(1)))
+        self.assertEqual(_vol_multiplier(1350), Fraction(5, 4))
+        # Cap and effective loadings in the third window:
+        # mQQQ's 0.90 equity loading still caps at 1.00
+        # under the equity direct x9/8 (1.0125 uncapped),
+        # mSPY's 0.60 runs to 0.625 under the BTC-cluster
+        # spillover x25/24, and a zero loading stays zero.
+        self.assertEqual(
+            _effective_beta_hundredths(90, Fraction(9, 8)), 100)
+        self.assertEqual(
+            _effective_beta_hundredths(60, Fraction(25, 24)),
+            Fraction(125, 2))
+        self.assertEqual(
+            _effective_beta_hundredths(0, Fraction(9, 8)), 0)
+        # Composed exact, loadings (0.10, 0.60), factors
+        # +20/+20, no idiosyncratic, calm 14 bps. BTC
+        # cluster third window (x9/8, x25/24): loadings
+        # (0.1125, 0.625) give 2.25 + 12.5 = 14.75 -> 15,
+        # vol x5/4 gives 18.75 -> 19. Equity cluster third
+        # window (x13/12, x9/8): loadings (13/120, 0.675)
+        # give 13/6 + 13.5 = 47/3 -> 16, vol x5/4 = 20.
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, _vol_multiplier(1049),
+            _cluster_loading_multipliers(1049)), 19)
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, _vol_multiplier(1349),
+            _cluster_loading_multipliers(1349)), 20)
+
+    def test_cluster_third_window_overlap_max_rule(self):
+        # Overlapping clusters still take the maximum per
+        # factor, never compounding, with a third window in
+        # the mix (stated schedules; the default clusters
+        # never overlap). Literals are hand-computed.
+        # BTC crash at 100 (third window at hour 164, age
+        # 64, direct x9/8) with an equity crash at 140
+        # (first window, age 24, direct x3/2): crypto takes
+        # max(x9/8, x4/3 spillover) = x4/3, equity
+        # max(x3/2, x25/24 spillover) = x3/2.
+        self.assertEqual(
+            _cluster_loading_multipliers(
+                164, btc_moves={100: -2_000},
+                equity_moves={140: -1_000}),
+            (Fraction(4, 3), Fraction(3, 2)))
+        # The mirror overlap: equity crash at 100 (third
+        # window, direct x9/8) with a BTC crash at 140
+        # (first window, direct x3/2): crypto keeps x3/2
+        # over the x13/12 spillover, equity takes
+        # max(x9/8, x7/6 spillover) = x7/6 -- the
+        # first-window spillover beats the third-window
+        # direct step.
+        self.assertEqual(
+            _cluster_loading_multipliers(
+                164, btc_moves={140: -2_000},
+                equity_moves={100: -1_000}),
+            (Fraction(3, 2), Fraction(7, 6)))
+        # Same factor, third window over first window:
+        # BTC crashes at 100 and 140 give crypto x3/2 at
+        # hour 164 (ages 64 and 24), not x9/8 x3/2, and
+        # equity the first-window spillover x7/6.
+        self.assertEqual(
+            _cluster_loading_multipliers(
+                164, btc_moves={100: -2_000, 140: -2_500},
+                equity_moves={}),
+            (Fraction(3, 2), Fraction(7, 6)))
+        # Scheduled-shock precedence beats a third-window
+        # overlap too.
+        self.assertEqual(
+            _cluster_loading_multipliers(
+                164, scheduled_shock=True,
+                btc_moves={100: -2_000},
+                equity_moves={140: -1_000}),
+            (Fraction(1), Fraction(1)))
 
     def test_partial_spillover_schedule_composed_bps(self):
         # The schedule's own hours, composed end to end:

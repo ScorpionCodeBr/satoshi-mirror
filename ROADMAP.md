@@ -4345,6 +4345,79 @@
   ordering; spot/perp sub-fund sharing remains an open
   design question, launch gates unchanged. 1 new Python
   test (961 total).
+- Third post-crash cluster decay window on the shared
+  path DONE 2026-12-16 (Mirror loop): the two-window
+  cluster no longer returns abruptly to calm at hour
+  crash+49. A third 24h window (ages 49-72) continues
+  the same geometric excess-halving on both cluster
+  effects: the volatility scale runs x2, then x3/2,
+  then x5/4 (excess 1 -> 1/2 -> 1/4) and the crashed
+  factor's direct loading multiplier x3/2, then x5/4,
+  then x9/8 (excess 1/2 -> 1/4 -> 1/8), effective
+  |beta| still capped at 1.00. The directionally
+  asymmetric spillover fractions are unchanged (2/3
+  equity-to-crypto, 1/3 crypto-to-equity, averaging to
+  1/2, the same in all three windows), so in a BTC
+  crash's cluster the multipliers run (crypto x3/2,
+  equity x7/6), then (x5/4, x13/12), then (x9/8,
+  x25/24) -- mQQQ crypto 0.20 -> 0.30 -> 0.25 ->
+  0.225 with equity 0.90 capped at 1.00 in the first
+  window on spillover alone (1.05 uncapped), then
+  0.975, then 0.9375, mSPY equity 0.60 -> 0.70 ->
+  0.65 -> 0.625, BTC equity 0.25 -> 7/24 -> 13/48 ->
+  25/96 -- and in an equity crash's cluster (crypto
+  x4/3, equity x3/2), then (x7/6, x5/4), then (x13/12,
+  x9/8) -- mSPY equity 0.60 -> 0.90 -> 0.75 -> 0.675
+  with crypto 0.10 -> 2/15 -> 7/60 -> 13/120, mQQQ
+  crypto 0.20 -> 4/15 -> 7/30 -> 13/60 with equity
+  capped at 1.00 in all three steps (1.35, 1.125 and
+  1.0125 uncapped), mMXRF11 crypto 0.03 -> 0.04 ->
+  0.035 -> 0.0325, zero loading immune, sign
+  preserved. Overlap and precedence are unchanged:
+  overlapping clusters take the maximum per factor and
+  per volatility scale, never compounding (a factor in
+  its third window against the other in its first
+  still takes that maximum, so the first-window
+  spillover can beat the third-window direct step); a
+  scheduled crash or recovery hour takes no cluster
+  loading amplification at all, (1, 1), even inside an
+  earlier cluster, propagation and asset jumps are
+  never cluster-amplified (jumps still land exactly),
+  and draws are still consumed schedule-independently.
+  The volatility scale keeps its existing rule with no
+  scheduled-hour exemption -- it scales the ordinary
+  composed component of every hour inside the cluster
+  -- so the +600 bps equity recovery at hour 1350 (age
+  50) now sits inside the third window: its ordinary
+  component is vol-scaled x5/4 at calm loadings while
+  its propagation stays the calm, unscaled rule.
+  Before cap and rounding, in a single-factor cluster
+  the crashed factor's coefficient against calm is x3,
+  then x15/8, then x45/32; the spillover-only other
+  factor's is x7/3, then x13/8, then x125/96 in a BTC
+  cluster and x8/3, then x7/4, then x65/48 in an
+  equity cluster; the idiosyncratic component's is
+  only the volatility scale (x2, then x3/2, then
+  x5/4). Default composed criterion run still passes,
+  counts unchanged from the two-window path: spot
+  15,117 swaps (3 refused, 3 halts, 8 liquidations,
+  worst deviation about 10.03 bps, no draw), perps
+  1,883 funding settlements (2 clamped, 19
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 154 settled / 7 open; 27 liquidations in
+  total (the same 8/19 split as under the two-window
+  cluster -- a path effect, not a safety proof), final
+  BTC US$ 72,380 in every book (was US$ 72,110), all
+  conservation exact. Honest limits: the three decay
+  steps and the 2/3 and 1/3 spillover fractions are
+  assumed, not estimated and not an estimated
+  regime-switching/GARCH fit; the 1.00 cap binds the
+  high equity loadings in all three steps of an equity
+  cluster and in the first window of a BTC cluster on
+  spillover alone, compressing their ordering;
+  spot/perp sub-fund sharing remains an open design
+  question, launch gates unchanged. 2 new Python tests
+  (963 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

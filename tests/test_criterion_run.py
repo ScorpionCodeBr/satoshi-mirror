@@ -63,15 +63,17 @@ class TestExtendedVerdict(unittest.TestCase):
         # (a crash doubles the effective beta, capped at
         # 1.00; recoveries use the calm beta), and each
         # scheduled crash opens a post-crash cluster
-        # (ordinary moves x2 for 24h, x3/2 for the
-        # next 24h, and ordinary-hour loadings amplified
-        # inside it -- the crashed factor's loading x3/2
-        # then x5/4, capped at 1.00, with directionally
-        # asymmetric partial cross-factor spillover: an
-        # equity crash spills 2/3 of its excess into
-        # crypto (x4/3 then x7/6), a crypto crash 1/3
-        # into equity (x7/6 then x13/12); assumed
-        # fractions averaging to 1/2, same in both
+        # (ordinary moves x2 for 24h, x3/2 for the next
+        # 24h, x5/4 for a third 24h -- the excess halving
+        # at each step -- and ordinary-hour loadings
+        # amplified inside it -- the crashed factor's
+        # loading x3/2, then x5/4, then x9/8, capped at
+        # 1.00, with directionally asymmetric partial
+        # cross-factor spillover: an equity crash spills
+        # 2/3 of its excess into crypto (x4/3, then x7/6,
+        # then x13/12), a crypto crash 1/3 into equity
+        # (x7/6, then x13/12, then x25/24); assumed
+        # fractions averaging to 1/2, same in all three
         # windows), which is why the liquidation counts
         # above match the symmetric half-excess spillover
         # path's and the both-factors-amplify cluster
@@ -98,7 +100,7 @@ class TestExtendedVerdict(unittest.TestCase):
                          [20, 90])
         self.assertEqual(path["loadings_hundredths"]["mMXRF11"],
                          [3, 15])
-        self.assertEqual(path["final_btc_cents"], 7_211_000)
+        self.assertEqual(path["final_btc_cents"], 7_238_000)
         for book in (spot, perp, derivative):
             self.assertEqual(book["final_btc_cents"],
                              path["final_btc_cents"])
