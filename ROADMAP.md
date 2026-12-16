@@ -4550,6 +4550,21 @@
   Honest limits: no emergency fast-close while live, and who
   may declare closure in a live system is undecided governance.
   3 new Python tests (990 total).
+- Spot insurance overflow sweep wired (2026-12-16): the decided
+  7.5%-of-class-supply sweep (DECISIONS.md section 5) existed
+  only as a helper, so the spot engine's sub-fund could hoard
+  fee income unbounded as supply shrank. Now each mint/redeem
+  fee credit in `prototype/mirror_chain.py` sweeps the excess
+  above 7.5% of current class supply (open debt at last known
+  prices, opening mint counted) to the treasury, exact qBTC,
+  conservation intact; churn literals: 76 mint/full-redeem
+  cycles of US$ 10,000 credit US$ 760.00, of which US$ 5.00
+  swept at the 76th mint and US$ 10.00 at the next, leaving the
+  sub-fund at the US$ 750.00 ceiling. Zero class supply sweeps
+  nothing (dormant-book guard as on the perp book); price moves
+  alone never sweep. Honest limit: a permanently dead spot
+  class strands its sub-fund until a spot wind-down/closure
+  rule is decided. 2 new Python tests (992 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

@@ -120,7 +120,16 @@ hardware, a supplier, a regulator, or any external actor.
   `prototype/decisions.py` (`supply_cap_raise_allowed`, with
   `max_supported_cap_cents` as its exact inverse). Overflow above 7.5% of
   class supply sweeps to the treasury split (§1) so the fund does not
-  hoard. If a class sub-fund is exhausted, the residual haircut is
+  hoard. Wired 2026-12-16 in `prototype/mirror_chain.py`: each
+  mint/redeem fee credit sweeps the excess above 7.5% of current
+  class supply (open debt at last known prices, opening mint
+  counted) to the treasury in exact qBTC; zero class supply
+  sweeps nothing, the same dormant-book guard as the perp book
+  (a zero ceiling would strip the cover and 5%-of-new-cap
+  seeding reopening relies on), so a permanently dead spot
+  class still strands its sub-fund until a spot wind-down/
+  closure rule is decided -- named limit, mirroring the perp
+  sequence. Price moves alone never sweep. If a class sub-fund is exhausted, the residual haircut is
   pro-rata among that class's holders only — transparent, pre-stated,
   never printed away. Any draw pauses scaling for that class until a
   public post-mortem. Coverage math is unchanged: at 95% class ratio

@@ -43,6 +43,18 @@ the events themselves, under the decided parameters
   claim out, after which the collateral is releasable in full
   (``redeem`` of 0 against 0 debt, fee on the released value).
   A short is never a borrowed asset: no borrow fee, no recall.
+- Insurance overflow sweep (DECISIONS.md section 5): each fee
+  credit sweeps the class sub-fund's excess above 7.5% of current
+  class supply (open debt at each symbol's last known price) to
+  the treasury, exact qBTC, so fee income cannot hoard cover far
+  beyond the 5% target as supply shrinks. Zero class supply
+  sweeps nothing -- the same dormant-book guard as the perp
+  book: a zero ceiling would strip the cover (and the
+  5%-of-new-cap seeding) reopening relies on, and spot
+  wind-down/closure of a permanently dead class is not yet
+  decided (named limit). Price moves alone never sweep; excess
+  they create sits until the next fee credit in that class. A
+  sweep never blocks mint, redeem or liquidation.
 - Emergency pause (``decisions.pause_decision``): a qualifying
   trigger with >= 7 of 11 attestations halts minting only
   (long and short); redeem, top-up and liquidation keep running.
@@ -115,6 +127,7 @@ class MirrorChain:
         self.treasury = Fraction(0)                            # qBTC
         self.paused = False
         self.events = []        # dicts: kind, symbol, class, amounts
+        self._last_asset_cents = {}  # symbol -> last known price
         self._in = Fraction(0)  # qBTC that entered from outside
         self._out = Fraction(0)  # qBTC paid out to owners/keepers
 
@@ -161,11 +174,35 @@ class MirrorChain:
         return ratio <= D.CR_LIQUIDATION_BPS[pos.asset_class]
 
     # -- fees -----------------------------------------------------
-    def _book_fee(self, asset_class, fee_qbtc):
+    def _book_fee(self, asset_class, fee_qbtc, btc_usd_cents):
         to_insurance = fee_qbtc * INSURANCE_FEE_SHARE_BPS / D.BPS
         self.insurance[asset_class] += to_insurance
         self.treasury += fee_qbtc - to_insurance
+        self._sweep_overflow(asset_class, btc_usd_cents)
         return to_insurance
+
+    def _sweep_overflow(self, asset_class, btc_usd_cents):
+        """Sweep sub-fund excess above 7.5% of class supply.
+
+        Supply is open debt at last known prices (every open
+        position's symbol was priced at mint). Zero supply sweeps
+        nothing (dormant-book guard, module docstring).
+        """
+        supply = self.class_supply_cents(asset_class,
+                                         self._last_asset_cents)
+        if supply == 0:
+            return Fraction(0)
+        swept_cents = D.book_insurance_overflow_cents(
+            "spot", self.insurance[asset_class] * btc_usd_cents,
+            supply)
+        swept = swept_cents / btc_usd_cents
+        self.insurance[asset_class] -= swept
+        self.treasury += swept
+        if swept:
+            self.events.append({"kind": "insurance_overflow_sweep",
+                                "class": asset_class,
+                                "swept_qbtc": swept})
+        return swept
 
     # -- lifecycle ------------------------------------------------
     def mint(self, owner, symbol, asset_class, value_cents,
@@ -204,13 +241,14 @@ class MirrorChain:
         collateral = collateral_cents / btc_usd_cents
         fee = Fraction(value_cents) * MINT_FEE_BPS / D.BPS / btc_usd_cents
         self._in += collateral + fee
-        self._book_fee(asset_class, fee)
+        self._last_asset_cents[symbol] = asset_usd_cents
         pid = self._next_pid
         self._next_pid += 1
         self.positions[pid] = Position(
             pid, owner, symbol, asset_class, collateral,
             Fraction(value_cents) / asset_usd_cents, side=side,
             entry_asset_cents=asset_usd_cents)
+        self._book_fee(asset_class, fee, btc_usd_cents)
         self.events.append({"kind": "mint", "pid": pid, "symbol": symbol,
                             "class": asset_class, "side": side,
                             "value_cents": Fraction(value_cents)})
@@ -268,7 +306,8 @@ class MirrorChain:
                     self.unit_debt_cents(pos, asset_usd_cents)
         if released < fee:
             raise MirrorChainError("collateral does not cover redeem fee")
-        self._book_fee(pos.asset_class, fee)
+        self._last_asset_cents[pos.symbol] = asset_usd_cents
+        self._book_fee(pos.asset_class, fee, btc_usd_cents)
         paid = released - fee
         self._out += paid
         self.events.append({"kind": "redeem", "pid": pid,
@@ -289,6 +328,7 @@ class MirrorChain:
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if not self.liquidatable(pos, btc_usd_cents, asset_usd_cents):
             raise MirrorChainError("position is above its liquidation line")
+        self._last_asset_cents[pos.symbol] = asset_usd_cents
         debt = self.debt_cents(pos, asset_usd_cents)          # cents
         coll = self.collateral_cents(pos, btc_usd_cents)      # cents
         target = Fraction(D.CR_TARGET_BPS[pos.asset_class], D.BPS)

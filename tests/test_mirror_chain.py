@@ -285,3 +285,48 @@ class ClassTiers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InsuranceOverflowSweep(unittest.TestCase):
+    """DECISIONS.md section 5: excess above 7.5% of class supply
+    sweeps to the treasury on each fee credit.
+
+    Hand literals: VALUE = 1,000,000 cents supply, so the ceiling
+    is 75,000 cents. Each mint and each full redeem credits
+    1,000,000 x 0.10% x 50% = 500 cents to the sub-fund.
+    """
+
+    def setUp(self):
+        self.chain = MirrorChain()
+
+    def _cycle(self):
+        pid = self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.redeem(pid, VALUE, BTC, SPY)
+
+    def test_churn_above_ceiling_sweeps_excess_on_mint(self):
+        for _ in range(76):
+            self._cycle()
+        # Credits total 76 x 1,000 = 76,000 cents, but the 76th
+        # mint already stood at 75,500 against the 75,000 ceiling
+        # and swept 500; its full redeem (zero supply) swept
+        # nothing and added 500 back: 75,500 standing.
+        self.assertEqual(self.chain.insurance["A"] * BTC, 75_500)
+        pid = self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        # +500 mint credit = 76,000 against a 75,000 ceiling:
+        # exactly 1,000 cents sweep, sub-fund left at the ceiling.
+        self.assertEqual(self.chain.insurance["A"] * BTC, 75_000)
+        sweeps = [e for e in self.chain.events
+                  if e["kind"] == "insurance_overflow_sweep"]
+        self.assertEqual([e["swept_qbtc"] * BTC for e in sweeps],
+                         [500, 1_000])
+        self.assertEqual(self.chain.insurance["B"], 0)
+        self.chain.conservation_check()
+        self.chain.redeem(pid, VALUE, BTC, SPY)
+        self.chain.conservation_check()
+
+    def test_below_ceiling_nothing_sweeps(self):
+        self._cycle()
+        self.assertEqual(self.chain.insurance["A"] * BTC, 1_000)
+        self.assertFalse([e for e in self.chain.events
+                          if e["kind"] == "insurance_overflow_sweep"])
+        self.chain.conservation_check()
