@@ -67,9 +67,19 @@ Mechanics modelled:
   dormant, destroying the cover and cap seeding the next
   opening relies on; the sweep resumes against the then-current
   matched notional on the next fee credit with matched interest
-  open. A permanently closed book therefore strands its
-  sub-fund until a wind-down rule is decided: a named limit,
-  not a silent strip.
+  open. Wind-down (tribunal 2026-12-16, DECISIONS.md section
+  5): after 4,320 logical hours (180 days) with no open
+  position in the class, ``wind_down`` sweeps only the
+  unconsumed fee layer to the treasury -- seeded principal is
+  never swept for dormancy, so a dormant book reopens with its
+  seed (and cap seeding) intact. The fee layer is tracked
+  explicitly (``_fee_balance``): fee credits add, overflow and
+  wind-down sweeps subtract, and an insurance draw consumes
+  the fee layer before principal, so fees already spent on
+  cover are never swept twice. Seed principal itself only
+  moves under a formal class closure (not modelled; seeders
+  are recorded prospectively in ``seed_ledger`` so that act
+  has owners to return to) -- a named limit, not a confiscation.
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
@@ -141,6 +151,14 @@ class PerpEngine:
         self.treasury = Fraction(0)    # qBTC, overflow sweeps only
         self._fees_credited = {c: Fraction(0) for c in D.CLASSES}
         self._overflow_swept = {c: Fraction(0) for c in D.CLASSES}
+        # Unconsumed fee layer per class (qBTC): the only part of
+        # a sub-fund any sweep may take. Draws consume it first.
+        self._fee_balance = {c: Fraction(0) for c in D.CLASSES}
+        # Logical hour the class last became empty (no open
+        # position), or None while live / never opened / unknown
+        # (closed without an hour): wind-down needs proof.
+        self._empty_since = {c: None for c in D.CLASSES}
+        self.seed_ledger = []  # (class, seeder, qbtc, hour)
         self.events = []
         self._last_funding_hour = {}   # symbol -> logical hour
         self._last_asset_cents = {}    # symbol -> last known price
@@ -200,15 +218,60 @@ class PerpEngine:
         overflow_cents = D.book_insurance_overflow_cents(
             "perp", self.insurance[asset_class] * btc_usd_cents,
             self.matched_open_notional_cents(asset_class))
-        sweepable_qbtc = (self._fees_credited[asset_class]
-                          - self._overflow_swept[asset_class])
+        sweepable_qbtc = self._fee_balance[asset_class]
         swept_qbtc = min(overflow_cents / btc_usd_cents,
                          sweepable_qbtc)
         if swept_qbtc > 0:
             self.insurance[asset_class] -= swept_qbtc
             self.treasury += swept_qbtc
             self._overflow_swept[asset_class] += swept_qbtc
+            self._fee_balance[asset_class] -= swept_qbtc
         return swept_qbtc * btc_usd_cents
+
+    def _refresh_empty(self, asset_class, hour):
+        live = any(not p.closed and p.asset_class == asset_class
+                   for p in self.positions.values())
+        if live:
+            self._empty_since[asset_class] = None
+        elif hour is not None and self._empty_since[asset_class] is None:
+            self._empty_since[asset_class] = hour
+
+    def wind_down(self, asset_class, hour):
+        """Release a dormant class's fee layer to the treasury.
+
+        Permissionless and idempotent. Refused unless the class
+        has had no open position for at least
+        ``PERP_WIND_DOWN_DORMANT_HOURS`` logical hours (a class
+        that never opened, is still live, or emptied without a
+        recorded hour cannot prove dormancy). Sweeps exactly
+        the unconsumed fee layer in qBTC -- no price is needed,
+        so no oracle print can enlarge it -- and leaves seeded
+        principal in place for reopening. Returns qBTC swept.
+        """
+        D._check_class(asset_class)
+        if isinstance(hour, bool) or not isinstance(hour, int) or hour < 0:
+            raise PerpError("hour must be a non-negative integer")
+        empty_since = self._empty_since[asset_class]
+        if empty_since is None:
+            raise PerpError(
+                f"class {asset_class} is not provably dormant")
+        if hour - empty_since < D.PERP_WIND_DOWN_DORMANT_HOURS:
+            raise PerpError(
+                f"class {asset_class} dormant since hour "
+                f"{empty_since}; wind-down at hour "
+                f"{empty_since + D.PERP_WIND_DOWN_DORMANT_HOURS}")
+        swept = self._fee_balance[asset_class]
+        if swept > 0:
+            self.insurance[asset_class] -= swept
+            self.treasury += swept
+            self._overflow_swept[asset_class] += swept
+            self._fee_balance[asset_class] = Fraction(0)
+        self.events.append({"kind": "wind_down", "class": asset_class,
+                            "hour": hour, "empty_since": empty_since,
+                            "swept_qbtc": swept,
+                            "remaining_qbtc":
+                                self.insurance[asset_class]})
+        return swept
 
     def margin_value_cents(self, pos, btc_usd_cents):
         """Settled margin balance valued in cents at the BTC price."""
@@ -255,6 +318,7 @@ class PerpEngine:
         fee_qbtc = Fraction(fee_cents) / btc_usd_cents
         self.insurance[asset_class] += fee_qbtc
         self._fees_credited[asset_class] += fee_qbtc
+        self._fee_balance[asset_class] += fee_qbtc
         self._in += margin + fee_qbtc
         pid = self._next_pid
         self._next_pid += 1
@@ -266,6 +330,7 @@ class PerpEngine:
         # Fee credited above; sweep any excess over 7.5% of the
         # class's matched open notional, this position included.
         swept_cents = self._sweep_overflow(asset_class, btc_usd_cents)
+        self._refresh_empty(asset_class, hour)
         self.events.append({"kind": "open", "pid": pid, "symbol": symbol,
                             "class": asset_class, "side": side,
                             "leverage": leverage,
@@ -284,7 +349,8 @@ class PerpEngine:
         self.events.append({"kind": "top_up", "pid": pid,
                             "symbol": pos.symbol, "qbtc": qbtc})
 
-    def seed_insurance(self, asset_class, qbtc):
+    def seed_insurance(self, asset_class, qbtc, seeder=None,
+                       hour=None):
         """Book insurance sub-fund inflow (seeding, in a live system).
 
         Deliberately no overflow sweep here: seed is cover posted
@@ -297,8 +363,12 @@ class PerpEngine:
             raise PerpError("insurance seed must be positive")
         self.insurance[asset_class] += qbtc
         self._in += qbtc
+        # Recorded prospectively so a formal class closure can
+        # return principal to its owners; dormancy alone never
+        # moves it (wind-down sweeps the fee layer only).
+        self.seed_ledger.append((asset_class, seeder, qbtc, hour))
 
-    def close(self, pid, btc_usd_cents, asset_usd_cents):
+    def close(self, pid, btc_usd_cents, asset_usd_cents, hour=None):
         """Settle at the current price and release the margin.
 
         Refused when the settled margin is negative: that position
@@ -324,6 +394,7 @@ class PerpEngine:
         fee_qbtc = fee_cents / btc_usd_cents
         self.insurance[pos.asset_class] += fee_qbtc
         self._fees_credited[pos.asset_class] += fee_qbtc
+        self._fee_balance[pos.asset_class] += fee_qbtc
         # Sweep before marking closed, so the ceiling is measured
         # against the matched notional this fee was charged on,
         # closing position included. The sweep touches only the
@@ -333,6 +404,7 @@ class PerpEngine:
         paid = pos.margin - fee_qbtc
         pos.margin = Fraction(0)
         pos.closed = True
+        self._refresh_empty(pos.asset_class, hour)
         self._out += paid
         self.events.append({"kind": "close", "pid": pid,
                             "symbol": pos.symbol, "paid_qbtc": paid,
@@ -430,7 +502,7 @@ class PerpEngine:
         return result
 
     # -- liquidation ------------------------------------------------
-    def liquidate(self, pid, btc_usd_cents, asset_usd_cents):
+    def liquidate(self, pid, btc_usd_cents, asset_usd_cents, hour=None):
         """Permissionless liquidation at/below the decided level.
 
         Settles variation margin first. Keeper bonus 1.00% of
@@ -459,6 +531,11 @@ class PerpEngine:
             draw_cents = min(fund_cents, shortfall)
             haircut_cents = shortfall - draw_cents
             self.insurance[pos.asset_class] -= draw_cents / btc_usd_cents
+            # Draw consumes the fee layer before principal, so a
+            # later sweep cannot take fees already spent on cover.
+            draw_qbtc = draw_cents / btc_usd_cents
+            self._fee_balance[pos.asset_class] -= min(
+                self._fee_balance[pos.asset_class], draw_qbtc)
             # The draw funds the book, cancelling the negative
             # margin the winning side was already credited against;
             # it is not paid out twice. The residual haircut is
@@ -480,6 +557,7 @@ class PerpEngine:
         self._out += (keeper_cents + owner_cents) / btc_usd_cents
         pos.margin = Fraction(0)
         pos.closed = True
+        self._refresh_empty(pos.asset_class, hour)
         result = {"kind": "liquidation", "pid": pid,
                   "symbol": pos.symbol, "class": pos.asset_class,
                   "side": pos.side,

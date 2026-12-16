@@ -311,6 +311,78 @@ class PerpOverflowSweep(unittest.TestCase):
         engine.conservation_check()
 
 
+class PerpWindDown(unittest.TestCase):
+    # Tribunal 2026-12-16 (DECISIONS.md section 5): 4,320 dormant
+    # hours, fee layer only, seeded principal never swept.
+    # Hand-computed: seed US$ 5,000.00; each US$ 10,000 open/close
+    # fee US$ 5.00; matched ceiling US$ 750.00.
+
+    def test_fee_layer_sweeps_after_4320_dormant_hours_seed_stays(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(500_000, BTC),
+                              seeder="seeder-1", hour=0)
+        long_pid, short_pid = pair(engine)
+        # Opening fees (US$ 10.00) already swept as overflow.
+        self.assertEqual(engine.treasury * BTC, 1_000)
+        engine.close(long_pid, BTC, SPY, hour=10)
+        engine.close(short_pid, BTC, SPY, hour=10)
+        # First closing fee swept against the matched ceiling;
+        # the second, unmatched, is the remaining fee layer.
+        self.assertEqual(engine.insurance["A"] * BTC, 500_500)
+        self.assertEqual(engine.treasury * BTC, 1_500)
+        with self.assertRaises(PerpError):
+            engine.wind_down("A", 10 + 4_319)
+        swept = engine.wind_down("A", 10 + 4_320)
+        self.assertEqual(swept * BTC, 500)
+        # Seed intact: reopening keeps its 5%-of-US$100k seeding.
+        self.assertEqual(engine.insurance["A"] * BTC, 500_000)
+        self.assertEqual(engine.treasury * BTC, 2_000)
+        self.assertEqual(engine.wind_down("A", 10 + 4_320), 0)
+        self.assertEqual(engine.seed_ledger,
+                         [("A", "seeder-1", Fraction(500_000, BTC), 0)])
+        engine.conservation_check()
+
+    def test_live_never_opened_and_reopened_classes_refuse(self):
+        engine = PerpEngine()
+        engine.seed_insurance("B", Fraction(500_000, BTC))
+        with self.assertRaises(PerpError):
+            engine.wind_down("B", 100_000)  # never opened
+        long_pid, short_pid = pair(engine)
+        with self.assertRaises(PerpError):
+            engine.wind_down("A", 100_000)  # still live
+        engine.close(long_pid, BTC, SPY, hour=10)
+        engine.close(short_pid, BTC, SPY, hour=10)
+        pid = engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                          BTC, SPY, hour=4_000)
+        engine.close(pid, BTC, SPY, hour=4_001)
+        # Dormancy restarted at the second emptying.
+        with self.assertRaises(PerpError):
+            engine.wind_down("A", 10 + 4_320)
+        with self.assertRaises(PerpError):
+            engine.wind_down("A", True)
+        engine.conservation_check()
+
+    def test_draw_consumes_fee_layer_before_principal(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(30_000, BTC))
+        long_pid, short_pid = pair(engine)
+        # Sub-fund US$ 310.00 (seed + two opening fees, below the
+        # US$ 750 ceiling, nothing swept); the -95% gap draws it
+        # all, consuming the US$ 10.00 fee layer first.
+        result = engine.liquidate(long_pid, BTC, SPY // 20, hour=5)
+        self.assertEqual(result["draw_cents"], 31_000)
+        self.assertEqual(engine.insurance["A"], 0)
+        # Short closes at the gapped price: current notional
+        # US$ 500.00, closing fee US$ 0.25 -- the only fee layer
+        # left, so wind-down sweeps exactly that, never the
+        # US$ 10.25 a fees-minus-sweeps formula would claim.
+        engine.close(short_pid, BTC, SPY // 20, hour=6)
+        swept = engine.wind_down("A", 6 + 4_320)
+        self.assertEqual(swept * BTC, 25)
+        self.assertEqual(engine.insurance["A"], 0)
+        engine.conservation_check()
+
+
 class Liquidation(unittest.TestCase):
     def setUp(self):
         self.engine = PerpEngine()

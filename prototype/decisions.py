@@ -52,6 +52,12 @@ INSURANCE_OVERFLOW_BPS = 750     # sweep above 7.5% to treasury
 # the 1% keeper bonus already prices that exit.
 PERP_FEE_BPS = 5                 # 0.05%, same rate as the AMM swap fee
 PERP_FEE_DESTINATION = "perp_subfund_of_class"
+# Perp sub-fund wind-down (tribunal 2026-12-16, DECISIONS.md
+# section 5): after 180 days with no open position in the class,
+# only the unconsumed fee layer sweeps to the treasury; seeded
+# principal is never swept for dormancy.
+PERP_WIND_DOWN_DORMANT_HOURS = 180 * 24   # 4,320 logical hours
+PERP_WIND_DOWN_SWEEPS = "fee_layer_only"
 
 # 6. qBTC emergency pause.
 PAUSE_TRIGGERS = ("ec_break_demonstrated", "unexplained_vault_spend",
@@ -225,9 +231,10 @@ def book_insurance_overflow_cents(book, subfund_cents, base_cents):
     cover (and the 5%-of-new-cap seeding) the next opening relies
     on. The sweep resumes, against the then-current matched
     notional, on the next fee credit with matched interest open;
-    a permanently closed book therefore strands its sub-fund until
-    a wind-down rule is decided -- a named limit, not a silent
-    strip. Exact ``Fraction`` cents are accepted (the perp engine's
+    a permanently closed book's fee layer is released by the
+    wind-down rule (180 dormant days, fee layer only --
+    ``PERP_WIND_DOWN_DORMANT_HOURS``), never by this sweep.
+    Exact ``Fraction`` cents are accepted (the perp engine's
     unit) and returned exactly; floats, bools and negatives are
     refused.
     """

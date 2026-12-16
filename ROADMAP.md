@@ -4517,6 +4517,23 @@
   excess created by price moves alone sits until the next fee
   credit in that class; launch gates unchanged. 10 new Python
   tests (984 total).
+- Perp sub-fund wind-down decided and wired (2026-12-16,
+  tribunal 3-0 on the core, DECISIONS.md section 5): the
+  stranded dormant sub-fund limit above is closed for the fee
+  layer -- after 4,320 logical hours with no open position in
+  the class, permissionless `wind_down` sweeps exactly the
+  unconsumed fee layer to the treasury in qBTC (no price
+  input), seeded principal stays for reopening (US$ 100,000
+  matched / US$ 5,000 seed / 25 turnovers: sweeps US$ 2,500,
+  leaves the seed supporting the same cap). The fee layer is
+  now tracked explicitly and draws consume it before
+  principal, fixing fees-minus-sweeps double-counting after a
+  draw in both wind-down and the in-life overflow cap;
+  seeders recorded prospectively (`seed_ledger`) for a future
+  formal-closure return of principal, which dormancy alone
+  never moves. Dissents (dust-position threshold, peak-
+  notional reserve) and the unmodelled formal closure are
+  recorded in DECISIONS.md. 3 new Python tests (987 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

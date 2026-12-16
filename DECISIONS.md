@@ -210,6 +210,50 @@ hardware, a supplier, a regulator, or any external actor.
   a long time in a quiet book, and the open-interest cap gate
   (no cap rise until the sub-fund holds 5% of the new cap) is
   what bounds the risk meanwhile.
+- **Perp sub-fund wind-down (tribunal 2026-12-16, three votes,
+  unanimous on the core; closes the stranded-sub-fund limit
+  above): after 4,320 hours (180 days) with no open position
+  in the class, anyone may sweep only the unconsumed fee layer
+  to the treasury split; seeded principal is never swept for
+  dormancy.** Numbers (US$ 100,000 matched notional, US$ 5,000
+  seed at the 5% target, 25 turnovers crediting US$ 5,000 of
+  fees of which US$ 2,500 already swept as overflow): wind-down
+  sweeps the remaining US$ 2,500 fee layer and leaves the
+  US$ 5,000 seed, so the class reopens supporting the same
+  US$ 100,000 cap under the seeding gate. Sweeping everything
+  was rejected 3-0: the seeder is not identified in the old
+  code, so taking principal would confiscate up to 3x the fee
+  layer, pay operators 70% of it for letting the book die, and
+  make reopening need a fresh seed the gate cannot bootstrap
+  from fees alone (25 turnovers at a cap of zero). Never
+  sweeping was rejected 3-0: fee income of a dead book is
+  exactly the hoarding the 7.5% overflow rule exists to
+  release. Accounting correction the tribunal required, now
+  coded: the fee layer is tracked explicitly
+  (`_fee_balance` in `prototype/perps.py`) -- credits add,
+  sweeps subtract, and an insurance draw consumes the fee
+  layer before principal -- because fees-minus-sweeps
+  overstates what remains after a draw (seed 5,000 + fees 400
+  - draw 5,200 leaves 200, not 400 of sweepable fees); the
+  in-life overflow sweep cap uses the same layer. The sweep is
+  in qBTC with no price input, so no oracle print can enlarge
+  it; a class that never opened, is live, or emptied without a
+  recorded hour cannot prove dormancy and is refused;
+  reopening resets the clock. Dissents recorded: two votes
+  would let a dust position (aggregate entry notional under
+  US$ 100-1,000) not block dormancy, and one would also retain
+  a reserve of 5% of peak matched notional (protecting
+  reopening cover when seed was partial and fees filled the
+  target); the adopted rule keeps zero-open-positions for
+  safety and simplicity -- a dust holder blocking the sweep
+  captures nothing, since principal is never swept and the
+  fee layer goes to the treasury, not to whoever closes.
+  Principal itself moves only under a formal class closure,
+  never dormancy: seeders are now recorded prospectively
+  (`seed_ledger`) so that act can return principal pro-rata;
+  the closure act itself is not modelled yet and legacy
+  unrecorded seed stays put -- a named limit bounded to
+  principal, with the fee layer released.
 
 ## 6. qBTC emergency pause
 
