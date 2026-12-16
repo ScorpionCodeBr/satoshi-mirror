@@ -4008,6 +4008,35 @@
   books remains an open design question not decided here,
   launch gates unchanged. 1 net new Python test (950
   total).
+- Scheduled-crash propagation through crypto loadings
+  DONE 2026-12-16 (Mirror loop): a scheduled BTC move on
+  the shared path is now a crypto-factor shock -- BTC
+  still lands exactly (-20% at hour 1000, +12% at 1100,
+  -25% at 1700, +15% at 1800), and every asset takes an
+  additive round-half-away(crypto_beta x scheduled_bps)
+  on top of its ordinary two-factor plus idiosyncratic
+  move that hour (mQQQ 0.20 takes an extra -400 bps in
+  the -20% crash and +240 bps in the recovery; mSPY 0.10
+  takes -200/+120; mMXRF11 0.03 takes -60/+36). Scheduled
+  asset jumps stay exact and asset-specific (no
+  propagation), a stated zero crypto loading takes no
+  propagation, and draws remain schedule-independent.
+  Default composed criterion run still passes, counts
+  changed with the path: spot 15,117 swaps (3 refused, 3
+  halts, 9 liquidations, worst deviation 10.03 bps, no
+  draw), perps 1,883 funding settlements (2 clamped, 17
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 161 opened / 154 settled / 7 open, 126
+  rolls, no cap bound; 26 liquidations in total (was 30
+  before propagation -- the asset dip in a BTC crash
+  helps shorts and hurts longs, so the fall is a path
+  effect, not a safety proof), final BTC US$ 73,960 in
+  every book, all conservation exact. Honest limits:
+  propagation is linear at constant assumed betas with
+  no crash-regime amplification or volatility clustering;
+  spot/perp sub-fund sharing remains an open design
+  question, launch gates unchanged. 2 new Python tests
+  (952 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

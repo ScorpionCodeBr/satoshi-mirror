@@ -65,10 +65,18 @@ Conventions, stated plainly:
   -300 at 2000 (the union of the spot and perp schedules;
   the derivative book previously applied the last three on
   days 30/60/83, now sampled at the day marks after those
-  hours). Every other series still takes its two-factor
-  plus idiosyncratic move that hour, and the seeded draws are
-  consumed whether or not a scheduled move lands, so the
-  stream does not depend on the schedule. BTC is quantised
+  hours). A scheduled BTC move is a crypto-factor shock:
+  it propagates to every asset that hour as an additive
+  ``round_half_away(crypto_beta * scheduled_bps)`` on top
+  of that asset's ordinary two-factor plus idiosyncratic
+  move (mQQQ, crypto beta 0.20, takes an extra -400 bps in
+  the -20% crash; mMXRF11, 0.03, only -60 bps; the +12%
+  recovery propagates back up the same way), while BTC
+  itself still lands exactly on the scheduled move. A
+  scheduled asset jump is asset-specific and does not
+  propagate. The seeded draws are consumed whether or not
+  a scheduled move lands, so the stream does not depend on
+  the schedule. BTC is quantised
   to a US$ 10 grid so exact-Fraction margins dividing by
   the BTC price keep bounded denominators over 2,160
   settlements (the fix both hourly drivers already applied
@@ -99,11 +107,10 @@ correlation; the factor model is a two-factor simplification
 every market, betas are constant and assumed rather than
 estimated, factor and idiosyncratic draws are uniform and
 independent across hours, so there is no volatility
-clustering and no correlation regime change in a crash, and
-the scheduled crashes still land as exact replacements
-rather than factor shocks propagating through the loadings
--- propagating a scheduled crypto crash through the small
-crypto loadings is the named next step, now well-posed);
+clustering and no correlation regime change in a crash --
+scheduled crypto shocks now propagate through the small
+crypto loadings, but linearly at the constant assumed
+betas, with no crash-regime amplification);
 the funding mark premium in the perp book and the spot
 book's uncorroborated-print halts are feed/book events, not
 prices, and stay in their drivers. Exact int/Fraction
@@ -214,6 +221,19 @@ def _decomposed_bps(crypto_beta_hundredths,
                  + equity_beta_hundredths * equity_factor_bps,
                  100)
         + idiosyncratic_bps)
+
+
+def _propagated_bps(crypto_beta_hundredths, scheduled_bps):
+    """Additive move a scheduled BTC shock passes to an asset.
+
+    ``round_half_away(crypto_beta * scheduled_bps)`` in exact
+    integer bps, betas in integer hundredths -- the same
+    stated rounding as the decomposition, so a -20% BTC
+    crash passes -400 bps to a 0.20-beta asset and -60 bps
+    to a 0.03-beta one, and a recovery passes back up.
+    """
+    return _round_half_away(
+        Fraction(crypto_beta_hundredths * scheduled_bps, 100))
 
 
 def _check_draw_bound(value, label):
@@ -634,8 +654,10 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
     pure single-factor path, which is how tests measure
     what each factor adds. Scheduled stress replaces the
     affected series' composed move for that hour exactly
-    (same hours and magnitudes as before the factor model;
-    every other series still takes its two-factor move);
+    (same hours and magnitudes as before the factor model),
+    and a scheduled BTC move additionally propagates to
+    every asset as ``round_half_away(crypto_beta *
+    scheduled_bps)`` added to its ordinary composed move;
     stress outside the window simply does not land. Draws
     are consumed every hour whether or not a scheduled
     move lands, in crypto factor, equity factor, BTC, then
@@ -688,12 +710,16 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
         btc.append(_quantised_btc(_moved(btc[-1], btc_bps))
                    if btc_bps else btc[-1])
         jump = ASSET_JUMPS.get(hour)
+        scheduled_btc = BTC_MOVES.get(hour)
         for symbol in symbols:
             if jump is not None and symbol == jump[0]:
                 bps = jump[1]
                 jumps.append((hour, symbol, bps))
             else:
                 bps = composed(symbol)
+                if scheduled_btc is not None:
+                    bps += _propagated_bps(
+                        loadings_of[symbol][0], scheduled_btc)
             assets[symbol].append(
                 _moved(assets[symbol][-1], bps) if bps
                 else assets[symbol][-1])

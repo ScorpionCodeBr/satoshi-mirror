@@ -19,6 +19,7 @@ from price_path import (  # noqa: E402
     BTC_LOADINGS_HUNDREDTHS, BTC_MOVES, BTC_START_CENTS,
     CRYPTO_FACTOR_BPS, EQUITY_FACTOR_BPS, IDIOSYNCRATIC_BPS,
     SYMBOLS, PricePath, PricePathError, _decomposed_bps,
+    _propagated_bps,
     check_price_path, generate_price_path)
 
 SEED = 20261216
@@ -312,6 +313,66 @@ class TestFactorModel(unittest.TestCase):
             self.assertLess(
                 abs(ratio - Fraction(10_000 + bps, 10_000)),
                 Fraction(1, 1000), f"{symbol} hour {hour}")
+
+    def test_scheduled_btc_shock_propagates_through_crypto_beta(self):
+        # Exact propagation arithmetic, halves away from zero.
+        self.assertEqual(_propagated_bps(20, -2_000), -400)
+        self.assertEqual(_propagated_bps(10, -2_000), -200)
+        self.assertEqual(_propagated_bps(3, -2_500), -75)
+        self.assertEqual(_propagated_bps(15, 1_200), 180)
+        self.assertEqual(_propagated_bps(0, -2_000), 0)
+        self.assertEqual(_propagated_bps(-10, -2_000), 200)
+        self.assertEqual(_propagated_bps(15, 10), 2)
+        self.assertEqual(_propagated_bps(15, -10), -2)
+        # With factors and noise off, the only asset move at a
+        # scheduled BTC hour is the propagated shock: BTC
+        # lands exactly, mQQQ (0.20) falls 4%, mSPY (0.10)
+        # 2%, mMXRF11 (0.03) 0.6%, and the +12% recovery at
+        # hour 1100 propagates back up (+2.4% / +1.2%).
+        path = generate_price_path(2160, SEED,
+                                   crypto_factor_bps=0,
+                                   equity_factor_bps=0,
+                                   idiosyncratic_bps=0)
+        def ratio(symbol, hour):
+            return Fraction(path.asset_at(symbol, hour + 1),
+                            path.asset_at(symbol, hour))
+        for symbol, expected in (("mQQQ", Fraction(96, 100)),
+                                 ("mSPY", Fraction(98, 100)),
+                                 ("mMXRF11", Fraction(994, 1000))):
+            self.assertLess(abs(ratio(symbol, 1000) - expected),
+                            Fraction(1, 1000), symbol)
+        self.assertLess(ratio("mQQQ", 1000), ratio("mSPY", 1000))
+        self.assertLess(ratio("mSPY", 1000), ratio("mMXRF11", 1000))
+        self.assertLess(ratio("mMXRF11", 1000), 1)
+        self.assertLess(abs(ratio("mQQQ", 1100)
+                            - Fraction(1024, 1000)),
+                        Fraction(1, 1000))
+        self.assertGreater(ratio("mSPY", 1100), 1)
+        # An asset jump stays asset-specific: at hour 10 only
+        # mSPY moves; no other asset is dragged along.
+        self.assertGreater(ratio("mSPY", 10), 1)
+        for symbol in SYMBOLS:
+            if symbol != "mSPY":
+                self.assertEqual(ratio(symbol, 10), 1, symbol)
+
+    def test_zero_crypto_loading_takes_no_propagation(self):
+        # A stated zero crypto loading is immune to the
+        # scheduled crash even with ordinary factors on: its
+        # move that hour is only equity + idiosyncratic, so
+        # with those off too it does not move at all, while a
+        # loaded peer falls.
+        loadings = {"BTC": BTC_LOADINGS_HUNDREDTHS,
+                    **ASSET_LOADINGS_HUNDREDTHS,
+                    "mVALE3": (0, 80)}
+        path = generate_price_path(2160, SEED,
+                                   crypto_factor_bps=0,
+                                   equity_factor_bps=0,
+                                   idiosyncratic_bps=0,
+                                   loadings=loadings)
+        self.assertEqual(path.asset_at("mVALE3", 1001),
+                         path.asset_at("mVALE3", 1000))
+        self.assertLess(path.asset_at("mQQQ", 1001),
+                        path.asset_at("mQQQ", 1000))
 
     def test_malformed_factor_params_refused(self):
         good = {"BTC": BTC_LOADINGS_HUNDREDTHS,

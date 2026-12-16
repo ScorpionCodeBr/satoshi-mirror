@@ -778,15 +778,17 @@ independent common factors, crypto and equity (per-series
 assumed (crypto, equity) loadings: BTC 1.00/0.25, equity
 assets mostly on equity with small crypto loadings), plus
 idiosyncratic noise -- a two-factor simplification, not
-estimated from market data, with scheduled crashes/jumps
-still landing as exact replacements rather than factor
-shocks propagating through the loadings -- and spot/perp
+estimated from market data, with scheduled BTC moves
+landing exactly on BTC and propagating to every asset
+through its small crypto loading (linearly, no
+crash-regime amplification) while asset jumps land
+exactly and do not propagate -- and spot/perp
 insurance sub-funds are separate emulations -- whether
 they share
 sub-funds in production is an open design question, not
 decided here. The default composed run passes with no draw
-in any book (30 liquidations across spot and perps on the
-two-factor shared path); launch gates are unchanged.
+in any book (26 liquidations across spot and perps on the
+two-factor shared path with crash propagation); launch gates are unchanged.
 
 ## 9. Fees and the cost proof
 

@@ -26,7 +26,7 @@ class TestExtendedVerdict(unittest.TestCase):
         self.assertEqual(spot["swaps_executed"], 15_117)
         self.assertEqual(spot["swaps_refused"], 3)
         self.assertEqual(spot["halts"], 3)
-        self.assertEqual(spot["liquidations"], 12)
+        self.assertEqual(spot["liquidations"], 9)
         self.assertEqual(spot["insurance_draw_count"], 0)
         self.assertGreater(spot["max_deviation_bps"], 10)
         self.assertLess(spot["max_deviation_bps"], 11)
@@ -34,8 +34,8 @@ class TestExtendedVerdict(unittest.TestCase):
         self.assertEqual(perp["hours"], 2160)
         self.assertEqual(perp["funding_settlements"], 1_883)
         self.assertEqual(perp["funding_clamped"], 2)
-        self.assertEqual(perp["liquidations"], 18)
-        self.assertEqual(perp["reopenings"], 18)
+        self.assertEqual(perp["liquidations"], 17)
+        self.assertEqual(perp["reopenings"], 17)
         self.assertEqual(perp["positions_open"], 14)
         self.assertEqual(perp["insurance_draw_count"], 0)
         self.assertEqual(perp["haircut_total_cents"], 0)
@@ -55,9 +55,13 @@ class TestExtendedVerdict(unittest.TestCase):
         # hourly returns carry the two-factor model (crypto
         # and equity factors +/-22 bps each, idiosyncratic
         # +/-10 bps, assumed (crypto, equity) loadings),
-        # which is why the liquidation counts above differ
-        # from the single-factor path's 7/14 and the
-        # independent-walk path's 11/23.
+        # and scheduled BTC moves propagate through the
+        # crypto loadings, which is why the liquidation
+        # counts above differ from the pre-propagation
+        # two-factor path's 12/18, the single-factor path's
+        # 7/14 and the independent-walk path's 11/23 (the
+        # asset dip in a BTC crash helps shorts; the fall
+        # is a path effect, not a safety proof).
         path = result["price_path"]
         self.assertEqual((path["seed"], path["hours"]), (20261216, 2160))
         self.assertEqual(path["crypto_factor_bps"], 22)
@@ -78,7 +82,7 @@ class TestExtendedVerdict(unittest.TestCase):
         totals = result["totals"]
         self.assertEqual(totals["insurance_draw_count"], 0)
         self.assertEqual(totals["haircut_total_cents"], 0)
-        self.assertEqual(totals["liquidations"], 30)
+        self.assertEqual(totals["liquidations"], 26)
         self.assertTrue(totals["conservation_ok"])
 
     def test_short_clean_window_is_incomplete_not_pass_or_fail(self):

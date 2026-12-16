@@ -63,12 +63,12 @@ Honest framing -- what this composition is not:
   above BTC-equity correlation -- but it is a two-factor
   simplification with constant assumed loadings (not
   estimated from market data), no volatility clustering or
-  crash correlation regime, and the scheduled BTC crashes
-  and asset jumps still land as exact replacements on the
-  affected series rather than factor shocks propagating
-  through the loadings (propagating a scheduled crypto
-  crash through the small crypto loadings is the named
-  next step). The spot AMM oracle follows the path's
+  crash correlation regime; scheduled BTC moves land
+  exactly on BTC and propagate to every asset through its
+  small crypto loading (linearly, at the constant assumed
+  beta, with no crash-regime amplification), while
+  scheduled asset jumps land exactly and do not
+  propagate. The spot AMM oracle follows the path's
   asset/BTC ratio normalised to each pool's seeded ratio
   (constant unit scale per symbol), and the perp funding
   mark premium and
