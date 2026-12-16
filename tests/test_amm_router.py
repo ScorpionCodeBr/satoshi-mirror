@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Tests for prototype/amm_router.py (multi-tier routing)."""
+
+import os
+import sys
+import unittest
+from fractions import Fraction
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+from amm import AmmError  # noqa: E402
+from amm_ranges import RangePool  # noqa: E402
+from amm_router import TierRouter  # noqa: E402
+
+SQRT = Fraction(2)                    # price 4 qBTC per mASSET
+WIDE = (Fraction(1), Fraction(4))     # on every tier grid
+
+
+def make_pool(tier, liquidity=1_000_000):
+    pool = RangePool("mSPY", SQRT, fee_tier_bps=tier)
+    pool.add_position("lp", *WIDE, liquidity)
+    return pool
+
+
+def state(pool):
+    return (pool.reserve_m, pool.reserve_q, pool.insurance_m,
+            pool.insurance_q, pool.sqrt_price, pool.halted,
+            {pid: (p.fees_owed_m, p.fees_owed_q)
+             for pid, p in pool.positions.items()})
+
+
+class TestConstruction(unittest.TestCase):
+    def test_router_validation(self):
+        with self.assertRaises(AmmError):
+            TierRouter([])
+        with self.assertRaises(AmmError):
+            TierRouter([make_pool(5), make_pool(5)])  # duplicate tier
+        other = RangePool("mAAPL", SQRT, fee_tier_bps=30)
+        with self.assertRaises(AmmError):
+            TierRouter([make_pool(5), other])         # mixed symbol
+        moved = RangePool("mSPY", Fraction(3), fee_tier_bps=30)
+        with self.assertRaises(AmmError):
+            TierRouter([make_pool(5), moved])         # oracle mismatch
+        router = TierRouter([make_pool(30), make_pool(5)])
+        self.assertEqual(router.tiers, (5, 30))
+        self.assertEqual(router.symbol, "mSPY")
+        with self.assertRaises(AmmError):
+            router.pool(100)
+
+
+class TestQuoting(unittest.TestCase):
+    def test_small_trade_takes_cheapest_tier_whole(self):
+        router = TierRouter([make_pool(5, 100_000_000),
+                             make_pool(100, 100_000_000)])
+        route = router.quote("q_to_m", 10_000)
+        self.assertEqual([leg.fee_tier_bps for leg in route.legs], [5])
+        self.assertEqual(route.split_gain, 0)
+        self.assertEqual(route.best_single_tier_bps, 5)
+        self.assertEqual(route.amount_out, route.best_single_out)
+        self.assertEqual(route.refused, ())
+
+    def test_quote_mutates_nothing(self):
+        pools = [make_pool(5), make_pool(30)]
+        router = TierRouter(pools)
+        before = [state(p) for p in pools]
+        router.quote("q_to_m", 400_000, max_deviation_bps=100_000)
+        self.assertEqual([state(p) for p in pools], before)
+
+    def test_split_beats_single_on_price_impact(self):
+        # Identical depth at 5 and 30 bps: whole-size in the
+        # cheap pool moves its price twice as far as a split,
+        # and the impact saved beats the dearer fee on part.
+        router = TierRouter([make_pool(5, 10_000_000),
+                             make_pool(30, 10_000_000)])
+        route = router.quote("q_to_m", 400_000,
+                             max_deviation_bps=100_000)
+        self.assertEqual(len(route.legs), 2)
+        self.assertGreater(route.split_gain, 0)
+        self.assertEqual(route.amount_out,
+                         route.best_single_out + route.split_gain)
+        self.assertEqual(sum(leg.amount_in for leg in route.legs),
+                         400_000)
+        self.assertEqual(route.total_fee,
+                         sum(leg.quote.fee for leg in route.legs))
+
+    def test_split_stays_inside_depeg_guard_single_cannot(self):
+        # Whole size breaches the 1% guard in either pool; each
+        # split leg stays inside it, so the route exists only
+        # as a split and both singles are reported refused.
+        router = TierRouter([make_pool(5, 10_000_000),
+                             make_pool(30, 10_000_000)])
+        route = router.quote("q_to_m", 190_000)  # default 100 bps
+        self.assertEqual(len(route.legs), 2)
+        self.assertIsNone(route.best_single_tier_bps)
+        self.assertEqual(route.best_single_out, 0)
+        self.assertEqual({tier for tier, _ in route.refused}, {5, 30})
+        for _, reason in route.refused:
+            self.assertIn("depeg guard", reason)
+
+    def test_halted_pool_excluded_not_silent(self):
+        cheap, dear = make_pool(5), make_pool(100)
+        cheap.update_oracle(Fraction(5, 2))  # >10%, uncorroborated
+        self.assertTrue(cheap.halted)
+        router = TierRouter([cheap, dear])
+        route = router.quote("q_to_m", 10_000)
+        self.assertEqual([leg.fee_tier_bps for leg in route.legs],
+                         [100])
+        self.assertEqual([tier for tier, _ in route.refused], [5])
+        self.assertIn("halted", route.refused[0][1])
+
+    def test_no_route_explains_every_tier(self):
+        router = TierRouter([make_pool(5), make_pool(30)])
+        with self.assertRaises(AmmError) as ctx:
+            router.quote("q_to_m", 10**12, max_deviation_bps=100_000)
+        self.assertIn("no route", str(ctx.exception))
+        self.assertIn("5 bps", str(ctx.exception))
+        self.assertIn("30 bps", str(ctx.exception))
+
+    def test_bad_inputs_refused(self):
+        router = TierRouter([make_pool(5)])
+        with self.assertRaises(AmmError):
+            router.quote("sideways", 100)
+        with self.assertRaises(AmmError):
+            router.quote("q_to_m", 0)
+        with self.assertRaises(AmmError):
+            router.quote("q_to_m", 100, split_steps=1)
+
+
+class TestExecution(unittest.TestCase):
+    def test_swap_executes_quote_exactly(self):
+        pools = [make_pool(5, 10_000_000), make_pool(30, 10_000_000)]
+        router = TierRouter(pools)
+        quoted = router.quote("q_to_m", 190_000)
+        route = router.swap("q_to_m", 190_000)
+        self.assertEqual(route.amount_out, quoted.amount_out)
+        for leg in route.legs:
+            pool = router.pool(leg.fee_tier_bps)
+            self.assertEqual(pool.insurance_q, leg.quote.insurance_fee)
+            self.assertGreater(pool.spot_price(), 4)
+
+    def test_min_out_refusal_leaves_state_unchanged(self):
+        pools = [make_pool(5), make_pool(30)]
+        router = TierRouter(pools)
+        before = [state(p) for p in pools]
+        with self.assertRaises(AmmError):
+            router.swap("q_to_m", 10_000, min_out=10**9)
+        self.assertEqual([state(p) for p in pools], before)
+
+    def test_failed_leg_rolls_back_every_pool(self):
+        pools = [make_pool(5, 10_000_000), make_pool(30, 10_000_000)]
+        router = TierRouter(pools)
+        before = [state(p) for p in pools]
+
+        def boom(*args, **kwargs):
+            raise AmmError("simulated leg failure")
+
+        pools[1].swap = boom  # second leg fails after the first ran
+        with self.assertRaises(AmmError):
+            router.swap("q_to_m", 190_000)
+        del pools[1].swap
+        self.assertEqual([state(p) for p in pools], before)
+
+    def test_oracle_broadcast_halts_and_clears_together(self):
+        pools = [make_pool(5), make_pool(30)]
+        router = TierRouter(pools)
+        accepted = router.update_oracle(Fraction(5, 2))
+        self.assertEqual(accepted, {5: False, 30: False})
+        self.assertTrue(all(p.halted for p in pools))
+        accepted = router.update_oracle(Fraction(5, 2),
+                                        corroborated=True)
+        self.assertEqual(accepted, {5: True, 30: True})
+        self.assertTrue(all(not p.halted for p in pools))
+        self.assertEqual({p.oracle_price for p in pools},
+                         {Fraction(25, 4)})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -73,8 +73,8 @@ staying owed.
 
 Honest limits -- emulation, not deployment: one pool, the
 tick grid is linear in sqrt price (not v3's log grid; see
-above), fee tiers are per-pool creation parameters with no
-multi-pool routing across tiers, no
+above), fee tiers are per-pool creation parameters
+(routing across tiers lives in ``amm_router.py``), no
 rollup/token contracts/MEV model, no
 timestamps (TWAP and breaker windows are caller inputs),
 insurance collection has no authorisation model, positions

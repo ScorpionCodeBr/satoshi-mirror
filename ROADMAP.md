@@ -3548,6 +3548,31 @@
   here. 8 new Python tests. Next attackable: the Phase 2
   success-criterion measurement over a longer emulated
   run, or multi-tier routing comparison.
+- Emulated multi-tier routing DONE 2026-12-16 (Mirror
+  loop): `prototype/amm_router.py` -- one `RangePool` per
+  fee tier for a single symbol, all on one oracle price.
+  `quote` compares every single pool, every pair split on
+  a coarse fraction grid and an equal split across all
+  live tiers, mutating nothing; a leg is eligible only if
+  its pool is unhalted, quotes and passes the 1% depeg
+  guard, so a split routes inside the guard where any
+  single pool breaches it, and the quote reports the best
+  single pool, the split gain over it and each refused
+  tier's reason (no route is explained, never silent).
+  Winner: highest output, ties to fewer legs / lower fee /
+  lower tiers. `swap` executes the legs atomically at
+  their quoted outputs -- any leg failure restores every
+  pool byte-for-byte -- and `update_oracle` broadcasts to
+  all tiers so they cannot drift onto different oracle
+  prices through the router. Honest limits: coarse
+  pair-split grid plus equal split, not a proven-optimal
+  continuous allocation (a finer optimiser can only
+  improve the quoted output); no cross-asset routing
+  (amm_testnet two-hop owns that), no MEV/rollup model;
+  which tiers an asset launches at is not decided here.
+  12 new Python tests. Next attackable: the Phase 2
+  success-criterion measurement over a longer emulated
+  run.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
