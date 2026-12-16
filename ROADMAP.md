@@ -4181,6 +4181,52 @@
   steps, compressing their ordering; spot/perp sub-fund
   sharing remains an open design question, launch gates
   unchanged. 2 new Python tests (957 total).
+- Factor-specific post-crash cluster loading amplification
+  on the shared path DONE 2026-12-16 (Mirror loop): the
+  named honest limit from the cluster round is closed --
+  ordinary hours inside a post-crash cluster now amplify
+  only the crashed factor's loading (x3/2 for the first
+  24h, x5/4 for the next 24h, effective |beta| capped at
+  1.00; assumed parameters, not estimated), while the
+  other factor's loading stays at its calm value: in a
+  BTC crash's cluster mQQQ crypto 0.20 -> 0.30 -> 0.25
+  and mMXRF11 0.03 -> 0.045 -> 0.0375 with equity
+  loadings calm, in an equity crash's cluster mSPY
+  equity 0.60 -> 0.90 -> 0.75, mQQQ 0.90 capped at 1.00
+  in both steps, BTC equity 0.25 -> 0.375 -> 0.3125 with
+  crypto loadings calm, zero loading immune, sign
+  preserved. If clusters from both factors overlap, each
+  factor takes its own largest multiplier independently
+  (crypto second window x5/4 with equity first window
+  x3/2 at the same hour; never compounding within a
+  factor -- the default schedules never overlap, so the
+  overlap rule is exercised with stated test schedules).
+  Precedence is unchanged: a scheduled crash or recovery
+  hour takes no cluster amplification even inside an
+  earlier cluster, propagation and asset jumps are never
+  cluster-amplified (jumps still land exactly), the
+  factor-blind volatility scale (x2, then x3/2, largest
+  wins) is unchanged, and draws are still consumed
+  schedule-independently. Default composed criterion run
+  still passes, counts moved with the path: spot 15,117
+  swaps (3 refused, 3 halts, 7 liquidations, worst
+  deviation about 10.03 bps, no draw), perps 1,883
+  funding settlements (2 clamped, 19
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 154 settled / 7 open; 26 liquidations in
+  total (was 27 when both factors amplified whichever
+  crashed -- one fewer spot liquidation on the less
+  correlated cluster path, a path effect, not a safety
+  proof), final BTC US$ 72,220 in every book, all
+  conservation exact. Honest limits: assumed two-step
+  parameters, not an estimated regime-switching/GARCH
+  fit; cross-factor spillover of the correlation
+  elevation is now zero by assumption, and the 1.00 cap
+  binds the high equity loadings in both steps of an
+  equity cluster, compressing their ordering; spot/perp
+  sub-fund sharing remains an open design question,
+  launch gates unchanged. 2 new Python tests (959
+  total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

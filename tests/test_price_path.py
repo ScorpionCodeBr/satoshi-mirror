@@ -20,7 +20,7 @@ from price_path import (  # noqa: E402
     CRYPTO_FACTOR_BPS, EQUITY_FACTOR_BPS, EQUITY_MOVES,
     IDIOSYNCRATIC_BPS,
     SYMBOLS, PricePath, PricePathError,
-    _cluster_loading_multiplier, _decomposed_bps,
+    _cluster_loading_multipliers, _decomposed_bps,
     _effective_beta_hundredths, _ordinary_composed_bps,
     _propagated_bps, _vol_multiplier,
     check_price_path, generate_price_path)
@@ -467,27 +467,41 @@ class TestFactorModel(unittest.TestCase):
 
     def test_cluster_loading_amplification_schedule(self):
         # Ordinary hours inside a post-crash cluster amplify
-        # both loadings x3/2 for 24h, then x5/4 for 24h --
-        # the same windows as the volatility cluster, the
-        # excess over calm halving at the second step --
-        # after each scheduled crash (BTC 1000/1700, equity
-        # 1300). Crash hours, recovery hours and calm hours
-        # amplify nothing.
-        for hour, expected in ((999, 1), (1000, 1),
-                               (1001, Fraction(3, 2)),
-                               (1024, Fraction(3, 2)),
-                               (1025, Fraction(5, 4)),
-                               (1048, Fraction(5, 4)), (1049, 1),
-                               (1100, 1), (1101, 1), (1299, 1),
-                               (1300, 1), (1301, Fraction(3, 2)),
-                               (1325, Fraction(5, 4)),
-                               (1348, Fraction(5, 4)), (1349, 1),
-                               (1350, 1), (1351, 1),
-                               (1701, Fraction(3, 2)),
-                               (1725, Fraction(5, 4)), (1749, 1),
-                               (1800, 1), (1801, 1)):
-            self.assertEqual(_cluster_loading_multiplier(hour),
-                             Fraction(expected), hour)
+        # only the crashed factor's loading x3/2 for 24h,
+        # then x5/4 for 24h -- the same windows as the
+        # volatility cluster, the excess over calm halving
+        # at the second step -- after each scheduled crash
+        # (BTC 1000/1700 crypto, equity 1300). The other
+        # factor stays calm (1) throughout; crash hours,
+        # recovery hours and calm hours amplify nothing.
+        # Expected pairs are (crypto, equity).
+        one, first, second = Fraction(1), Fraction(3, 2), \
+            Fraction(5, 4)
+        for hour, expected in ((999, (one, one)),
+                               (1000, (one, one)),
+                               (1001, (first, one)),
+                               (1024, (first, one)),
+                               (1025, (second, one)),
+                               (1048, (second, one)),
+                               (1049, (one, one)),
+                               (1100, (one, one)),
+                               (1101, (one, one)),
+                               (1299, (one, one)),
+                               (1300, (one, one)),
+                               (1301, (one, first)),
+                               (1324, (one, first)),
+                               (1325, (one, second)),
+                               (1348, (one, second)),
+                               (1349, (one, one)),
+                               (1350, (one, one)),
+                               (1351, (one, one)),
+                               (1701, (first, one)),
+                               (1725, (second, one)),
+                               (1749, (one, one)),
+                               (1800, (one, one)),
+                               (1801, (one, one))):
+            self.assertEqual(_cluster_loading_multipliers(hour),
+                             expected, hour)
         # Precedence: a scheduled crash/recovery hour takes
         # no cluster amplification even inside an earlier
         # crash's cluster, so nothing stacks on the crash
@@ -495,14 +509,13 @@ class TestFactorModel(unittest.TestCase):
         # the propagation tests) and recoveries stay calm.
         for hour in (1001, 1025, 1301):
             self.assertEqual(
-                _cluster_loading_multiplier(
+                _cluster_loading_multipliers(
                     hour, scheduled_shock=True),
-                Fraction(1), hour)
+                (one, one), hour)
         # Effective loadings, exact: decay step, cap at
         # |beta| 1.00 in both steps for the high equity
         # loadings, BTC's crypto loading already at the cap,
         # zero immune, sign preserved, calm untouched.
-        first, second = Fraction(3, 2), Fraction(5, 4)
         self.assertEqual(_effective_beta_hundredths(60, first), 90)
         self.assertEqual(_effective_beta_hundredths(60, second), 75)
         self.assertEqual(_effective_beta_hundredths(90, first), 100)
@@ -518,21 +531,75 @@ class TestFactorModel(unittest.TestCase):
         self.assertEqual(
             _effective_beta_hundredths(90, Fraction(1)), 90)
 
+    def test_factor_specific_cluster_overlap_independent(self):
+        # The default schedules' clusters never overlap, so
+        # exercise the overlapping case with stated
+        # schedules: a BTC crash at hour 100 and an equity
+        # crash at hour 120. Each factor takes its own
+        # largest multiplier independently -- at hour 130
+        # the crypto cluster is in its second window (x5/4)
+        # while the equity cluster is in its first (x3/2).
+        one, first, second = Fraction(1), Fraction(3, 2), \
+            Fraction(5, 4)
+        btc_moves = {100: -2_000, 110: 1_200}
+        equity_moves = {120: -1_000, 200: 600}
+        for hour, expected in ((100, (one, one)),
+                               (101, (first, one)),
+                               (120, (first, one)),
+                               (121, (first, first)),
+                               (125, (second, first)),
+                               (130, (second, first)),
+                               (145, (second, second)),
+                               (149, (one, second)),
+                               (169, (one, one)),
+                               (201, (one, one))):
+            self.assertEqual(
+                _cluster_loading_multipliers(
+                    hour, btc_moves=btc_moves,
+                    equity_moves=equity_moves),
+                expected, hour)
+        # Overlapping crashes in the SAME factor take the
+        # largest multiplier, never compounding: crashes
+        # at 100 and 120 give x3/2 at hour 130 (ages 30 and
+        # 10), not x5/4 x3/2.
+        self.assertEqual(
+            _cluster_loading_multipliers(
+                130, btc_moves={100: -2_000, 120: -2_500},
+                equity_moves={}),
+            (first, one))
+        # A sub-crash scheduled move in either factor opens
+        # no cluster for that factor.
+        self.assertEqual(
+            _cluster_loading_multipliers(
+                101, btc_moves={100: -999},
+                equity_moves={100: -999}),
+            (one, one))
+        # Scheduled-shock precedence beats an overlap too.
+        self.assertEqual(
+            _cluster_loading_multipliers(
+                130, scheduled_shock=True,
+                btc_moves=btc_moves, equity_moves=equity_moves),
+            (one, one))
+
     def test_cluster_loading_amplification_composed_exact(self):
-        # Exact composed moves. Uncapped loadings (0.10,
-        # 0.60), factors +20/+20, no idiosyncratic: calm
-        # 2 + 12 = 14 bps; first cluster window loadings
-        # (0.15, 0.90) give 3 + 18 = 21, then vol x2 = 42;
-        # second window (0.125, 0.75) gives 2.5 + 15 =
-        # 17.5, rounded half away to 18, then vol x3/2 =
-        # 27 -- correlation and volatility both decay.
+        # Exact composed moves with both multipliers
+        # applied (the overlapping-clusters shape).
+        # Uncapped loadings (0.10, 0.60), factors +20/+20,
+        # no idiosyncratic: calm 2 + 12 = 14 bps; first
+        # cluster window loadings (0.15, 0.90) give
+        # 3 + 18 = 21, then vol x2 = 42; second window
+        # (0.125, 0.75) gives 2.5 + 15 = 17.5, rounded
+        # half away to 18, then vol x3/2 = 27 --
+        # correlation and volatility both decay.
         self.assertEqual(_ordinary_composed_bps(
-            10, 60, 20, 20, 0, Fraction(1), Fraction(1)), 14)
+            10, 60, 20, 20, 0, Fraction(1),
+            (Fraction(1), Fraction(1))), 14)
         self.assertEqual(_ordinary_composed_bps(
-            10, 60, 20, 20, 0, Fraction(2), Fraction(3, 2)), 42)
+            10, 60, 20, 20, 0, Fraction(2),
+            (Fraction(3, 2), Fraction(3, 2))), 42)
         self.assertEqual(_ordinary_composed_bps(
             10, 60, 20, 20, 0, Fraction(3, 2),
-            Fraction(5, 4)), 27)
+            (Fraction(5, 4), Fraction(5, 4))), 27)
         # The cap binds inside the composition: mQQQ
         # loadings (0.20, 0.90), factors +20/+10, idio +5.
         # Calm 4 + 9 + 5 = 18; first window effective
@@ -542,19 +609,23 @@ class TestFactorModel(unittest.TestCase):
         # 5 is vol-scaled but never loading-amplified --
         # the two cluster effects stay distinct.
         self.assertEqual(_ordinary_composed_bps(
-            20, 90, 20, 10, 5, Fraction(1), Fraction(1)), 18)
+            20, 90, 20, 10, 5, Fraction(1),
+            (Fraction(1), Fraction(1))), 18)
         self.assertEqual(_ordinary_composed_bps(
-            20, 90, 20, 10, 5, Fraction(2), Fraction(3, 2)), 42)
+            20, 90, 20, 10, 5, Fraction(2),
+            (Fraction(3, 2), Fraction(3, 2))), 42)
         self.assertEqual(_ordinary_composed_bps(
             20, 90, 20, 10, 5, Fraction(3, 2),
-            Fraction(5, 4)), 30)
+            (Fraction(5, 4), Fraction(5, 4))), 30)
         # A zero loading pair takes no factor move however
         # wide the factors and however deep the cluster:
         # only its idiosyncratic draw, vol-scaled, remains.
         self.assertEqual(_ordinary_composed_bps(
-            0, 0, 22, -22, 7, Fraction(2), Fraction(3, 2)), 14)
+            0, 0, 22, -22, 7, Fraction(2),
+            (Fraction(3, 2), Fraction(1))), 14)
         self.assertEqual(_ordinary_composed_bps(
-            0, 0, 22, -22, 7, Fraction(1), Fraction(1)), 7)
+            0, 0, 22, -22, 7, Fraction(1),
+            (Fraction(1), Fraction(1))), 7)
         # On the generated path a zero-pair series with no
         # idiosyncratic noise never moves at all -- cluster
         # hours and scheduled propagation included -- while
@@ -584,6 +655,66 @@ class TestFactorModel(unittest.TestCase):
                         full.asset_at("mQQQ", 1440))
         self.assertLess(abs(jump - Fraction(1035, 1000)),
                         Fraction(1, 1000))
+
+    def test_factor_specific_cluster_composed_exact(self):
+        # Only the crashed factor's loading amplifies; the
+        # other stays calm. Loadings (0.10, 0.60), factors
+        # +20/+20, no idiosyncratic, calm move 14 bps.
+        one, first, second = Fraction(1), Fraction(3, 2), \
+            Fraction(5, 4)
+        # Crypto crash cluster, first window: loadings
+        # (0.15, 0.60 calm) give 3 + 12 = 15, vol x2 = 30
+        # -- against 42 if both amplified.
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, Fraction(2), (first, one)), 30)
+        # Equity crash cluster, first window: loadings
+        # (0.10 calm, 0.90) give 2 + 18 = 20, vol x2 = 40.
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, Fraction(2), (one, first)), 40)
+        # Second windows decay per factor: crypto-only
+        # (0.125, 0.60) gives 2.5 + 12 = 14.5 -> 15 half
+        # away, vol x3/2 = 22.5 -> 23; equity-only
+        # (0.10, 0.75) gives 2 + 15 = 17, vol x3/2 = 26.
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, Fraction(3, 2),
+            (second, one)), 23)
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, Fraction(3, 2),
+            (one, second)), 26)
+        # Overlapping clusters at different steps compose
+        # independently: crypto x5/4 with equity x3/2
+        # gives loadings (0.125, 0.90), 2.5 + 18 = 20.5
+        # -> 21, vol x2 = 42.
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, Fraction(2),
+            (second, first)), 42)
+        # Cap binds only on the amplified factor: mQQQ
+        # (0.20, 0.90), factors +20/+10, idio +5. Crypto
+        # cluster: (0.30, 0.90 calm) 6 + 9 + 5 = 20,
+        # vol x2 = 40. Equity cluster: (0.20 calm, 1.00
+        # capped) 4 + 10 + 5 = 19, vol x2 = 38.
+        self.assertEqual(_ordinary_composed_bps(
+            20, 90, 20, 10, 5, Fraction(2), (first, one)), 40)
+        self.assertEqual(_ordinary_composed_bps(
+            20, 90, 20, 10, 5, Fraction(2), (one, first)), 38)
+        # Sign preserved under the cap, zero immune on the
+        # crashed factor, calm factor untouched: loadings
+        # (-0.90, 0.60), factors +20/+20. Crypto cluster
+        # caps at -1.00: -20 + 12 = -8, vol x2 = -16.
+        # Equity cluster: -18 + 18 = 0 exactly.
+        self.assertEqual(_ordinary_composed_bps(
+            -90, 60, 20, 20, 0, Fraction(2), (first, one)), -16)
+        self.assertEqual(_ordinary_composed_bps(
+            -90, 60, 20, 20, 0, Fraction(2), (one, first)), 0)
+        # A zero loading on the crashed factor takes no
+        # amplification; the calm other factor still moves
+        # the series: (0, 0.60) in a crypto cluster gives
+        # 12 bps at vol x1, (0.10, 0) in an equity cluster
+        # gives 2 bps.
+        self.assertEqual(_ordinary_composed_bps(
+            0, 60, 20, 20, 0, Fraction(1), (first, one)), 12)
+        self.assertEqual(_ordinary_composed_bps(
+            10, 0, 20, 20, 0, Fraction(1), (one, first)), 2)
 
     def test_zero_crypto_loading_takes_no_propagation(self):
         # A stated zero crypto loading is immune to the
