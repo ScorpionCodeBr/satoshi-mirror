@@ -3621,6 +3621,35 @@
   auto-liquidation / mint-redeem Mirror Chain slice, which
   is what would turn insurance draws from inputs into
   modelled events.
+- Emulated auto-liquidation / mint-redeem DONE 2026-12-16
+  (Mirror loop): `prototype/mirror_chain.py` is the engine the
+  criterion judge was missing -- mint locks target-CR collateral
+  (A 180% / B 210% / C 250%) with the 0.10% fee split 50% to the
+  class insurance sub-fund (per-class, owner decision 2026-12-16)
+  and 50% treasury; partial redeem releases exactly the redeemed
+  value less fee (ratio can only rise), full redeem releases all
+  collateral less fee; top-up anytime; emergency pause halts
+  minting only, never redeem/top-up/liquidation. Liquidation is
+  permissionless at or below the class line (inclusive) and
+  partial by design: the keeper burns notional
+  x = (T*D - C) / (T - 1.01) and receives 1.01x of collateral
+  (1.00% bonus), restoring the survivor to exactly target --
+  verified at BTC -25% flat (135% -> 180%, no draw). When x would
+  meet the whole debt the position closes in full and any gap
+  below 100% is a modelled draw on that class's sub-fund only,
+  residual recorded as that class's haircut: the WHITEPAPER.md
+  section 3.4 simultaneous shock (BTC -50%, asset +10%, class A
+  at 81.82%) now produces its draw from the engine instead of
+  fault injection, and an exhausted sub-fund leaves the haircut
+  with the class, never another class. Exact Fraction qBTC
+  accounting with a conservation proof (inflow = held + outflow)
+  checked in every test. Honest limits: emulation only -- no
+  rollup/L1 movement, caller-supplied prices (no attestation
+  verification), no keeper market/gas, no short positions yet.
+  15 new Python tests (866 total). Next attackable: wire the
+  engine into the Phase 2 long run so the 2,160-hour criterion
+  is judged over modelled positions (mint/top-up/liquidation
+  flow), not only AMM pools with an injected draw.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

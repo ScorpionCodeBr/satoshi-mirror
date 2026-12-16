@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Emulated Mirror Chain mint/redeem + auto-liquidation engine.
+
+ROADMAP.md Phase 2: "7-of-11 FROST oracle ..., auto-liquidation,
+mint/redeem on a Mirror Chain testnet". The oracle slices and the
+success-criterion judge (``phase2_run.py``) exist; what was missing
+is the engine whose shortfalls would *produce* an insurance draw.
+Until now a draw was an injected input event. This module models
+the events themselves, under the decided parameters
+(``decisions.py`` / WHITEPAPER.md sections 3, 7.1, 9.1, 10):
+
+- ``mint``: lock qBTC worth target-CR x V (class tiers A 180%,
+  B 210%, C 250%), pay the 0.10% mint fee (50% to the class
+  insurance sub-fund, 50% treasury), receive V of mASSET debt.
+- ``redeem`` (partial or full close): burn debt worth V, release
+  qBTC worth V minus the 0.10% redeem fee (same split). Releasing
+  exactly V against V of debt can only raise the ratio, so a
+  partial close never endangers the position; a full close
+  releases all remaining collateral minus the fee. Redemption is
+  never halted by an emergency pause.
+- ``top_up``: add collateral at any time, never halted.
+- ``liquidate``: permissionless, at or below the class liquidation
+  line (inclusive, WHITEPAPER.md section 3.4). Partial by design:
+  the keeper burns debt notional x and receives collateral worth
+  1.01x (the 1.00% keeper bonus), with x solved so the surviving
+  position sits exactly at the class target ratio:
+  (C - 1.01x) / (D - x) = T  =>  x = (T*D - C) / (T - 1.01).
+  When that x would meet or exceed the whole debt (collateral at
+  or below ~101% of debt), the position closes in full: the
+  keeper takes the collateral (bonus capped by what exists), and
+  any gap below 100% is a modelled insurance draw on that class's
+  sub-fund only (per-class, owner decision 2026-12-16); whatever
+  the sub-fund cannot pay is recorded as a residual haircut for
+  that class's holders, never socialised to another class.
+- Emergency pause (``decisions.pause_decision``): a qualifying
+  trigger with >= 7 of 11 attestations halts minting only;
+  redeem, top-up and liquidation keep running.
+
+All amounts are exact ``Fraction`` qBTC units / mASSET units;
+prices enter as integer USD cents (BTC and asset). Every flow is
+booked so ``conservation_check`` can prove no qBTC is created or
+destroyed inside the emulation: collateral locked plus fees and
+top-ups in equals position collateral + insurance + treasury +
+everything paid out.
+
+Honest limits -- emulation only: no rollup, no L1 vault movement,
+no oracle attestation verification (prices are caller-supplied
+inputs, as in ``amm_testnet.py``), no keeper market or gas, no
+short positions (the sign-flipped twin of section 3.1 is not
+modelled here), logical calls not wall-clock. Nothing here moves
+real money or touches mainnet.
+"""
+
+from fractions import Fraction
+
+try:
+    from prototype import decisions as D
+except ImportError:  # running inside prototype/ directly
+    import decisions as D
+
+MINT_FEE_BPS = 10          # 0.10% (WHITEPAPER.md section 9.1)
+REDEEM_FEE_BPS = 10        # 0.10%
+INSURANCE_FEE_SHARE_BPS = 5_000   # 50% of mint/redeem fees (section 10.2)
+KEEPER_BONUS_BPS = 100     # 1.00% of liquidated notional (section 10.1)
+SAT = Fraction(1, 100_000_000)
+
+
+class MirrorChainError(Exception):
+    pass
+
+
+class Position:
+    __slots__ = ("pid", "owner", "symbol", "asset_class",
+                 "collateral", "debt_units", "closed")
+
+    def __init__(self, pid, owner, symbol, asset_class,
+                 collateral, debt_units):
+        self.pid = pid
+        self.owner = owner
+        self.symbol = symbol
+        self.asset_class = asset_class
+        self.collateral = collateral      # qBTC, Fraction
+        self.debt_units = debt_units      # mASSET units, Fraction
+        self.closed = False
+
+
+class MirrorChain:
+    """One emulated chain: positions, per-class insurance, treasury."""
+
+    def __init__(self):
+        self.positions = {}
+        self._next_pid = 1
+        self.insurance = {c: Fraction(0) for c in D.CLASSES}  # qBTC
+        self.treasury = Fraction(0)                            # qBTC
+        self.paused = False
+        self.events = []        # dicts: kind, symbol, class, amounts
+        self._in = Fraction(0)  # qBTC that entered from outside
+        self._out = Fraction(0)  # qBTC paid out to owners/keepers
+
+    # -- prices ---------------------------------------------------
+    @staticmethod
+    def _check_prices(btc_usd_cents, asset_usd_cents):
+        if btc_usd_cents <= 0 or asset_usd_cents <= 0:
+            raise MirrorChainError("prices must be positive cents")
+
+    def debt_cents(self, pos, asset_usd_cents):
+        return pos.debt_units * asset_usd_cents
+
+    def collateral_cents(self, pos, btc_usd_cents):
+        return pos.collateral * btc_usd_cents
+
+    def ratio_bps(self, pos, btc_usd_cents, asset_usd_cents):
+        """Collateral ratio in bps (Fraction); None if no debt."""
+        debt = self.debt_cents(pos, asset_usd_cents)
+        if debt == 0:
+            return None
+        return self.collateral_cents(pos, btc_usd_cents) * D.BPS / debt
+
+    def liquidatable(self, pos, btc_usd_cents, asset_usd_cents):
+        if pos.closed or pos.debt_units == 0:
+            return False
+        ratio = self.ratio_bps(pos, btc_usd_cents, asset_usd_cents)
+        return ratio <= D.CR_LIQUIDATION_BPS[pos.asset_class]
+
+    # -- fees -----------------------------------------------------
+    def _book_fee(self, asset_class, fee_qbtc):
+        to_insurance = fee_qbtc * INSURANCE_FEE_SHARE_BPS / D.BPS
+        self.insurance[asset_class] += to_insurance
+        self.treasury += fee_qbtc - to_insurance
+        return to_insurance
+
+    # -- lifecycle ------------------------------------------------
+    def mint(self, owner, symbol, asset_class, value_cents,
+             btc_usd_cents, asset_usd_cents):
+        """Lock target-CR collateral, pay the mint fee, open a position.
+
+        ``value_cents`` is the mASSET notional minted. The minter
+        supplies collateral plus fee from outside; both are booked
+        as inflow. Returns the new position id.
+        """
+        D._check_class(asset_class)
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        if self.paused:
+            raise MirrorChainError("minting halted by emergency pause")
+        if value_cents <= 0:
+            raise MirrorChainError("mint value must be positive")
+        collateral_cents = (Fraction(value_cents)
+                            * D.CR_TARGET_BPS[asset_class] / D.BPS)
+        collateral = collateral_cents / btc_usd_cents
+        fee = Fraction(value_cents) * MINT_FEE_BPS / D.BPS / btc_usd_cents
+        self._in += collateral + fee
+        self._book_fee(asset_class, fee)
+        pid = self._next_pid
+        self._next_pid += 1
+        self.positions[pid] = Position(
+            pid, owner, symbol, asset_class, collateral,
+            Fraction(value_cents) / asset_usd_cents)
+        self.events.append({"kind": "mint", "pid": pid, "symbol": symbol,
+                            "class": asset_class,
+                            "value_cents": Fraction(value_cents)})
+        return pid
+
+    def top_up(self, pid, qbtc):
+        pos = self._open(pid)
+        if qbtc <= 0:
+            raise MirrorChainError("top-up must be positive")
+        pos.collateral += qbtc
+        self._in += qbtc
+        self.events.append({"kind": "top_up", "pid": pid,
+                            "symbol": pos.symbol, "class": pos.asset_class,
+                            "qbtc": qbtc})
+
+    def redeem(self, pid, value_cents, btc_usd_cents, asset_usd_cents):
+        """Burn debt worth ``value_cents``; release collateral minus fee.
+
+        A partial close releases exactly the redeemed value (less
+        fee), which raises the surviving ratio. Redeeming the full
+        debt releases all remaining collateral (less fee) and
+        closes the position. Never halted by a pause. Returns the
+        qBTC paid to the owner.
+        """
+        pos = self._open(pid)
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        debt = self.debt_cents(pos, asset_usd_cents)
+        if value_cents <= 0 or value_cents > debt:
+            raise MirrorChainError("redeem value outside (0, debt]")
+        fee = Fraction(value_cents) * REDEEM_FEE_BPS / D.BPS / btc_usd_cents
+        if value_cents == debt:
+            released = pos.collateral
+            pos.collateral = Fraction(0)
+            pos.debt_units = Fraction(0)
+            pos.closed = True
+        else:
+            released = Fraction(value_cents) / btc_usd_cents
+            pos.collateral -= released
+            pos.debt_units -= Fraction(value_cents) / asset_usd_cents
+        if released < fee:
+            raise MirrorChainError("collateral does not cover redeem fee")
+        self._book_fee(pos.asset_class, fee)
+        paid = released - fee
+        self._out += paid
+        self.events.append({"kind": "redeem", "pid": pid,
+                            "symbol": pos.symbol, "class": pos.asset_class,
+                            "value_cents": Fraction(value_cents),
+                            "paid_qbtc": paid, "closed": pos.closed})
+        return paid
+
+    def liquidate(self, pid, btc_usd_cents, asset_usd_cents):
+        """Permissionless partial (or, when unavoidable, full) liquidation.
+
+        Returns a result dict. A modelled insurance draw, when the
+        collateral is below the debt, is booked against the class
+        sub-fund and reported in cents so the Phase 2 criterion
+        judge can consume it as an observed event, not an injection.
+        """
+        pos = self._open(pid)
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        if not self.liquidatable(pos, btc_usd_cents, asset_usd_cents):
+            raise MirrorChainError("position is above its liquidation line")
+        debt = self.debt_cents(pos, asset_usd_cents)          # cents
+        coll = self.collateral_cents(pos, btc_usd_cents)      # cents
+        target = Fraction(D.CR_TARGET_BPS[pos.asset_class], D.BPS)
+        bonus = Fraction(KEEPER_BONUS_BPS, D.BPS)
+        # x = (T*D - C) / (T - 1 - bonus); full close when x >= D.
+        x = (target * debt - coll) / (target - 1 - bonus)
+        draw_cents = Fraction(0)
+        haircut_cents = Fraction(0)
+        if x < debt:
+            keeper_cents = x * (1 + bonus)
+            pos.collateral -= keeper_cents / btc_usd_cents
+            pos.debt_units -= x / asset_usd_cents
+            full = False
+        else:
+            x = debt
+            keeper_cents = min(coll, debt * (1 + bonus))
+            shortfall = debt - coll
+            if shortfall > 0:
+                fund_cents = self.insurance[pos.asset_class] * btc_usd_cents
+                # Same rule as decisions.insurance_draw, kept exact
+                # for fractional cents: pay min(fund, shortfall),
+                # the residual is this class's haircut.
+                draw_cents = min(fund_cents, shortfall)
+                haircut_cents = shortfall - draw_cents
+                self.insurance[pos.asset_class] -= \
+                    draw_cents / btc_usd_cents
+                # The draw makes redeemers whole: it leaves the
+                # chain to the holders of the burned debt.
+                self._out += draw_cents / btc_usd_cents
+            pos.collateral -= keeper_cents / btc_usd_cents
+            # Any collateral above debt+bonus returns to the owner.
+            if pos.collateral > 0:
+                self._out += pos.collateral
+                pos.collateral = Fraction(0)
+            pos.debt_units = Fraction(0)
+            pos.closed = True
+            full = True
+        self._out += keeper_cents / btc_usd_cents
+        result = {"kind": "liquidation", "pid": pid, "symbol": pos.symbol,
+                  "class": pos.asset_class, "full": full,
+                  "liquidated_cents": x,
+                  "keeper_cents": keeper_cents,
+                  "draw_cents": draw_cents,
+                  "haircut_cents": haircut_cents,
+                  "closed": pos.closed}
+        self.events.append(result)
+        return result
+
+    def liquidate_all(self, prices):
+        """Liquidate every position at/below its line.
+
+        ``prices`` maps symbol -> (btc_usd_cents, asset_usd_cents).
+        Returns the list of liquidation results (possibly empty).
+        """
+        results = []
+        for pid in sorted(self.positions):
+            pos = self.positions[pid]
+            if pos.closed or pos.symbol not in prices:
+                continue
+            btc, asset = prices[pos.symbol]
+            if self.liquidatable(pos, btc, asset):
+                results.append(self.liquidate(pid, btc, asset))
+        return results
+
+    # -- pause ----------------------------------------------------
+    def set_pause(self, trigger, attesting_operators):
+        decision = D.pause_decision(trigger, attesting_operators)
+        self.paused = decision["paused"]
+        return decision
+
+    # -- accounting -----------------------------------------------
+    def _open(self, pid):
+        pos = self.positions.get(pid)
+        if pos is None or pos.closed:
+            raise MirrorChainError(f"no open position {pid}")
+        return pos
+
+    def class_supply_cents(self, asset_class, asset_prices):
+        """Open debt of one class at current asset prices, in cents."""
+        total = Fraction(0)
+        for pos in self.positions.values():
+            if not pos.closed and pos.asset_class == asset_class:
+                total += self.debt_cents(pos, asset_prices[pos.symbol])
+        return total
+
+    def insurance_target_met(self, asset_class, btc_usd_cents,
+                             asset_prices):
+        """Whether the class sub-fund holds its 5%-of-supply target."""
+        supply = self.class_supply_cents(asset_class, asset_prices)
+        target_cents = supply * D.INSURANCE_TARGET_BPS / D.BPS
+        return self.insurance[asset_class] * btc_usd_cents >= target_cents
+
+    def conservation_check(self):
+        """Inflow == held + outflow, exactly. Raises if not."""
+        held = (sum((p.collateral for p in self.positions.values()),
+                    Fraction(0))
+                + sum(self.insurance.values(), Fraction(0))
+                + self.treasury)
+        if self._in != held + self._out:
+            raise MirrorChainError(
+                f"conservation broken: in={self._in} held={held} "
+                f"out={self._out}")
+        return True
