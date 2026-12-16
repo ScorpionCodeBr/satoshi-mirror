@@ -3950,6 +3950,64 @@
   spot/perp sub-fund sharing across books remains an open
   design question not decided here, launch gates
   unchanged. 6 new Python tests (949 total).
+- Second factor (crypto + equity) on the shared price path
+  DONE 2026-12-16 (Mirror loop): `prototype/price_path.py`
+  hourly returns now decompose into two independent seeded
+  factors, crypto and equity (uniform +/-22 bps each),
+  plus per-series idiosyncratic noise (uniform +/-10 bps),
+  composed as round-half-away(crypto_beta x crypto_factor
+  + equity_beta x equity_factor + idiosyncratic) exact
+  integer bps on integer cents. Assumed (crypto, equity)
+  loadings in integer hundredths, illustrative and not
+  estimated: BTC (1.00, 0.25), mSPY (0.10, 0.60), mAAPL
+  (0.15, 0.75), mPETR4 (0.15, 0.85), mVALE3 (0.12, 0.80),
+  mMSFT (0.12, 0.70), mQQQ (0.20, 0.90), mMXRF11 (0.03,
+  0.15). Calibration keeps BTC hourly variance at about
+  216 bps^2 (168.7 + 0.0625 x 168.7 + 36.7), against 220
+  single-factor and 216.7 for the legacy +/-25 bps walk.
+  This fixes the single factor's backwards ordering -- it
+  conflated the crypto and equity markets: measured on
+  the default seed over 2,160 hours (scheduled hours
+  skipped), mSPY/mQQQ hourly-return correlation is 0.70
+  against BTC/mQQQ 0.36 and -0.00 with both factors off,
+  sign agreement 0.79 against 0.51, so equity-equity
+  correlation now materially exceeds BTC-equity
+  correlation and mMXRF11 is calmer. Pure-factor paths
+  prove the loadings: crypto-only moves BTC far more than
+  mSPY/mMXRF11, equity-only moves mQQQ more than BTC.
+  Zeroing both factor bounds recovers independent walks,
+  zeroing one factor plus idiosyncratic noise gives a
+  pure single-factor path, draws are consumed
+  schedule-independently (crypto, equity, BTC, then symbol
+  order; prefix property preserved), scheduled BTC moves
+  and asset jumps still replace the affected series
+  exactly (proven under +/-100 bps bounds) while other
+  series take their two-factor move, malformed parameters
+  (float/bool/out-of-range bounds, missing/extra/scalar/
+  wrong-length loadings, either beta beyond +/-3.00,
+  partial factor record) are refused, and the path records
+  both factor bounds and per-series loadings in
+  `summary()`. Default composed criterion run still
+  passes on the two-factor path, counts changed with the
+  path: spot 15,117 swaps (3 refused, 3 halts, 12
+  liquidations, worst deviation 10.03 bps, no draw),
+  perps 1,883 funding settlements (2 clamped, 18
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 161 opened / 154 settled / 7 open, 126
+  rolls, no cap bound; 30 liquidations in total, final
+  BTC US$ 73,960 in every book, all conservation exact.
+  Honest limits: seeded emulation, not market data; two
+  factors are still a simplification, loadings constant
+  and assumed rather than estimated, uniform draws with
+  no volatility clustering or crash-correlation regime,
+  and scheduled crashes still land as exact replacements
+  rather than factor shocks propagating through the
+  loadings -- propagating a scheduled crypto crash
+  through the small crypto loadings is the named next
+  step, now well-posed; spot/perp sub-fund sharing across
+  books remains an open design question not decided here,
+  launch gates unchanged. 1 net new Python test (950
+  total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

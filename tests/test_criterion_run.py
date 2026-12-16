@@ -26,7 +26,7 @@ class TestExtendedVerdict(unittest.TestCase):
         self.assertEqual(spot["swaps_executed"], 15_117)
         self.assertEqual(spot["swaps_refused"], 3)
         self.assertEqual(spot["halts"], 3)
-        self.assertEqual(spot["liquidations"], 7)
+        self.assertEqual(spot["liquidations"], 12)
         self.assertEqual(spot["insurance_draw_count"], 0)
         self.assertGreater(spot["max_deviation_bps"], 10)
         self.assertLess(spot["max_deviation_bps"], 11)
@@ -34,8 +34,8 @@ class TestExtendedVerdict(unittest.TestCase):
         self.assertEqual(perp["hours"], 2160)
         self.assertEqual(perp["funding_settlements"], 1_883)
         self.assertEqual(perp["funding_clamped"], 2)
-        self.assertEqual(perp["liquidations"], 14)
-        self.assertEqual(perp["reopenings"], 14)
+        self.assertEqual(perp["liquidations"], 18)
+        self.assertEqual(perp["reopenings"], 18)
         self.assertEqual(perp["positions_open"], 14)
         self.assertEqual(perp["insurance_draw_count"], 0)
         self.assertEqual(perp["haircut_total_cents"], 0)
@@ -52,17 +52,24 @@ class TestExtendedVerdict(unittest.TestCase):
                          Fraction(8_400_000))
         # One shared seeded path fed all three books: every
         # book ends at the path's final BTC/asset prices. Its
-        # hourly returns carry the common factor model
-        # (factor +/-20 bps, idiosyncratic +/-15 bps, assumed
-        # betas), which is why the liquidation counts above
-        # differ from the independent-walk path's 11/23/34.
+        # hourly returns carry the two-factor model (crypto
+        # and equity factors +/-22 bps each, idiosyncratic
+        # +/-10 bps, assumed (crypto, equity) loadings),
+        # which is why the liquidation counts above differ
+        # from the single-factor path's 7/14 and the
+        # independent-walk path's 11/23.
         path = result["price_path"]
         self.assertEqual((path["seed"], path["hours"]), (20261216, 2160))
-        self.assertEqual(path["factor_bps"], 20)
-        self.assertEqual(path["idiosyncratic_bps"], 15)
-        self.assertEqual(path["betas_hundredths"]["BTC"], 100)
-        self.assertEqual(path["betas_hundredths"]["mQQQ"], 90)
-        self.assertEqual(path["final_btc_cents"], 8_562_000)
+        self.assertEqual(path["crypto_factor_bps"], 22)
+        self.assertEqual(path["equity_factor_bps"], 22)
+        self.assertEqual(path["idiosyncratic_bps"], 10)
+        self.assertEqual(path["loadings_hundredths"]["BTC"],
+                         [100, 25])
+        self.assertEqual(path["loadings_hundredths"]["mQQQ"],
+                         [20, 90])
+        self.assertEqual(path["loadings_hundredths"]["mMXRF11"],
+                         [3, 15])
+        self.assertEqual(path["final_btc_cents"], 7_396_000)
         for book in (spot, perp, derivative):
             self.assertEqual(book["final_btc_cents"],
                              path["final_btc_cents"])
@@ -71,7 +78,7 @@ class TestExtendedVerdict(unittest.TestCase):
         totals = result["totals"]
         self.assertEqual(totals["insurance_draw_count"], 0)
         self.assertEqual(totals["haircut_total_cents"], 0)
-        self.assertEqual(totals["liquidations"], 21)
+        self.assertEqual(totals["liquidations"], 30)
         self.assertTrue(totals["conservation_ok"])
 
     def test_short_clean_window_is_incomplete_not_pass_or_fail(self):

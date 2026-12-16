@@ -25,29 +25,37 @@ Conventions, stated plainly:
   inception reads mark 0; a daily book's day ``d`` mark is
   hourly mark ``d * 24``.
 - Generation is deterministic from ``seed`` and each hour's
-  return decomposes into a common market factor plus
-  idiosyncratic noise: one seeded factor draw (uniform
-  +/-20 bps) is shared by BTC and every symbol in that
-  hour, each series loads on it with its own beta (BTC 1.00
-  by definition; assets 0.15-0.90, see
-  ``ASSET_BETA_HUNDREDTHS``), and each series adds its own
-  seeded idiosyncratic draw (uniform +/-15 bps). The
-  composed move is ``round_half_away(beta * factor +
-  idiosyncratic)`` in exact integer bps -- beta is carried
-  in integer hundredths, so the only rounding in the
-  decomposition is that one stated step (halves away from
-  zero, so up and down moves round symmetrically) -- then
-  applied to integer cents rounded half up as before. The
-  calibration keeps BTC's hourly variance where the old
-  independent +/-25 bps walk put it (uniform-draw variance
-  140 + 80 = 220 bps^2 against 216.7 before); assets with
-  beta below 1 are calmer than under the old walk, which
-  is the point of a loading: part of their old variance
-  was really the shared factor. Implied hourly correlations
-  run from about 0.15 (mMXRF11 against BTC) to about 0.61
-  (mQQQ against BTC). The betas are assumed, illustrative
-  loadings ordered by how cyclical each underlying is --
-  not estimated from any market data.
+  return decomposes into two independent common factors
+  plus idiosyncratic noise: a crypto factor and an equity
+  factor, each one seeded draw (uniform +/-22 bps) shared
+  by BTC and every symbol in that hour, each series loads
+  on both with its own pair of betas (see
+  ``ASSET_LOADINGS_HUNDREDTHS``; BTC loads 1.00 on crypto
+  and 0.25 on equity), and each series adds its own seeded
+  idiosyncratic draw (uniform +/-10 bps). The composed
+  move is ``round_half_away(crypto_beta * crypto_factor +
+  equity_beta * equity_factor + idiosyncratic)`` in exact
+  integer bps -- betas are carried in integer hundredths,
+  so the only rounding in the decomposition is that one
+  stated step (halves away from zero, so up and down moves
+  round symmetrically) -- then applied to integer cents
+  rounded half up as before. The calibration keeps BTC's
+  hourly variance where the old independent +/-25 bps walk
+  and the previous single-factor model put it (uniform-draw
+  variance about 168.7 + 0.0625 x 168.7 + 36.7, about 216
+  bps^2, against 220 single-factor and 216.7 for the legacy
+  walk). Two factors fix the single factor's backwards
+  ordering: it conflated the crypto and equity markets, so
+  BTC correlated with each equity about as strongly as
+  equities correlated with each other; now the equity
+  loadings (0.60-0.90 for the equity assets, BTC 0.25) make
+  equity-equity correlation exceed BTC-equity correlation,
+  the small crypto loadings (0.03-0.20) keep a crypto shock
+  mostly in BTC, and mMXRF11 (0.03 crypto, 0.15 equity) is
+  calmer than under the single factor. The loadings are
+  assumed, illustrative values ordered by how cyclical and
+  how crypto-exposed each underlying is -- not estimated
+  from any market data.
 - The scheduled corroborated stress both hourly drivers
   already shared replaces the decomposed move for the
   affected series that hour, exactly as it replaced the
@@ -57,8 +65,8 @@ Conventions, stated plainly:
   -300 at 2000 (the union of the spot and perp schedules;
   the derivative book previously applied the last three on
   days 30/60/83, now sampled at the day marks after those
-  hours). Every other series still takes its factor plus
-  idiosyncratic move that hour, and the seeded draws are
+  hours). Every other series still takes its two-factor
+  plus idiosyncratic move that hour, and the seeded draws are
   consumed whether or not a scheduled move lands, so the
   stream does not depend on the schedule. BTC is quantised
   to a US$ 10 grid so exact-Fraction margins dividing by
@@ -86,14 +94,16 @@ Conventions, stated plainly:
 
 Honest limits -- emulation only: a seeded path is not market
 data and proves nothing about real prices or real
-correlation; the factor model is a single-factor
-simplification (one factor conflates the crypto and equity
-markets, betas are constant and assumed rather than
+correlation; the factor model is a two-factor simplification
+(crypto and equity factors are still only two buckets for
+every market, betas are constant and assumed rather than
 estimated, factor and idiosyncratic draws are uniform and
 independent across hours, so there is no volatility
-clustering, no correlation regime change in a crash, and
+clustering and no correlation regime change in a crash, and
 the scheduled crashes still land as exact replacements
-rather than factor shocks propagating through the betas);
+rather than factor shocks propagating through the loadings
+-- propagating a scheduled crypto crash through the small
+crypto loadings is the named next step, now well-posed);
 the funding mark premium in the perp book and the spot
 book's uncorroborated-print halts are feed/book events, not
 prices, and stay in their drivers. Exact int/Fraction
@@ -118,20 +128,26 @@ WALK_BPS = 25                           # legacy independent-walk
                                         # that imported it; the
                                         # factor model below is
                                         # what generation uses now
-FACTOR_BPS = 20                         # common factor draw bound,
+CRYPTO_FACTOR_BPS = 22                  # crypto factor draw bound,
                                         # uniform +/- bps per hour
-IDIOSYNCRATIC_BPS = 15                  # per-series noise bound,
+EQUITY_FACTOR_BPS = 22                  # equity factor draw bound,
                                         # uniform +/- bps per hour
-BTC_BETA_HUNDREDTHS = 100               # BTC loads 1.00 by definition
-# Assumed factor loadings in integer hundredths (beta x 100),
-# ordered by cyclicality of the underlying: diversified mSPY
+IDIOSYNCRATIC_BPS = 10                  # per-series noise bound,
+                                        # uniform +/- bps per hour
+# Assumed factor loadings as (crypto, equity) pairs in integer
+# hundredths (beta x 100). BTC loads 1.00 on crypto by
+# definition and 0.25 on equity (risk-asset co-movement).
+# Equity assets load mostly on equity -- diversified mSPY
 # below single names, growth-heavy mQQQ highest, Brazilian
-# cyclicals high, the mMXRF11 real-estate fund near-flat.
+# cyclicals high, the mMXRF11 real-estate fund near-flat --
+# with small crypto loadings ordered by growth/tech exposure.
 # Illustrative emulation parameters, not estimated betas.
-ASSET_BETA_HUNDREDTHS = {"mSPY": 60, "mAAPL": 75,
-                         "mPETR4": 85, "mVALE3": 80,
-                         "mMSFT": 70, "mQQQ": 90,
-                         "mMXRF11": 15}
+BTC_LOADINGS_HUNDREDTHS = (100, 25)
+ASSET_LOADINGS_HUNDREDTHS = {
+    "mSPY": (10, 60), "mAAPL": (15, 75),
+    "mPETR4": (15, 85), "mVALE3": (12, 80),
+    "mMSFT": (12, 70), "mQQQ": (20, 90),
+    "mMXRF11": (3, 15)}
 _MAX_BETA_HUNDREDTHS = 300              # |beta| <= 3.00
 _MAX_DRAW_BPS = 1_000                   # factor/idiosyncratic bound cap
 BTC_MOVES = {1000: -2_000, 1100: 1_200,
@@ -182,17 +198,21 @@ def _round_half_away(value):
         // (2 * value.denominator)
 
 
-def _decomposed_bps(beta_hundredths, factor_bps,
-                    idiosyncratic_bps):
+def _decomposed_bps(crypto_beta_hundredths,
+                    equity_beta_hundredths, crypto_factor_bps,
+                    equity_factor_bps, idiosyncratic_bps):
     """One hour's composed move in exact integer bps.
 
-    ``beta * factor + idiosyncratic`` with beta in integer
+    ``crypto_beta * crypto_factor + equity_beta *
+    equity_factor + idiosyncratic`` with betas in integer
     hundredths, rounded half away from zero -- the stated
     rounding rule; everything downstream (bps applied to
     integer cents, half up) is unchanged.
     """
     return _round_half_away(
-        Fraction(beta_hundredths * factor_bps, 100)
+        Fraction(crypto_beta_hundredths * crypto_factor_bps
+                 + equity_beta_hundredths * equity_factor_bps,
+                 100)
         + idiosyncratic_bps)
 
 
@@ -217,48 +237,72 @@ def _check_beta(value, label):
     return value
 
 
-def _check_factor_params(factor_bps, idiosyncratic_bps, betas,
-                         symbols):
+def _check_loading_pair(value, label):
+    """One series' (crypto, equity) loadings, in hundredths."""
+    if isinstance(value, (str, bytes)):
+        raise PricePathError(
+            f"{label} must be a (crypto, equity) pair of "
+            f"integer hundredths, got {value!r}")
+    try:
+        pair = tuple(value)
+    except TypeError:
+        raise PricePathError(
+            f"{label} must be a (crypto, equity) pair of "
+            f"integer hundredths, got {value!r}") from None
+    if len(pair) != 2:
+        raise PricePathError(
+            f"{label} must be a (crypto, equity) pair, got "
+            f"{value!r}")
+    return (_check_beta(pair[0], f"{label} crypto beta"),
+            _check_beta(pair[1], f"{label} equity beta"))
+
+
+def _check_factor_params(crypto_factor_bps, equity_factor_bps,
+                         idiosyncratic_bps, loadings, symbols):
     """Validate factor parameters; return them normalised.
 
-    ``betas`` is a dict keyed by ``"BTC"`` plus each symbol,
-    in integer hundredths, covering exactly those series --
-    a missing or extra loading is refused, never defaulted
-    silently. Returns ``(factor_bps, idiosyncratic_bps,
-    betas_tuple)`` with the tuple aligned to
-    ``("BTC",) + symbols``.
+    ``loadings`` is a dict keyed by ``"BTC"`` plus each
+    symbol, each value a ``(crypto, equity)`` pair in
+    integer hundredths, covering exactly those series -- a
+    missing or extra loading is refused, never defaulted
+    silently. Returns ``(crypto_factor_bps,
+    equity_factor_bps, idiosyncratic_bps, loadings_tuple)``
+    with the tuple of pairs aligned to ``("BTC",) + symbols``.
     """
-    _check_draw_bound(factor_bps, "factor_bps")
+    _check_draw_bound(crypto_factor_bps, "crypto_factor_bps")
+    _check_draw_bound(equity_factor_bps, "equity_factor_bps")
     _check_draw_bound(idiosyncratic_bps, "idiosyncratic_bps")
     names = ("BTC",) + tuple(symbols)
-    if isinstance(betas, dict):
-        missing = [n for n in names if n not in betas]
-        extra = [n for n in betas if n not in names]
+    if isinstance(loadings, dict):
+        missing = [n for n in names if n not in loadings]
+        extra = [n for n in loadings if n not in names]
         if missing or extra:
             raise PricePathError(
-                f"betas must cover exactly {list(names)}; "
+                f"loadings must cover exactly {list(names)}; "
                 f"missing={missing} extra={extra}")
-        raw = [betas[n] for n in names]
+        raw = [loadings[n] for n in names]
     else:
-        if isinstance(betas, (str, bytes)):
+        if isinstance(loadings, (str, bytes)):
             raise PricePathError(
-                f"betas must be a dict by series or a sequence "
-                f"aligned with {list(names)}, got {betas!r}")
+                f"loadings must be a dict by series or a "
+                f"sequence aligned with {list(names)}, got "
+                f"{loadings!r}")
         try:
-            raw = list(betas)
+            raw = list(loadings)
         except TypeError:
             raise PricePathError(
-                f"betas must be a dict by series or a sequence "
-                f"aligned with {list(names)}, got {betas!r}") \
-                from None
+                f"loadings must be a dict by series or a "
+                f"sequence aligned with {list(names)}, got "
+                f"{loadings!r}") from None
         if len(raw) != len(names):
             raise PricePathError(
-                f"betas has {len(raw)} loadings for "
+                f"loadings has {len(raw)} entries for "
                 f"{len(names)} series {list(names)}")
     checked = tuple(
-        _check_beta(value, f"betas[{name}]")
+        _check_loading_pair(value, f"loadings[{name}]")
         for name, value in zip(names, raw))
-    return factor_bps, idiosyncratic_bps, checked
+    return (crypto_factor_bps, equity_factor_bps,
+            idiosyncratic_bps, checked)
 
 
 def _quantised_btc(cents):
@@ -294,14 +338,16 @@ class PricePath:
     ``asset_jumps`` records the scheduled jumps generation
     applied, as ``(hour, symbol, bps)`` triples, so consumers
     can report them without re-deriving the schedule.
-    ``factor_bps`` / ``idiosyncratic_bps`` /
-    ``betas_hundredths`` record the factor model generation
-    used (betas aligned with ``("BTC",) + symbols``, in
-    integer hundredths); a hand-built path leaves them
-    unspecified (``None`` / ``None`` / ``()``) rather than
-    claiming a model it was not generated from. Construction
-    validates everything and refuses malformed input before
-    any book runs.
+    ``crypto_factor_bps`` / ``equity_factor_bps`` /
+    ``idiosyncratic_bps`` / ``loadings_hundredths`` record
+    the two-factor model generation used (loadings are
+    ``(crypto, equity)`` pairs aligned with
+    ``("BTC",) + symbols``, in integer hundredths); a
+    hand-built path leaves them unspecified (``None`` /
+    ``None`` / ``None`` / ``()``) rather than claiming a
+    model it was not generated from. Construction validates
+    everything and refuses malformed input before any book
+    runs.
     """
 
     seed: int
@@ -310,9 +356,10 @@ class PricePath:
     btc_cents: tuple
     asset_cents: tuple
     asset_jumps: tuple = field(default=())
-    factor_bps: int = field(default=None)
+    crypto_factor_bps: int = field(default=None)
+    equity_factor_bps: int = field(default=None)
     idiosyncratic_bps: int = field(default=None)
-    betas_hundredths: tuple = field(default=())
+    loadings_hundredths: tuple = field(default=())
 
     def __post_init__(self):
         _require_int(self.seed, "price path seed")
@@ -375,33 +422,43 @@ class PricePath:
                     f"{list(symbols)}")
             _require_int(bps, "asset jump bps")
             jumps.append((hour, symbol, bps))
-        if self.factor_bps is None and \
+        loadings_given = self.loadings_hundredths != ()
+        if self.crypto_factor_bps is None and \
+                self.equity_factor_bps is None and \
                 self.idiosyncratic_bps is None and \
-                not self.betas_hundredths:
-            factor_bps = idiosyncratic_bps = None
-            betas = ()
-        elif self.factor_bps is None or \
+                not loadings_given:
+            crypto_factor_bps = equity_factor_bps = None
+            idiosyncratic_bps = None
+            loadings = ()
+        elif self.crypto_factor_bps is None or \
+                self.equity_factor_bps is None or \
                 self.idiosyncratic_bps is None or \
-                not self.betas_hundredths:
+                not loadings_given:
             raise PricePathError(
-                "factor_bps, idiosyncratic_bps and "
-                "betas_hundredths must be given together or "
-                "not at all; a partial factor record would "
-                "misstate how the path was generated")
+                "crypto_factor_bps, equity_factor_bps, "
+                "idiosyncratic_bps and loadings_hundredths "
+                "must be given together or not at all; a "
+                "partial factor record would misstate how "
+                "the path was generated")
         else:
-            factor_bps, idiosyncratic_bps, betas = \
-                _check_factor_params(self.factor_bps,
+            crypto_factor_bps, equity_factor_bps, \
+                idiosyncratic_bps, loadings = \
+                _check_factor_params(self.crypto_factor_bps,
+                                     self.equity_factor_bps,
                                      self.idiosyncratic_bps,
-                                     self.betas_hundredths,
+                                     self.loadings_hundredths,
                                      symbols)
         object.__setattr__(self, "symbols", symbols)
         object.__setattr__(self, "btc_cents", btc)
         object.__setattr__(self, "asset_cents", assets)
         object.__setattr__(self, "asset_jumps", tuple(jumps))
-        object.__setattr__(self, "factor_bps", factor_bps)
+        object.__setattr__(self, "crypto_factor_bps",
+                           crypto_factor_bps)
+        object.__setattr__(self, "equity_factor_bps",
+                           equity_factor_bps)
         object.__setattr__(self, "idiosyncratic_bps",
                            idiosyncratic_bps)
-        object.__setattr__(self, "betas_hundredths", betas)
+        object.__setattr__(self, "loadings_hundredths", loadings)
 
     # -- accessors ---------------------------------------------------
 
@@ -438,10 +495,14 @@ class PricePath:
             "symbols": list(self.symbols),
             "final_btc_cents": self.btc_cents[-1],
             "final_asset_cents": self.assets_at(self.hours),
-            "factor_bps": self.factor_bps,
+            "crypto_factor_bps": self.crypto_factor_bps,
+            "equity_factor_bps": self.equity_factor_bps,
             "idiosyncratic_bps": self.idiosyncratic_bps,
-            "betas_hundredths": dict(zip(
-                ("BTC",) + self.symbols, self.betas_hundredths)),
+            # Per-series [crypto, equity] loadings.
+            "loadings_hundredths": {
+                name: list(pair) for name, pair in zip(
+                    ("BTC",) + self.symbols,
+                    self.loadings_hundredths)},
         }
 
     # -- fault-injection transforms ----------------------------------
@@ -493,8 +554,10 @@ class PricePath:
                            hour + 1, bps, _quantised_btc)
         return PricePath(self.seed, self.hours, self.symbols, btc,
                          self.asset_cents, self.asset_jumps,
-                         self.factor_bps, self.idiosyncratic_bps,
-                         self.betas_hundredths)
+                         self.crypto_factor_bps,
+                         self.equity_factor_bps,
+                         self.idiosyncratic_bps,
+                         self.loadings_hundredths)
 
     def with_asset_shock(self, hour, symbol, bps, base_mark=None):
         """Copy with ``symbol``'s move into hour ``hour`` replaced."""
@@ -515,9 +578,10 @@ class PricePath:
             hour + 1, bps, None)
         return PricePath(self.seed, self.hours, self.symbols,
                          self.btc_cents, tuple(assets),
-                         self.asset_jumps, self.factor_bps,
+                         self.asset_jumps, self.crypto_factor_bps,
+                         self.equity_factor_bps,
                          self.idiosyncratic_bps,
-                         self.betas_hundredths)
+                         self.loadings_hundredths)
 
 
 def check_price_path(path, hours, symbols):
@@ -546,30 +610,37 @@ def check_price_path(path, hours, symbols):
 
 
 def generate_price_path(hours, seed, symbols=SYMBOLS,
-                        factor_bps=FACTOR_BPS,
+                        crypto_factor_bps=CRYPTO_FACTOR_BPS,
+                        equity_factor_bps=EQUITY_FACTOR_BPS,
                         idiosyncratic_bps=IDIOSYNCRATIC_BPS,
-                        betas=None):
+                        loadings=None):
     """Generate the shared seeded hourly path for ``hours``.
 
     Deterministic from ``seed``: same seed and parameters,
-    same path, mark for mark. Each hour draws one common
-    factor (uniform +/-``factor_bps``) shared by BTC and
-    every symbol, plus one idiosyncratic draw per series
-    (uniform +/-``idiosyncratic_bps``); a series' move is
-    ``round_half_away(beta * factor + idiosyncratic)`` bps
-    with its beta in integer hundredths (``betas`` keyed by
-    ``"BTC"`` plus each symbol; default BTC 1.00 and
-    ``ASSET_BETA_HUNDREDTHS``). ``factor_bps=0`` recovers
-    independent per-series walks and
-    ``idiosyncratic_bps=0`` a pure factor path, which is
-    how tests measure what the factor adds. Scheduled
-    stress replaces the affected series' composed move for
-    that hour exactly (same hours and magnitudes as before
-    the factor model); stress outside the window simply
-    does not land. Draws are consumed every hour whether or
-    not a scheduled move lands, in factor, BTC, then symbol
-    order, so the stream is schedule-independent and a
-    shorter generation is the prefix of a longer one.
+    same path, mark for mark. Each hour draws two
+    independent common factors -- crypto (uniform
+    +/-``crypto_factor_bps``) and equity (uniform
+    +/-``equity_factor_bps``) -- shared by BTC and every
+    symbol, plus one idiosyncratic draw per series (uniform
+    +/-``idiosyncratic_bps``); a series' move is
+    ``round_half_away(crypto_beta * crypto_factor +
+    equity_beta * equity_factor + idiosyncratic)`` bps with
+    its ``(crypto, equity)`` loadings in integer hundredths
+    (``loadings`` keyed by ``"BTC"`` plus each symbol;
+    default ``BTC_LOADINGS_HUNDREDTHS`` and
+    ``ASSET_LOADINGS_HUNDREDTHS``). Zeroing both factor
+    bounds recovers independent per-series walks; zeroing
+    one factor bound and the idiosyncratic bound gives a
+    pure single-factor path, which is how tests measure
+    what each factor adds. Scheduled stress replaces the
+    affected series' composed move for that hour exactly
+    (same hours and magnitudes as before the factor model;
+    every other series still takes its two-factor move);
+    stress outside the window simply does not land. Draws
+    are consumed every hour whether or not a scheduled
+    move lands, in crypto factor, equity factor, BTC, then
+    symbol order, so the stream is schedule-independent and
+    a shorter generation is the prefix of a longer one.
     Malformed factor parameters are refused before any
     mark is generated.
     """
@@ -581,29 +652,39 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
         raise PricePathError(
             f"no starting price for symbols {unknown}; the "
             f"shared path covers {list(SYMBOLS)}")
-    if betas is None:
-        betas = {"BTC": BTC_BETA_HUNDREDTHS}
-        betas.update({s: ASSET_BETA_HUNDREDTHS[s]
-                      for s in symbols})
-    factor_bps, idiosyncratic_bps, beta_tuple = \
-        _check_factor_params(factor_bps, idiosyncratic_bps,
-                             betas, symbols)
-    beta_of = dict(zip(("BTC",) + symbols, beta_tuple))
+    if loadings is None:
+        loadings = {"BTC": BTC_LOADINGS_HUNDREDTHS}
+        loadings.update({s: ASSET_LOADINGS_HUNDREDTHS[s]
+                         for s in symbols})
+    crypto_factor_bps, equity_factor_bps, idiosyncratic_bps, \
+        loadings_tuple = _check_factor_params(
+            crypto_factor_bps, equity_factor_bps,
+            idiosyncratic_bps, loadings, symbols)
+    loadings_of = dict(zip(("BTC",) + symbols, loadings_tuple))
     rng = random.Random(seed)
     btc = [BTC_START_CENTS]
     assets = {s: [ASSET_START_CENTS[s]] for s in symbols}
     jumps = []
     for hour in range(hours):
-        factor = rng.randint(-factor_bps, factor_bps)
+        crypto_factor = rng.randint(-crypto_factor_bps,
+                                    crypto_factor_bps)
+        equity_factor = rng.randint(-equity_factor_bps,
+                                    equity_factor_bps)
         idiosyncratic = {"BTC": rng.randint(
             -idiosyncratic_bps, idiosyncratic_bps)}
         for symbol in symbols:
             idiosyncratic[symbol] = rng.randint(
                 -idiosyncratic_bps, idiosyncratic_bps)
+
+        def composed(name):
+            crypto_beta, equity_beta = loadings_of[name]
+            return _decomposed_bps(crypto_beta, equity_beta,
+                                   crypto_factor, equity_factor,
+                                   idiosyncratic[name])
+
         btc_bps = BTC_MOVES.get(hour)
         if btc_bps is None:
-            btc_bps = _decomposed_bps(beta_of["BTC"], factor,
-                                      idiosyncratic["BTC"])
+            btc_bps = composed("BTC")
         btc.append(_quantised_btc(_moved(btc[-1], btc_bps))
                    if btc_bps else btc[-1])
         jump = ASSET_JUMPS.get(hour)
@@ -612,12 +693,12 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
                 bps = jump[1]
                 jumps.append((hour, symbol, bps))
             else:
-                bps = _decomposed_bps(beta_of[symbol], factor,
-                                      idiosyncratic[symbol])
+                bps = composed(symbol)
             assets[symbol].append(
                 _moved(assets[symbol][-1], bps) if bps
                 else assets[symbol][-1])
     return PricePath(seed, hours, symbols, tuple(btc),
                      {s: tuple(assets[s]) for s in symbols},
-                     tuple(jumps), factor_bps,
-                     idiosyncratic_bps, beta_tuple)
+                     tuple(jumps), crypto_factor_bps,
+                     equity_factor_bps, idiosyncratic_bps,
+                     loadings_tuple)

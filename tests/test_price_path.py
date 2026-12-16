@@ -15,10 +15,11 @@ from derivative_run import (  # noqa: E402
 from perp_run import PerpRunError, run_emulated_perps  # noqa: E402
 from phase2_run import Phase2Error, run_emulated_phase2  # noqa: E402
 from price_path import (  # noqa: E402
-    ASSET_BETA_HUNDREDTHS, ASSET_JUMPS, ASSET_START_CENTS,
-    BTC_BETA_HUNDREDTHS, BTC_MOVES, BTC_START_CENTS, FACTOR_BPS,
-    IDIOSYNCRATIC_BPS, SYMBOLS, PricePath, PricePathError,
-    _decomposed_bps, check_price_path, generate_price_path)
+    ASSET_JUMPS, ASSET_LOADINGS_HUNDREDTHS, ASSET_START_CENTS,
+    BTC_LOADINGS_HUNDREDTHS, BTC_MOVES, BTC_START_CENTS,
+    CRYPTO_FACTOR_BPS, EQUITY_FACTOR_BPS, IDIOSYNCRATIC_BPS,
+    SYMBOLS, PricePath, PricePathError, _decomposed_bps,
+    check_price_path, generate_price_path)
 
 SEED = 20261216
 
@@ -105,42 +106,65 @@ class TestFactorModel(unittest.TestCase):
         self.assertEqual(first, generate_price_path(240, SEED))
         # The path records the model that generated it, and a
         # shock transform preserves that record.
-        self.assertEqual(first.factor_bps, FACTOR_BPS)
+        self.assertEqual(first.crypto_factor_bps, CRYPTO_FACTOR_BPS)
+        self.assertEqual(first.equity_factor_bps, EQUITY_FACTOR_BPS)
         self.assertEqual(first.idiosyncratic_bps,
                          IDIOSYNCRATIC_BPS)
         summary = first.summary()
-        self.assertEqual(summary["factor_bps"], FACTOR_BPS)
-        self.assertEqual(summary["betas_hundredths"]["BTC"],
-                         BTC_BETA_HUNDREDTHS)
+        self.assertEqual(summary["crypto_factor_bps"],
+                         CRYPTO_FACTOR_BPS)
+        self.assertEqual(summary["equity_factor_bps"],
+                         EQUITY_FACTOR_BPS)
+        self.assertEqual(summary["loadings_hundredths"]["BTC"],
+                         list(BTC_LOADINGS_HUNDREDTHS))
         self.assertEqual(
-            {s: summary["betas_hundredths"][s] for s in SYMBOLS},
-            ASSET_BETA_HUNDREDTHS)
+            {s: summary["loadings_hundredths"][s] for s in SYMBOLS},
+            {s: list(pair) for s, pair in
+             ASSET_LOADINGS_HUNDREDTHS.items()})
         shocked = first.with_btc_shock(30, -6_000)
-        self.assertEqual(shocked.betas_hundredths,
-                         first.betas_hundredths)
+        self.assertEqual(shocked.loadings_hundredths,
+                         first.loadings_hundredths)
+        self.assertEqual(shocked.crypto_factor_bps,
+                         first.crypto_factor_bps)
+        self.assertEqual(shocked.equity_factor_bps,
+                         first.equity_factor_bps)
         # A hand-built path claims no factor model.
-        self.assertIsNone(flat_path().summary()["factor_bps"])
-        self.assertEqual(flat_path().summary()["betas_hundredths"],
+        self.assertIsNone(flat_path().summary()["crypto_factor_bps"])
+        self.assertIsNone(flat_path().summary()["equity_factor_bps"])
+        self.assertEqual(flat_path().summary()["loadings_hundredths"],
                          {})
-        # Changing a factor parameter changes the path; a
+        # Changing either factor bound changes the path; a
         # shorter generation is still the prefix of a longer.
-        self.assertNotEqual(
-            first.btc_cents,
-            generate_price_path(240, SEED,
-                                factor_bps=0).btc_cents)
+        for kwargs in ({"crypto_factor_bps": 0},
+                       {"equity_factor_bps": 0}):
+            self.assertNotEqual(
+                first.btc_cents,
+                generate_price_path(240, SEED, **kwargs).btc_cents)
         short = generate_price_path(120, SEED)
         self.assertEqual(short.btc_cents, first.btc_cents[:121])
         self.assertEqual(short.asset_cents[0],
                          first.asset_cents[0][:121])
+        # Loadings may also be given as a sequence of pairs
+        # aligned with ("BTC",) + SYMBOLS: same path.
+        as_sequence = generate_price_path(
+            240, SEED,
+            loadings=(BTC_LOADINGS_HUNDREDTHS,) + tuple(
+                ASSET_LOADINGS_HUNDREDTHS[s] for s in SYMBOLS))
+        self.assertEqual(as_sequence, first)
 
-    def test_correlation_materially_above_independent_baseline(self):
+    def test_correlation_ordering_above_independent_baseline(self):
         # Scheduled stress hours are skipped: this measures
-        # the ordinary-hour correlation the factor creates,
-        # against the same seed with the factor switched off
-        # (independent per-series walks, the old model).
+        # the ordinary-hour correlation the two factors
+        # create, against the same seed with both factors
+        # switched off (independent per-series walks, the old
+        # model). The point of the second factor is the
+        # ordering: equity-equity correlation must materially
+        # exceed BTC-equity correlation, which the single
+        # factor had backwards.
         skip = set(BTC_MOVES) | set(ASSET_JUMPS)
         factored = generate_price_path(2160, SEED)
-        baseline = generate_price_path(2160, SEED, factor_bps=0)
+        baseline = generate_price_path(
+            2160, SEED, crypto_factor_bps=0, equity_factor_bps=0)
 
         def returns(path, symbol):
             if symbol == "BTC":
@@ -150,18 +174,20 @@ class TestFactorModel(unittest.TestCase):
 
         spy_qqq = correlation(returns(factored, "mSPY"),
                               returns(factored, "mQQQ"))
+        btc_qqq = correlation(returns(factored, "BTC"),
+                              returns(factored, "mQQQ"))
         base_spy_qqq = correlation(returns(baseline, "mSPY"),
                                     returns(baseline, "mQQQ"))
-        # Measured on this seed: about 0.46 against about
-        # 0.02; thresholds keep a wide margin either side.
-        self.assertGreater(spy_qqq, 0.35)
+        # Measured on this seed: mSPY/mQQQ 0.70,
+        # BTC/mQQQ 0.36, baseline -0.00;
+        # thresholds keep a wide margin either side.
+        self.assertGreater(spy_qqq, 0.55)
         self.assertLess(abs(base_spy_qqq), 0.10)
-        self.assertGreater(spy_qqq - base_spy_qqq, 0.30)
-        self.assertGreater(
-            correlation(returns(factored, "BTC"),
-                        returns(factored, "mQQQ")), 0.45)
+        self.assertGreater(spy_qqq - base_spy_qqq, 0.45)
+        self.assertGreater(btc_qqq, 0.20)
+        self.assertGreater(spy_qqq - btc_qqq, 0.20)
         # Sign agreement says the same without variances:
-        # about 0.65 factored, about 0.50 independent.
+        # 0.79 factored, 0.51 independent.
         self.assertGreater(
             sign_agreement(returns(factored, "mSPY"),
                            returns(factored, "mQQQ")),
@@ -171,52 +197,86 @@ class TestFactorModel(unittest.TestCase):
                            returns(baseline, "mQQQ")),
             Fraction(11, 20))
 
-    def test_beta_ordering_on_pure_factor_path(self):
-        # No idiosyncratic noise: every move is beta x factor,
-        # so higher-beta series must move more, in the same
-        # direction, and a zero-beta series must not move at
-        # all outside its scheduled jump.
-        betas = {"BTC": 100, "mSPY": 200, "mAAPL": 50,
-                 "mPETR4": 0, "mVALE3": 0, "mMSFT": 0,
-                 "mQQQ": 0, "mMXRF11": 0}
-        path = generate_price_path(240, SEED,
-                                   idiosyncratic_bps=0,
-                                   betas=betas)
+    def _mean_abs_return(self, path, symbol):
         skip = set(BTC_MOVES) | set(ASSET_JUMPS)
-
-        def mean_abs_return(symbol):
+        if symbol == "BTC":
+            returns = hourly_returns(path.btc_cents, skip)
+        else:
             index = path.symbols.index(symbol)
             returns = hourly_returns(path.asset_cents[index], skip)
-            return sum(abs(r) for r in returns) / len(returns)
+        return sum(abs(r) for r in returns) / len(returns)
 
-        # Beta 2.00 moves about four times beta 0.50.
-        self.assertGreater(mean_abs_return("mSPY"),
-                           3 * mean_abs_return("mAAPL"))
-        self.assertGreater(mean_abs_return("mAAPL"), 0)
-        for symbol in ("mPETR4", "mVALE3", "mMSFT", "mQQQ",
-                       "mMXRF11"):
-            index = path.symbols.index(symbol)
-            self.assertTrue(all(
-                value == ASSET_START_CENTS[symbol]
-                for value in path.asset_cents[index]), symbol)
-        # Same factor, same sign: mSPY and mAAPL never move
-        # in opposite directions in an ordinary hour.
+    def test_pure_crypto_factor_moves_btc_far_more(self):
+        # Equity factor and idiosyncratic noise off: every
+        # move is crypto beta x crypto factor, so BTC (1.00)
+        # must move far more than mSPY (0.10), in the same
+        # direction, and mMXRF11 (0.03) barely at all -- its
+        # composed move rounds to at most 1 bp, under one
+        # cent at its price, so it does not move outside its
+        # scheduled jump.
+        path = generate_price_path(2160, SEED,
+                                   equity_factor_bps=0,
+                                   idiosyncratic_bps=0)
+        self.assertGreater(self._mean_abs_return(path, "BTC"),
+                           5 * self._mean_abs_return(path, "mSPY"))
+        self.assertGreater(self._mean_abs_return(path, "mSPY"), 0)
+        self.assertEqual(self._mean_abs_return(path, "mMXRF11"), 0)
+        skip = set(BTC_MOVES) | set(ASSET_JUMPS)
+        btc = hourly_returns(path.btc_cents, skip)
         spy = hourly_returns(
             path.asset_cents[path.symbols.index("mSPY")], skip)
-        aapl = hourly_returns(
-            path.asset_cents[path.symbols.index("mAAPL")], skip)
-        self.assertEqual(sign_agreement(spy, aapl), 1)
+        self.assertEqual(sign_agreement(btc, spy), 1)
+
+    def test_pure_equity_factor_moves_equities_more_than_btc(self):
+        # Crypto factor and idiosyncratic noise off: every
+        # move is equity beta x equity factor, so mQQQ (0.90)
+        # must move materially more than BTC (0.25) and more
+        # than mSPY (0.60), all in the same direction.
+        path = generate_price_path(2160, SEED,
+                                   crypto_factor_bps=0,
+                                   idiosyncratic_bps=0)
+        self.assertGreater(self._mean_abs_return(path, "mQQQ"),
+                           2 * self._mean_abs_return(path, "BTC"))
+        self.assertGreater(self._mean_abs_return(path, "mQQQ"),
+                           self._mean_abs_return(path, "mSPY"))
+        self.assertGreater(self._mean_abs_return(path, "BTC"), 0)
+        skip = set(BTC_MOVES) | set(ASSET_JUMPS)
+        qqq = hourly_returns(
+            path.asset_cents[path.symbols.index("mQQQ")], skip)
+        spy = hourly_returns(
+            path.asset_cents[path.symbols.index("mSPY")], skip)
+        self.assertEqual(sign_agreement(qqq, spy), 1)
+        # A zero loading pair is a stated loading: that
+        # series does not move outside its scheduled jump,
+        # on either pure-factor path.
+        loadings = {"BTC": BTC_LOADINGS_HUNDREDTHS,
+                    **ASSET_LOADINGS_HUNDREDTHS,
+                    "mVALE3": (0, 0)}
+        for kwargs in ({"equity_factor_bps": 0},
+                       {"crypto_factor_bps": 0}):
+            zeroed = generate_price_path(
+                240, SEED, idiosyncratic_bps=0,
+                loadings=loadings, **kwargs)
+            index = zeroed.symbols.index("mVALE3")
+            self.assertTrue(all(
+                value == ASSET_START_CENTS["mVALE3"]
+                for value in zeroed.asset_cents[index]))
 
     def test_decomposition_rounding_and_integer_cents(self):
-        # The stated rule: round(beta * factor + idiosyncratic)
-        # in bps, halves away from zero, beta in hundredths.
-        self.assertEqual(_decomposed_bps(60, 20, 0), 12)
-        self.assertEqual(_decomposed_bps(75, 10, 0), 8)    # 7.5
-        self.assertEqual(_decomposed_bps(75, -10, 0), -8)  # -7.5
-        self.assertEqual(_decomposed_bps(15, 10, 3), 5)    # 4.5
-        self.assertEqual(_decomposed_bps(15, -10, -3), -5)
-        self.assertEqual(_decomposed_bps(0, 20, 7), 7)
-        self.assertEqual(_decomposed_bps(90, 20, -15), 3)
+        # The stated rule: round(crypto_beta x crypto_factor
+        # + equity_beta x equity_factor + idiosyncratic) in
+        # bps, halves away from zero, betas in hundredths.
+        self.assertEqual(_decomposed_bps(10, 60, 20, 10, 0), 8)
+        self.assertEqual(_decomposed_bps(15, 75, 10, 10, 0), 9)
+        self.assertEqual(_decomposed_bps(75, 0, 10, 22, 0), 8)
+        self.assertEqual(_decomposed_bps(75, 0, -10, 22, 0), -8)
+        self.assertEqual(_decomposed_bps(15, 0, 10, 0, 3), 5)
+        self.assertEqual(_decomposed_bps(15, 0, -10, 0, -3), -5)
+        self.assertEqual(_decomposed_bps(0, 0, 22, 22, 7), 7)
+        self.assertEqual(_decomposed_bps(100, 25, 22, 22, 10), 38)
+        self.assertEqual(
+            _decomposed_bps(100, 25, -22, -22, -10), -38)
+        self.assertEqual(_decomposed_bps(20, 90, -22, 22, -10), 5)
         # Every mark stays exact integer cents, BTC on its
         # US$ 10 grid, over the full criterion window.
         path = generate_price_path(2160, SEED)
@@ -227,12 +287,14 @@ class TestFactorModel(unittest.TestCase):
             self.assertTrue(all(isinstance(v, int) and v > 0
                                 for v in series))
 
-    def test_scheduled_stress_exact_under_factor(self):
+    def test_scheduled_stress_exact_under_factors(self):
         # Even with factor/idiosyncratic bounds far wider than
         # the defaults, a scheduled move replaces the composed
         # move exactly: same hours, same magnitudes as before
         # the factor model.
-        path = generate_price_path(2160, SEED, factor_bps=100,
+        path = generate_price_path(2160, SEED,
+                                   crypto_factor_bps=100,
+                                   equity_factor_bps=100,
                                    idiosyncratic_bps=100)
         for hour, bps in BTC_MOVES.items():
             ratio = Fraction(path.btc_at(hour + 1),
@@ -252,23 +314,33 @@ class TestFactorModel(unittest.TestCase):
                 Fraction(1, 1000), f"{symbol} hour {hour}")
 
     def test_malformed_factor_params_refused(self):
-        good_betas = {"BTC": 100, **ASSET_BETA_HUNDREDTHS}
+        good = {"BTC": BTC_LOADINGS_HUNDREDTHS,
+                **ASSET_LOADINGS_HUNDREDTHS}
         bad_kwargs = [
-            {"factor_bps": -1}, {"factor_bps": 1_001},
-            {"factor_bps": 1.5}, {"factor_bps": True},
+            {"crypto_factor_bps": -1}, {"crypto_factor_bps": 1_001},
+            {"crypto_factor_bps": 1.5}, {"crypto_factor_bps": True},
+            {"equity_factor_bps": -1}, {"equity_factor_bps": 1_001},
+            {"equity_factor_bps": 1.5}, {"equity_factor_bps": True},
             {"idiosyncratic_bps": -1},
             {"idiosyncratic_bps": 1_001},
             {"idiosyncratic_bps": 0.5},
             {"idiosyncratic_bps": False},
-            {"betas": {s: 50 for s in SYMBOLS}},       # no BTC
-            {"betas": dict(good_betas, mNOPE=50)},     # extra
-            {"betas": dict(good_betas, mSPY=0.6)},     # float
-            {"betas": dict(good_betas, mSPY=True)},    # bool
-            {"betas": dict(good_betas, mSPY=301)},
-            {"betas": dict(good_betas, mSPY=-301)},
-            {"betas": "mSPY=60"},
-            {"betas": (100, 60)},                      # too short
-            {"betas": 60},
+            {"loadings": {s: (50, 50) for s in SYMBOLS}},  # no BTC
+            {"loadings": dict(good, mNOPE=(50, 50))},      # extra
+            {"loadings": dict(good, mSPY=(0.1, 60))},      # float
+            {"loadings": dict(good, mSPY=(10, 0.6))},      # float
+            {"loadings": dict(good, mSPY=(True, 60))},     # bool
+            {"loadings": dict(good, mSPY=(10, False))},    # bool
+            {"loadings": dict(good, mSPY=(301, 60))},
+            {"loadings": dict(good, mSPY=(10, -301))},
+            {"loadings": dict(good, mSPY=60)},             # scalar
+            {"loadings": dict(good, mSPY=(10,))},          # short
+            {"loadings": dict(good, mSPY=(10, 60, 5))},    # long
+            {"loadings": dict(good, mSPY="10,60")},        # string
+            {"loadings": dict(good, mSPY=None)},
+            {"loadings": "mSPY=(10,60)"},
+            {"loadings": ((100, 25), (10, 60))},           # too short
+            {"loadings": 60},
         ]
         for kwargs in bad_kwargs:
             with self.assertRaises(PricePathError, msg=str(kwargs)):
@@ -276,24 +348,33 @@ class TestFactorModel(unittest.TestCase):
         # A partial factor record on a hand-built path is
         # refused rather than misstating its generation.
         base = flat_path()
-        for kwargs in ({"factor_bps": FACTOR_BPS},
-                       {"idiosyncratic_bps": IDIOSYNCRATIC_BPS},
-                       {"betas_hundredths": (100,)},
-                       {"factor_bps": FACTOR_BPS,
-                        "idiosyncratic_bps": IDIOSYNCRATIC_BPS,
-                        "betas_hundredths": (100, 60)}):
-            with self.assertRaises(PricePathError, msg=str(kwargs)):
+        full = {"crypto_factor_bps": CRYPTO_FACTOR_BPS,
+                "equity_factor_bps": EQUITY_FACTOR_BPS,
+                "idiosyncratic_bps": IDIOSYNCRATIC_BPS,
+                "loadings_hundredths":
+                    (BTC_LOADINGS_HUNDREDTHS,) + tuple(
+                        ASSET_LOADINGS_HUNDREDTHS[s]
+                        for s in SYMBOLS)}
+        for dropped in full:
+            kwargs = {k: v for k, v in full.items() if k != dropped}
+            with self.assertRaises(PricePathError, msg=dropped):
                 PricePath(SEED, 48, SYMBOLS, base.btc_cents,
                           base.asset_cents, **kwargs)
-        # Degenerate-but-valid edges generate: no factor and
+        with self.assertRaises(PricePathError):
+            PricePath(SEED, 48, SYMBOLS, base.btc_cents,
+                      base.asset_cents,
+                      **dict(full, loadings_hundredths=(
+                          (100, 25), (10, 60))))
+        # Degenerate-but-valid edges generate: no factors and
         # no noise is flat outside scheduled stress, and a
-        # negative beta is a stated loading, not an error.
-        flat = generate_price_path(48, SEED, factor_bps=0,
+        # negative loading is a stated loading, not an error.
+        flat = generate_price_path(48, SEED, crypto_factor_bps=0,
+                                   equity_factor_bps=0,
                                    idiosyncratic_bps=0)
         self.assertTrue(all(v == BTC_START_CENTS
                             for v in flat.btc_cents))
         generate_price_path(48, SEED,
-                            betas=dict(good_betas, mSPY=-100))
+                            loadings=dict(good, mSPY=(-100, 60)))
 
 
 class TestRefusal(unittest.TestCase):

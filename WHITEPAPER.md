@@ -773,17 +773,20 @@ All three books run on one shared seeded price path
 marks generated once, fed to spot and perps hourly and
 sampled by forwards/options at day marks, so the same crash
 hits every book at the same price. Honest limits: the path
-is a seeded model whose hourly returns decompose into one
-common market factor (per-series assumed betas) plus
-idiosyncratic noise -- a single-factor simplification, not
+is a seeded model whose hourly returns decompose into two
+independent common factors, crypto and equity (per-series
+assumed (crypto, equity) loadings: BTC 1.00/0.25, equity
+assets mostly on equity with small crypto loadings), plus
+idiosyncratic noise -- a two-factor simplification, not
 estimated from market data, with scheduled crashes/jumps
-still landing as exact replacements -- and spot/perp
+still landing as exact replacements rather than factor
+shocks propagating through the loadings -- and spot/perp
 insurance sub-funds are separate emulations -- whether
 they share
 sub-funds in production is an open design question, not
 decided here. The default composed run passes with no draw
-in any book (21 liquidations across spot and perps on the
-factored shared path); launch gates are unchanged.
+in any book (30 liquidations across spot and perps on the
+two-factor shared path); launch gates are unchanged.
 
 ## 9. Fees and the cost proof
 

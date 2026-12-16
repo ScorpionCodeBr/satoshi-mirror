@@ -55,16 +55,20 @@ path from the shock on; the shared path object is unchanged.
 Honest framing -- what this composition is not:
 
 - The shared path is a seeded model, not market data: its
-  hourly returns decompose into one common market factor
-  (shared by BTC and every symbol, per-series beta) plus
-  idiosyncratic noise, so ordinary hours correlate across
-  series and books -- but it is a single-factor
-  simplification with constant assumed betas (not estimated
-  from market data), no volatility clustering or crash
-  correlation regime, and the scheduled BTC crashes and
-  asset jumps still land as exact replacements on the
+  hourly returns decompose into two independent common
+  factors -- crypto and equity, each shared by BTC and
+  every symbol with per-series (crypto, equity) loadings --
+  plus idiosyncratic noise, so ordinary hours correlate
+  across series and books with equity-equity correlation
+  above BTC-equity correlation -- but it is a two-factor
+  simplification with constant assumed loadings (not
+  estimated from market data), no volatility clustering or
+  crash correlation regime, and the scheduled BTC crashes
+  and asset jumps still land as exact replacements on the
   affected series rather than factor shocks propagating
-  through the betas. The spot AMM oracle follows the path's
+  through the loadings (propagating a scheduled crypto
+  crash through the small crypto loadings is the named
+  next step). The spot AMM oracle follows the path's
   asset/BTC ratio normalised to each pool's seeded ratio
   (constant unit scale per symbol), and the perp funding
   mark premium and
