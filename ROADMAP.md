@@ -3678,6 +3678,34 @@
   market data. 2 new Python tests. Next attackable: short
   positions (WHITEPAPER section 3.1 sign-flipped twin) in
   the emulated engine, then perps/funding.
+- Short positions (inverse mint) DONE 2026-12-16 (Mirror
+  loop): `mint_short` in `prototype/mirror_chain.py` is the
+  section 3.1 sign-flipped twin -- same target-CR collateral,
+  0.10% fee split and liquidation lines as a long, but the
+  debt is the linear inverse claim
+  `units x max(2 x entry_price - price, 0)`: it gains
+  cent-for-cent what the asset loses, the ratio falls when
+  the asset falls (class A fresh short: asset -20% lands
+  exactly on the 150% line, +20% sits at 225%), partial
+  liquidation restores the target by the same
+  x = (T*D - C) / (T - 1.01) formula (asset -25% flat:
+  144% -> 180%, no draw), and the sign-flipped section 3.4
+  shock (BTC -50%, asset -10%, 81.82%) full-closes into a
+  modelled draw on that class's sub-fund only, residual
+  haircut never socialised. The zero floor is the 1x bound:
+  an asset doubling from entry wipes the claim out, nothing
+  is liquidatable against zero debt even if BTC halves, and
+  the collateral releases in full (redeem 0, fee on the
+  released value). Emergency pause halts short minting too,
+  never redeem; class supply counts the short claim at its
+  current inverse value for the 5% insurance target. Honest
+  limits: linear payoff with no rebalancing (round trip to
+  entry restores entry value exactly), no funding on spot
+  shorts (Phase 3 perp mechanism), caller-supplied prices,
+  emulation only. 8 new Python tests (874 total). Next
+  attackable: perps/funding in the emulated engine
+  (section 8: 8-hour funding, leverage caps per
+  DECISIONS.md section 3).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

@@ -643,6 +643,21 @@ no recall, no squeeze driven by lendable supply: the short exists
 because the collateral exists. Shorts are 1x at launch, like longs.
 Leverage waits for Phase 3 (§8), deliberately.
 
+Emulated 2026-12-16 (`prototype/mirror_chain.py`): the inverse
+claim is priced linearly off the entry price — worth
+`units × max(2 × entry − price, 0)`, so it gains cent-for-cent
+what the asset loses, the collateral ratio falls when the asset
+falls (class A: −20% puts a fresh 180% short exactly on the 150%
+line), and the same partial-liquidation formula restores the
+target with the 1.00% keeper bonus; the §3.4 shock with signs
+flipped (BTC −50%, asset −10%, 81.82%) full-closes into a draw on
+that class's sub-fund only. The zero floor is the 1x bound stated
+plainly: an asset that doubles from entry wipes the inverse claim
+out and the collateral is releasable in full — there is no
+rebalancing, so a short held through a round trip back to entry
+is worth exactly its entry value. Spot shorts pay no funding;
+funding is the Phase 3 perp mechanism (§8), not a spot charge.
+
 ### 7.4 Why no leverage at launch
 
 Leverage multiplies every failure mode in this paper at once: the

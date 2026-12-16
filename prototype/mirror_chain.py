@@ -32,9 +32,20 @@ the events themselves, under the decided parameters
   sub-fund only (per-class, owner decision 2026-12-16); whatever
   the sub-fund cannot pay is recorded as a residual haircut for
   that class's holders, never socialised to another class.
+- ``mint_short``: the inverse mint (WHITEPAPER.md section 7.3),
+  the sign-flipped twin of section 3.1. Same target-CR collateral,
+  same fee, same liquidation line; the debt is an inverse claim
+  worth ``units x max(2 x entry_price - price, 0)`` cents, so it
+  gains exactly what the asset loses (linear, 1x), the ratio falls
+  when the asset *falls* (or BTC falls), and partial liquidation
+  restores the target by the same formula. The floor at zero is
+  the 1x bound: an asset that doubles from entry wipes the inverse
+  claim out, after which the collateral is releasable in full
+  (``redeem`` of 0 against 0 debt, fee on the released value).
+  A short is never a borrowed asset: no borrow fee, no recall.
 - Emergency pause (``decisions.pause_decision``): a qualifying
-  trigger with >= 7 of 11 attestations halts minting only;
-  redeem, top-up and liquidation keep running.
+  trigger with >= 7 of 11 attestations halts minting only
+  (long and short); redeem, top-up and liquidation keep running.
 
 All amounts are exact ``Fraction`` qBTC units / mASSET units;
 prices enter as integer USD cents (BTC and asset). Every flow is
@@ -46,9 +57,13 @@ everything paid out.
 Honest limits -- emulation only: no rollup, no L1 vault movement,
 no oracle attestation verification (prices are caller-supplied
 inputs, as in ``amm_testnet.py``), no keeper market or gas, no
-short positions (the sign-flipped twin of section 3.1 is not
-modelled here), logical calls not wall-clock. Nothing here moves
-real money or touches mainnet.
+funding payments between longs and shorts (that is the Phase 3
+perp mechanism, section 8 -- spot shorts here pay none), the
+inverse payoff is linear in the asset move from the entry price
+with no rebalancing, so a short held through a round trip back to
+entry is worth exactly its entry value and one held through a
+doubling is worth zero, logical calls not wall-clock. Nothing
+here moves real money or touches mainnet.
 """
 
 from fractions import Fraction
@@ -71,10 +86,12 @@ class MirrorChainError(Exception):
 
 class Position:
     __slots__ = ("pid", "owner", "symbol", "asset_class",
-                 "collateral", "debt_units", "closed")
+                 "collateral", "debt_units", "closed", "side",
+                 "entry_asset_cents")
 
     def __init__(self, pid, owner, symbol, asset_class,
-                 collateral, debt_units):
+                 collateral, debt_units, side="long",
+                 entry_asset_cents=None):
         self.pid = pid
         self.owner = owner
         self.symbol = symbol
@@ -82,6 +99,10 @@ class Position:
         self.collateral = collateral      # qBTC, Fraction
         self.debt_units = debt_units      # mASSET units, Fraction
         self.closed = False
+        self.side = side                  # "long" or "short"
+        # Shorts price their inverse claim off the entry price;
+        # longs do not need it (debt is units x current price).
+        self.entry_asset_cents = entry_asset_cents
 
 
 class MirrorChain:
@@ -103,8 +124,21 @@ class MirrorChain:
         if btc_usd_cents <= 0 or asset_usd_cents <= 0:
             raise MirrorChainError("prices must be positive cents")
 
+    def unit_debt_cents(self, pos, asset_usd_cents):
+        """Cents of debt per unit at the current asset price.
+
+        Long: the price itself. Short (inverse mint): the linear
+        inverse claim ``max(2 x entry - price, 0)`` -- worth the
+        entry price at entry, gaining cent-for-cent as the asset
+        falls, floored at zero when the asset has doubled.
+        """
+        if pos.side == "short":
+            return max(2 * pos.entry_asset_cents - asset_usd_cents, 0)
+        return asset_usd_cents
+
     def debt_cents(self, pos, asset_usd_cents):
-        return pos.debt_units * asset_usd_cents
+        return pos.debt_units * self.unit_debt_cents(
+            pos, asset_usd_cents)
 
     def collateral_cents(self, pos, btc_usd_cents):
         return pos.collateral * btc_usd_cents
@@ -120,6 +154,10 @@ class MirrorChain:
         if pos.closed or pos.debt_units == 0:
             return False
         ratio = self.ratio_bps(pos, btc_usd_cents, asset_usd_cents)
+        # A short whose inverse claim floored at zero has no debt
+        # to liquidate against, whatever BTC does.
+        if ratio is None:
+            return False
         return ratio <= D.CR_LIQUIDATION_BPS[pos.asset_class]
 
     # -- fees -----------------------------------------------------
@@ -132,12 +170,29 @@ class MirrorChain:
     # -- lifecycle ------------------------------------------------
     def mint(self, owner, symbol, asset_class, value_cents,
              btc_usd_cents, asset_usd_cents):
-        """Lock target-CR collateral, pay the mint fee, open a position.
+        """Lock target-CR collateral, pay the mint fee, open a long.
 
         ``value_cents`` is the mASSET notional minted. The minter
         supplies collateral plus fee from outside; both are booked
         as inflow. Returns the new position id.
         """
+        return self._mint(owner, symbol, asset_class, value_cents,
+                          btc_usd_cents, asset_usd_cents, "long")
+
+    def mint_short(self, owner, symbol, asset_class, value_cents,
+                   btc_usd_cents, asset_usd_cents):
+        """Inverse mint (section 7.3): open a 1x short position.
+
+        Same collateral, fee and tiers as a long; the position's
+        debt is the inverse claim priced off ``asset_usd_cents``
+        as its entry price, so it gains when the asset falls.
+        Returns the new position id.
+        """
+        return self._mint(owner, symbol, asset_class, value_cents,
+                          btc_usd_cents, asset_usd_cents, "short")
+
+    def _mint(self, owner, symbol, asset_class, value_cents,
+              btc_usd_cents, asset_usd_cents, side):
         D._check_class(asset_class)
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if self.paused:
@@ -154,9 +209,10 @@ class MirrorChain:
         self._next_pid += 1
         self.positions[pid] = Position(
             pid, owner, symbol, asset_class, collateral,
-            Fraction(value_cents) / asset_usd_cents)
+            Fraction(value_cents) / asset_usd_cents, side=side,
+            entry_asset_cents=asset_usd_cents)
         self.events.append({"kind": "mint", "pid": pid, "symbol": symbol,
-                            "class": asset_class,
+                            "class": asset_class, "side": side,
                             "value_cents": Fraction(value_cents)})
         return pid
 
@@ -182,18 +238,34 @@ class MirrorChain:
         pos = self._open(pid)
         self._check_prices(btc_usd_cents, asset_usd_cents)
         debt = self.debt_cents(pos, asset_usd_cents)
-        if value_cents <= 0 or value_cents > debt:
-            raise MirrorChainError("redeem value outside (0, debt]")
-        fee = Fraction(value_cents) * REDEEM_FEE_BPS / D.BPS / btc_usd_cents
-        if value_cents == debt:
+        if debt == 0:
+            # A short whose inverse claim floored at zero (asset
+            # doubled from entry): nothing to burn, the collateral
+            # is releasable in full, fee on the released value.
+            if value_cents != 0:
+                raise MirrorChainError(
+                    "zero-debt position closes by redeeming 0")
             released = pos.collateral
+            fee = (released * btc_usd_cents * REDEEM_FEE_BPS / D.BPS
+                   / btc_usd_cents)
             pos.collateral = Fraction(0)
             pos.debt_units = Fraction(0)
             pos.closed = True
+        elif value_cents <= 0 or value_cents > debt:
+            raise MirrorChainError("redeem value outside (0, debt]")
         else:
-            released = Fraction(value_cents) / btc_usd_cents
-            pos.collateral -= released
-            pos.debt_units -= Fraction(value_cents) / asset_usd_cents
+            fee = (Fraction(value_cents) * REDEEM_FEE_BPS / D.BPS
+                   / btc_usd_cents)
+            if value_cents == debt:
+                released = pos.collateral
+                pos.collateral = Fraction(0)
+                pos.debt_units = Fraction(0)
+                pos.closed = True
+            else:
+                released = Fraction(value_cents) / btc_usd_cents
+                pos.collateral -= released
+                pos.debt_units -= Fraction(value_cents) / \
+                    self.unit_debt_cents(pos, asset_usd_cents)
         if released < fee:
             raise MirrorChainError("collateral does not cover redeem fee")
         self._book_fee(pos.asset_class, fee)
@@ -228,7 +300,8 @@ class MirrorChain:
         if x < debt:
             keeper_cents = x * (1 + bonus)
             pos.collateral -= keeper_cents / btc_usd_cents
-            pos.debt_units -= x / asset_usd_cents
+            pos.debt_units -= x / self.unit_debt_cents(
+                pos, asset_usd_cents)
             full = False
         else:
             x = debt
@@ -256,7 +329,8 @@ class MirrorChain:
             full = True
         self._out += keeper_cents / btc_usd_cents
         result = {"kind": "liquidation", "pid": pid, "symbol": pos.symbol,
-                  "class": pos.asset_class, "full": full,
+                  "class": pos.asset_class, "side": pos.side,
+                  "full": full,
                   "liquidated_cents": x,
                   "keeper_cents": keeper_cents,
                   "draw_cents": draw_cents,

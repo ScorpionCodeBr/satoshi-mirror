@@ -166,6 +166,112 @@ class Liquidation(unittest.TestCase):
         self.chain.conservation_check()
 
 
+class ShortInverseMint(unittest.TestCase):
+    """Section 7.3: the sign-flipped twin of section 3.1."""
+
+    def setUp(self):
+        self.chain = MirrorChain()
+        self.pid = self.chain.mint_short(
+            "alice", "mSPY", "A", VALUE, BTC, SPY)
+        self.pos = self.chain.positions[self.pid]
+
+    def test_mint_short_same_tiers_fee_and_entry_debt(self):
+        self.assertEqual(self.pos.side, "short")
+        self.assertEqual(self.chain.ratio_bps(self.pos, BTC, SPY), 18_000)
+        self.assertEqual(self.chain.debt_cents(self.pos, SPY), VALUE)
+        fee_qbtc = Fraction(VALUE) * 10 / 10_000 / BTC
+        self.assertEqual(self.chain.insurance["A"], fee_qbtc / 2)
+        self.assertEqual(self.chain.treasury, fee_qbtc / 2)
+        self.chain.conservation_check()
+
+    def test_ratio_falls_when_asset_falls_not_when_it_rises(self):
+        # Asset -20%: inverse claim is worth 120% of entry, ratio
+        # 180/1.2 = 150% exactly -- the class A line, inclusive.
+        down = SPY * 4 // 5
+        self.assertEqual(self.chain.debt_cents(self.pos, down),
+                         Fraction(VALUE) * 6 / 5)
+        self.assertEqual(self.chain.ratio_bps(self.pos, BTC, down),
+                         15_000)
+        self.assertTrue(self.chain.liquidatable(self.pos, BTC, down))
+        # Asset +20%: claim worth 80%, ratio 225%, nowhere near.
+        up = SPY * 6 // 5
+        self.assertEqual(self.chain.ratio_bps(self.pos, BTC, up), 22_500)
+        self.assertFalse(self.chain.liquidatable(self.pos, BTC, up))
+
+    def test_partial_liquidation_restores_target(self):
+        # Asset -25%, BTC flat: claim 125% of entry, ratio 144%.
+        spy = SPY * 3 // 4
+        result = self.chain.liquidate(self.pid, BTC, spy)
+        self.assertFalse(result["full"])
+        self.assertEqual(result["side"], "short")
+        self.assertEqual(result["draw_cents"], 0)
+        self.assertEqual(result["keeper_cents"],
+                         result["liquidated_cents"] * Fraction(101, 100))
+        self.assertEqual(self.chain.ratio_bps(self.pos, BTC, spy), 18_000)
+        self.assertFalse(self.pos.closed)
+        self.chain.conservation_check()
+
+    def test_simultaneous_shock_models_class_draw(self):
+        # Short twin of the 3.4 killer: BTC -50%, asset -10% ->
+        # claim 110%, collateral 90% of entry, ratio 81.82%.
+        big = self.chain.mint("bob", "mAAPL", "A", VALUE * 40, BTC, SPY)
+        btc, spy = BTC // 2, SPY * 9 // 10
+        fund_before = self.chain.insurance["A"] * btc
+        result = self.chain.liquidate(self.pid, btc, spy)
+        shortfall = Fraction(VALUE) * 11 / 10 - Fraction(VALUE) * 9 / 10
+        self.assertTrue(result["full"])
+        self.assertTrue(self.pos.closed)
+        self.assertEqual(result["draw_cents"], min(fund_before, shortfall))
+        self.assertEqual(result["haircut_cents"],
+                         shortfall - result["draw_cents"])
+        self.assertEqual(self.chain.insurance["B"], 0)
+        self.assertFalse(self.chain.positions[big].closed)
+        self.chain.conservation_check()
+
+    def test_doubling_floors_claim_and_releases_collateral(self):
+        spy = SPY * 2
+        self.assertEqual(self.chain.debt_cents(self.pos, spy), 0)
+        self.assertIsNone(self.chain.ratio_bps(self.pos, BTC, spy))
+        # Even with BTC halved there is no debt to liquidate.
+        self.assertFalse(
+            self.chain.liquidatable(self.pos, BTC // 2, spy))
+        with self.assertRaises(MirrorChainError):
+            self.chain.redeem(self.pid, 1, BTC, spy)
+        collateral = self.pos.collateral
+        paid = self.chain.redeem(self.pid, 0, BTC, spy)
+        fee = collateral * 10 / 10_000
+        self.assertEqual(paid, collateral - fee)
+        self.assertTrue(self.pos.closed)
+        self.chain.conservation_check()
+
+    def test_partial_redeem_burns_inverse_units_and_raises_ratio(self):
+        spy = SPY * 9 // 10          # claim worth 110% of entry
+        before = self.chain.ratio_bps(self.pos, BTC, spy)
+        units_before = self.pos.debt_units
+        paid = self.chain.redeem(self.pid, VALUE // 4, BTC, spy)
+        fee = Fraction(VALUE // 4) * 10 / 10_000 / BTC
+        self.assertEqual(paid, Fraction(VALUE // 4) / BTC - fee)
+        # Units burned price at the inverse unit value 1.1 x entry.
+        self.assertEqual(units_before - self.pos.debt_units,
+                         Fraction(VALUE // 4) / (SPY * 11 // 10))
+        self.assertGreater(self.chain.ratio_bps(self.pos, BTC, spy),
+                           before)
+        self.chain.conservation_check()
+
+    def test_pause_halts_short_mint_never_redeem(self):
+        self.chain.set_pause("unexplained_vault_spend", 7)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint_short("bob", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.redeem(self.pid, VALUE // 10, BTC, SPY)
+        self.chain.conservation_check()
+
+    def test_class_supply_counts_short_claim_at_current_value(self):
+        spy = SPY * 4 // 5           # claim worth 120% of entry
+        self.assertEqual(
+            self.chain.class_supply_cents("A", {"mSPY": spy}),
+            Fraction(VALUE) * 6 / 5)
+
+
 class ClassTiers(unittest.TestCase):
     def test_each_class_mints_at_its_target(self):
         chain = MirrorChain()
