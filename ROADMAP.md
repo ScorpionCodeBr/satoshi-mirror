@@ -4227,6 +4227,60 @@
   sub-fund sharing remains an open design question,
   launch gates unchanged. 2 new Python tests (959
   total).
+- Partial cross-factor spillover of post-crash cluster loading
+  amplification on the shared path DONE 2026-12-16 (Mirror
+  loop): the named honest limit from the factor-specific
+  round is closed -- ordinary hours inside a post-crash
+  cluster now give the other factor half the crashed
+  factor's excess: the crashed factor amplifies x3/2 for the
+  first 24h and x5/4 for the next 24h, the other factor x5/4
+  then x9/8, effective |beta| capped at 1.00; formally each
+  factor's multiplier is max(own direct multiplier, 1 +
+  (other factor's direct multiplier - 1) / 2). In a BTC
+  crash's cluster the multipliers run (crypto x3/2, equity
+  x5/4) then (x5/4, x9/8): mQQQ crypto 0.20 -> 0.30 -> 0.25
+  with equity 0.90 capped at 1.00 in both windows on
+  spillover alone, mSPY equity 0.60 -> 0.75 -> 0.675, BTC
+  equity 0.25 -> 0.3125 -> 0.28125. In an equity crash's
+  cluster they run (crypto x5/4, equity x3/2) then (x9/8,
+  x5/4): mSPY equity 0.60 -> 0.90 -> 0.75 with crypto 0.10
+  -> 0.125 -> 0.1125, mQQQ crypto 0.20 -> 0.25 -> 0.225 with
+  equity capped at 1.00 in both steps, zero loading immune,
+  sign preserved. If clusters from both factors overlap,
+  each factor takes that maximum independently, never
+  compounding (crypto second window with equity first window
+  gives x5/4 / x3/2, the crypto direct step and the
+  spillover coinciding; the default schedules never overlap,
+  so the overlap rule is exercised with stated test
+  schedules). Precedence is unchanged: a scheduled crash or
+  recovery hour takes no cluster amplification at all, (1,
+  1), even inside an earlier cluster, propagation and asset
+  jumps are never cluster-amplified (jumps still land
+  exactly), the factor-blind volatility scale (x2, then
+  x3/2, largest wins) is unchanged, and draws are still
+  consumed schedule-independently. Before cap and rounding,
+  in a single-factor cluster the crashed factor's
+  coefficient against calm is x3 then x15/8, the spillover-
+  only other factor's x5/2 then x27/16, the idiosyncratic
+  component's only the volatility scale. Default composed
+  criterion run still passes, counts moved with the path:
+  spot 15,117 swaps (3 refused, 3 halts, 8 liquidations,
+  worst deviation about 10.03 bps, no draw), perps 1,883
+  funding settlements (2 clamped, 19
+  liquidations/reopenings, no draw, no haircut), derivatives
+  154 settled / 7 open; 27 liquidations in total (was 26
+  under zero spillover -- one more spot liquidation on the
+  more correlated cluster path, a path effect, not a safety
+  proof), final BTC US$ 72,230 in every book, all
+  conservation exact. Honest limits: the half-excess
+  spillover fraction is assumed, the same in both directions
+  and both windows, not estimated and not an estimated
+  regime-switching/GARCH fit; the 1.00 cap binds the high
+  equity loadings in both steps of an equity cluster and on
+  spillover alone in a BTC cluster, compressing their
+  ordering; spot/perp sub-fund sharing remains an open
+  design question, launch gates unchanged. 1 new Python test
+  (960 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

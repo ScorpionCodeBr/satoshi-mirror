@@ -133,11 +133,12 @@ propagating through the crypto loadings and a scheduled
 equity crash/recovery propagating through the equity
 loadings to every series, BTC included, with
 crash-amplified betas and post-crash volatility and
-factor-specific ordinary-hour loading amplification
-(only the crashed factor's loading x3/2 then x5/4,
-capped at 1.00, the other factor calm) clustering -- with spot/perp sub-funds
-emulated separately (sharing them in production is an
-open design question).
+ordinary-hour loading amplification (the crashed
+factor's loading x3/2 then x5/4, capped at 1.00, with
+the other factor receiving half the excess, x5/4 then
+x9/8, as partial cross-factor spillover) clustering --
+with spot/perp sub-funds emulated separately (sharing
+them in production is an open design question).
 
 ## Data flow — buying mPETR4 (AMM path)
 

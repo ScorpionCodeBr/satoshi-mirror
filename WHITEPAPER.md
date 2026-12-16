@@ -788,11 +788,12 @@ beta, capped at 1.00 -- the assumed crash-correlation
 step; recoveries use the calm beta) and each crash
 opening a two-step post-crash cluster (ordinary moves
 x2 for 24h, x3/2 for the next 24h -- volatility up --
-and ordinary-hour factor loadings amplified
-factor-specifically inside it -- only the crashed
-factor's loading x3/2 then x5/4, capped at |beta|
-1.00, the other factor calm, so cross-factor spillover
-is zero by assumption -- correlation up; assumed
+and ordinary-hour factor loadings amplified inside
+it -- the crashed factor's loading x3/2 then x5/4,
+capped at |beta| 1.00, with the other factor
+receiving half the excess, x5/4 then x9/8, so
+cross-factor spillover is half the crashed factor's
+excess by assumption -- correlation up; assumed
 parameters, not an estimated GARCH or
 regime-switching fit, and scheduled crash/recovery
 hours take no cluster amplification) while asset
@@ -801,7 +802,7 @@ insurance sub-funds are separate emulations -- whether
 they share
 sub-funds in production is an open design question, not
 decided here. The default composed run passes with no draw
-in any book (26 liquidations across spot and perps on the
+in any book (27 liquidations across spot and perps on the
 two-factor shared path with crash-amplified BTC/equity
 shock propagation and post-crash volatility/correlation
 clustering);

@@ -109,44 +109,64 @@ Conventions, stated plainly:
   jumps and crash propagation themselves are never
   scaled, and a rally schedules no cluster. Correlation
   stays elevated through the same cluster, not only in
-  the crash hour, and it is factor-specific: on ordinary
-  hours inside it -- hours with no scheduled BTC or
-  equity move -- only the crashed factor's loading of
-  every series is amplified, x3/2 for the first 24 hours
-  and x5/4 for the next 24 (assumed parameters, not
-  estimated; the excess over the calm loading halves at
-  the second step, as the volatility excess does, and
-  both steps sit below the crash hour's x2, which stays
-  the peak), effective |beta| capped at 1.00, while the
-  other factor's loading stays at its calm value. So in
-  a BTC crash's cluster mQQQ's crypto loading runs
-  0.20 -> 0.30 -> 0.25 and mMXRF11's 0.03 -> 0.045 ->
-  0.0375 (BTC's crypto loading is already at the 1.00
-  cap) with every equity loading calm, and in an equity
-  crash's cluster mSPY's equity loading runs 0.60 ->
-  0.90 -> 0.75, mQQQ's 0.90 caps at 1.00 in both steps,
-  mMXRF11's 0.15 -> 0.225 -> 0.1875 and BTC's equity
-  loading 0.25 -> 0.375 -> 0.3125 with every crypto
-  loading calm, while a zero loading stays zero and
-  immune. If clusters from both factors overlap, each
-  factor takes its own largest multiplier independently
-  (a crypto cluster in its second window and an equity
-  cluster in its first give crypto x5/4 and equity
-  x3/2 at the same hour); multipliers never compound
-  within a factor. Cross-factor spillover of the
-  correlation elevation is therefore zero by assumption
-  -- a stated simplification, not a measurement. The two cluster effects are distinct
-  and both apply, without double-counting either: the
-  loading amplification raises the common-factor share
-  of the move relative to idiosyncratic noise
-  (correlation up), the volatility scale then scales
-  the whole composed move (volatility up) -- so before
-  the cap and the two stated roundings, the crashed
-  factor component's coefficient against its calm value
-  is x3/2 x2 = x3 in the first window and x5/4 x3/2 =
-  x15/8 in the second, the other factor component's is
-  only the volatility scale (x2, then x3/2), as is the
-  idiosyncratic component's. Precedence is explicit: a scheduled BTC or
+  the crash hour, led by the crashed factor with partial
+  cross-factor spillover: on ordinary hours inside it --
+  hours with no scheduled BTC or equity move -- the
+  crashed factor's loading of every series is amplified
+  x3/2 for the first 24 hours and x5/4 for the next 24
+  (assumed parameters, not estimated; the excess over
+  the calm loading halves at the second step, as the
+  volatility excess does, and both steps sit below the
+  crash hour's x2, which stays the peak), effective
+  |beta| capped at 1.00, while the other factor's
+  loading receives half the crashed factor's excess:
+  x5/4 in the first window, x9/8 in the second. Formally
+  each factor's multiplier is ``max(own direct
+  multiplier, 1 + (other factor's direct multiplier -
+  1) / 2)``. So in a BTC crash's cluster the multipliers
+  run (crypto x3/2, equity x5/4) then (x5/4, x9/8):
+  mQQQ's crypto loading runs 0.20 -> 0.30 -> 0.25 while
+  its equity loading 0.90 caps at 1.00 in both windows
+  on spillover alone (1.125, then 1.0125 uncapped),
+  mSPY's equity loading runs 0.60 -> 0.75 -> 0.675,
+  mMXRF11's crypto 0.03 -> 0.045 -> 0.0375 and equity
+  0.15 -> 0.1875 -> 0.16875, and BTC's equity loading
+  0.25 -> 0.3125 -> 0.28125 (its crypto loading is
+  already at the 1.00 cap). In an equity crash's cluster
+  the multipliers run (crypto x5/4, equity x3/2) then
+  (x9/8, x5/4): mSPY's equity loading runs 0.60 ->
+  0.90 -> 0.75 with crypto 0.10 -> 0.125 -> 0.1125,
+  mQQQ's equity 0.90 caps at 1.00 in both steps with
+  crypto 0.20 -> 0.25 -> 0.225, mMXRF11's equity
+  0.15 -> 0.225 -> 0.1875 with crypto 0.03 -> 0.0375
+  -> 0.03375, and BTC's equity loading 0.25 -> 0.375
+  -> 0.3125, while a zero loading stays zero and immune
+  under either multiplier. If clusters from both
+  factors overlap, each factor takes that maximum
+  independently and multipliers never compound: a
+  crypto cluster in its second window with an equity
+  cluster in its first gives crypto max(x5/4, x5/4) =
+  x5/4 (its own direct step and the spillover from the
+  equity first window coincide) and equity max(x3/2,
+  x9/8) = x3/2 at the same hour. Cross-factor spillover
+  is therefore half the crashed factor's excess by
+  assumption -- an assumed fraction, the same in both
+  directions and both windows, not estimated from any
+  data: a stated simplification, not a measurement. The
+  two cluster effects are distinct and both apply,
+  without double-counting either: the loading
+  amplification raises the common-factor share of the
+  move relative to idiosyncratic noise (correlation
+  up), the volatility scale then scales the whole
+  composed move (volatility up) -- so before the cap
+  and the two stated roundings, in a single-factor
+  cluster the crashed factor component's coefficient
+  against its calm value is x3/2 x2 = x3 in the first
+  window and x5/4 x3/2 = x15/8 in the second, the
+  spillover-only other factor component's is x5/4 x2 =
+  x5/2, then x9/8 x3/2 = x27/16, and the idiosyncratic
+  component's is only the volatility scale (x2, then
+  x3/2). Precedence is explicit: a scheduled BTC or
   equity move hour -- crash or recovery -- takes no
   cluster loading amplification at all, even if it fell
   inside an earlier crash's cluster, so the crash hour
@@ -155,17 +175,17 @@ Conventions, stated plainly:
   at calm loadings) with no second amplification stacked
   on it, and a recovery hour is likewise unchanged
   (calm-beta propagation, calm loadings, opens no
-  cluster); the cluster multiplier applies only to the
+  cluster); the cluster multipliers apply only to the
   ordinary composed component, never to propagation, a
   scheduled move, or an asset jump, which still lands
   exactly. Calm hours outside any cluster are unchanged.
-  Overlapping clusters take the largest multiplier per
+  Overlapping clusters take the maximum above per
   factor, never compounding, as with the volatility
   scale (which stays factor-blind: either crash scales
   the whole ordinary move, largest wins). The seeded
-  draws are consumed whether or not
-  a scheduled move lands, so the stream does not depend on
-  the schedule. BTC is quantised
+  draws are consumed whether or not a scheduled move
+  lands, so the stream does not depend on the
+  schedule. BTC is quantised
   to a US$ 10 grid so exact-Fraction margins dividing by
   the BTC price keep bounded denominators over 2,160
   settlements (the fix both hourly drivers already applied
@@ -205,12 +225,15 @@ scheduled crash doubles the loading it propagates
 through (crypto for a BTC shock, equity for an equity
 shock, capped at |beta| 1.00) while recoveries use the
 calm beta, and ordinary hours inside the post-crash
-cluster amplify only the crashed factor's loading
-x3/2 then x5/4 (same cap; the other factor stays calm,
-so cross-factor spillover of the correlation elevation
-is zero by assumption -- a simplification, and the cap
-binds the high equity loadings in both steps of an
-equity cluster, compressing their ordering),
+cluster amplify the crashed factor's loading x3/2
+then x5/4 with the other factor receiving half the
+excess, x5/4 then x9/8 (same cap; cross-factor
+spillover is that assumed half-excess fraction, the
+same in both directions and both windows, not
+estimated -- a simplification, and the cap binds the
+high equity loadings in both steps of an equity
+cluster and on spillover alone in a BTC cluster,
+compressing their ordering),
 and the equity
 schedule itself (-1000 bps at hour 1300, +600 at 1350)
 is one assumed stress step, not market data);
@@ -278,13 +301,20 @@ CRASH_BETA_AMPLIFICATION = 2            # beta multiplier when a
                                         # scheduled crash propagates
 CRASH_BETA_CAP_HUNDREDTHS = 100         # amplified |beta| cap (1.00)
 # Assumed ordinary-hour loading amplification inside the
-# post-crash cluster (not estimated), applied only to the
-# crashed factor's loading: x3/2 for the first window,
-# x5/4 for the second -- the excess over the calm loading
-# halves, as the volatility excess does, and both sit
-# below the crash hour's x2 peak. Same cap as above.
+# post-crash cluster (not estimated): the crashed
+# factor's direct multiplier is x3/2 for the first
+# window, x5/4 for the second -- the excess over the
+# calm loading halves, as the volatility excess does,
+# and both sit below the crash hour's x2 peak. The
+# other factor receives half the crashed factor's
+# excess (x5/4, then x9/8) as cross-factor spillover:
+# each factor's multiplier is max(own direct, 1 +
+# (other direct - 1) x CLUSTER_SPILLOVER_FRACTION), so
+# overlapping clusters take that maximum per factor and
+# never compound. Same cap as above.
 CLUSTER_LOADING_MULTIPLIER_FIRST = Fraction(3, 2)
 CLUSTER_LOADING_MULTIPLIER_SECOND = Fraction(5, 4)
+CLUSTER_SPILLOVER_FRACTION = Fraction(1, 2)
 
 
 class PricePathError(ValueError):
@@ -408,13 +438,15 @@ def _vol_multiplier(hour):
 
 
 def _factor_cluster_multiplier(hour, moves):
-    """One factor's cluster loading multiplier for ``hour``.
+    """One factor's direct cluster multiplier for ``hour``.
 
     Only crashes in ``moves`` (that factor's own scheduled
     schedule) count: x3/2 for the 24 hours after a crash,
     x5/4 for the 24 after that, 1 otherwise; overlapping
     crashes in the same factor take the largest, never
-    compounding.
+    compounding. This is the direct multiplier before
+    cross-factor spillover; ``_cluster_loading_multipliers``
+    combines the two factors' direct multipliers.
     """
     multiplier = Fraction(1)
     for crash_hour, bps in moves.items():
@@ -437,38 +469,52 @@ def _cluster_loading_multipliers(hour, scheduled_shock=False,
     """Ordinary-hour (crypto, equity) loading multipliers.
 
     Correlation stays elevated through the post-crash
-    cluster, decaying with it, and factor-specifically:
-    on an ordinary hour inside a cluster (the 24 hours
-    after a scheduled crash, then the 24 after that --
-    the same windows as ``_vol_multiplier``) only the
-    crashed factor's loading is amplified x3/2, then
-    x5/4 (assumed parameters, not estimated; the excess
-    over the calm loading halves at the second step and
-    both sit below the crash hour's x2 peak), while the
-    other factor's loading stays calm -- cross-factor
-    spillover is zero by assumption. If clusters from
-    both factors overlap, each factor takes its own
-    largest multiplier independently; multipliers never
-    compound within a factor. Precedence: a scheduled
-    BTC or equity move hour -- crash or recovery -- takes
-    no cluster amplification at all
-    (``scheduled_shock=True`` returns (1, 1) even inside
-    an earlier crash's cluster), so the crash hour keeps
-    exactly its propagation rule with no second
-    amplification stacked on it and a recovery hour is
-    unchanged; calm hours return (1, 1). The schedules
-    default to ``BTC_MOVES`` / ``EQUITY_MOVES`` (whose
-    clusters never overlap); tests pass their own to
-    exercise the overlapping case.
+    cluster, decaying with it, led by the crashed factor
+    with partial cross-factor spillover: on an ordinary
+    hour inside a cluster (the 24 hours after a scheduled
+    crash, then the 24 after that -- the same windows as
+    ``_vol_multiplier``) the crashed factor's loading is
+    amplified x3/2, then x5/4 (assumed parameters, not
+    estimated; the excess over the calm loading halves at
+    the second step and both sit below the crash hour's
+    x2 peak), while the other factor's loading receives
+    half the crashed factor's excess -- x5/4 in the first
+    window, x9/8 in the second. Formally each factor's
+    multiplier is ``max(own direct multiplier, 1 + (other
+    factor's direct multiplier - 1) / 2)`` over the two
+    direct multipliers from ``_factor_cluster_multiplier``,
+    so if clusters from both factors overlap each factor
+    takes that maximum independently (a crypto cluster in
+    its second window with an equity cluster in its first
+    gives crypto max(x5/4, x5/4) = x5/4 and equity
+    max(x3/2, x9/8) = x3/2); multipliers never compound.
+    The half-excess spillover fraction is assumed, the
+    same in both directions and both windows, not
+    estimated. Precedence: a scheduled BTC or equity
+    move hour -- crash or recovery -- takes no cluster
+    amplification at all (``scheduled_shock=True`` returns
+    (1, 1) even inside an earlier crash's cluster), so
+    the crash hour keeps exactly its propagation rule
+    with no second amplification stacked on it and a
+    recovery hour is unchanged; calm hours return (1, 1).
+    The schedules default to ``BTC_MOVES`` /
+    ``EQUITY_MOVES`` (whose clusters never overlap);
+    tests pass their own to exercise the overlapping
+    case.
     """
     if scheduled_shock:
         return (Fraction(1), Fraction(1))
-    return (_factor_cluster_multiplier(
-                hour, BTC_MOVES if btc_moves is None
-                else btc_moves),
-            _factor_cluster_multiplier(
-                hour, EQUITY_MOVES if equity_moves is None
-                else equity_moves))
+    crypto_direct = _factor_cluster_multiplier(
+        hour, BTC_MOVES if btc_moves is None else btc_moves)
+    equity_direct = _factor_cluster_multiplier(
+        hour, EQUITY_MOVES if equity_moves is None
+        else equity_moves)
+    return (max(crypto_direct,
+                1 + (equity_direct - 1)
+                * CLUSTER_SPILLOVER_FRACTION),
+            max(equity_direct,
+                1 + (crypto_direct - 1)
+                * CLUSTER_SPILLOVER_FRACTION))
 
 
 def _effective_beta_hundredths(beta_hundredths, multiplier):
@@ -477,9 +523,11 @@ def _effective_beta_hundredths(beta_hundredths, multiplier):
     Exact Fraction: ``beta * multiplier`` capped at
     |beta| 1.00, the same ceiling the crash-hour
     propagation amplification applies -- so mQQQ's 0.90
-    equity loading caps at 1.00 in both cluster steps
-    rather than reaching 1.35/1.125, BTC's 1.00 crypto
-    loading is unchanged, and a zero loading stays zero
+    equity loading caps at 1.00 in both equity-cluster
+    steps rather than reaching 1.35/1.125 (and in both
+    BTC-cluster windows on spillover alone, 1.125/1.0125
+    uncapped), BTC's 1.00 crypto loading is unchanged,
+    and a zero loading stays zero
     (immune). A multiplier of 1 (calm or scheduled hour)
     returns the calm loading untouched, cap included.
     """
@@ -502,15 +550,16 @@ def _ordinary_composed_bps(crypto_beta_hundredths,
     capped, see ``_effective_beta_hundredths`` -- before
     the decomposition, and the composed move is then
     scaled by ``vol_scale`` -- the two distinct cluster
-    effects: loading amplification raises the crashed
-    factor's share against the other factor and the
-    idiosyncratic noise (correlation up in that factor;
-    the other loading and the idiosyncratic draw itself
-    are not amplified), volatility scaling raises the
-    whole move (volatility up). Rounding is the stated
-    two steps, each half away from zero: decomposition
-    first, then vol scaling. Scheduled moves,
-    propagation and asset jumps never pass through here.
+    effects: loading amplification raises the factor
+    share against the idiosyncratic noise (correlation
+    up, led by the crashed factor with half-excess
+    spillover into the other loading; the idiosyncratic
+    draw itself is not amplified), volatility scaling
+    raises the whole move (volatility up). Rounding is
+    the stated two steps, each half away from zero:
+    decomposition first, then vol scaling. Scheduled
+    moves, propagation and asset jumps never pass
+    through here.
     """
     crypto_multiplier, equity_multiplier = loading_multipliers
     move = _decomposed_bps(
@@ -956,11 +1005,12 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
     for 24h then x3/2 for 24h (volatility up) and, on
     ordinary hours only, the crashed factor's loading
     amplifies x3/2 then x5/4 under the same cap while the
-    other factor's stays calm (correlation up in the
-    crashed factor only; assumed
-    parameters, and a scheduled crash/recovery hour takes
-    no cluster amplification, so its existing rule is
-    unchanged); stress outside the
+    other factor's receives half the excess, x5/4 then
+    x9/8 (correlation up, led by the crashed factor with
+    partial cross-factor spillover; assumed parameters,
+    and a scheduled crash/recovery hour takes no cluster
+    amplification, so its existing rule is unchanged);
+    stress outside the
     window simply does not land. Draws
     are consumed every hour whether or not a scheduled
     move lands, in crypto factor, equity factor, BTC, then

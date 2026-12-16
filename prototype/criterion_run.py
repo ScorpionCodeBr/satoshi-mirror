@@ -73,11 +73,12 @@ Honest framing -- what this composition is not:
   recoveries use the calm beta -- and each crash opens a
   two-step post-crash cluster (ordinary moves x2 for
   24h, x3/2 for the next 24h -- volatility up -- and
-  ordinary-hour loadings amplified factor-specifically
-  inside it -- only the crashed factor's loading x3/2
-  then x5/4, capped at 1.00, the other factor calm --
-  correlation up; assumed parameters, scheduled
-  crash/recovery hours exempt),
+  ordinary-hour loadings amplified inside it -- the
+  crashed factor's loading x3/2 then x5/4, capped at
+  1.00, with the other factor receiving half the
+  excess, x5/4 then x9/8, as partial cross-factor
+  spillover -- correlation up; assumed parameters,
+  scheduled crash/recovery hours exempt),
   while scheduled asset jumps land exactly and do not
   propagate. The spot AMM oracle follows the path's
   asset/BTC ratio normalised to each pool's seeded ratio
