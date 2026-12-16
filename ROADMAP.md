@@ -3222,6 +3222,27 @@
   abstract operator indices (identities/bonds/removal are the
   owner's layer), old-share erasure operational, not
   constant-time, throwaway keys. 12 new Python tests.
+- Emulated authenticated oracle transport DONE 2026-12-15
+  (Mirror loop): `prototype/auth_transport.py` is the channel
+  DKG share delivery (and, next, resharing subshares)
+  presupposes -- roster-pinned Schnorr identity keys, mutual
+  handshake (ephemeral ECDH + both identity signatures
+  binding roster hash, context, ids, roles, ephemerals),
+  per-direction HKDF encrypt-then-MAC keys, sender identity
+  derived from the handshake (frames carry no sender field),
+  strict sequencing so replay/reorder/tamper/truncation/
+  cross-session injection fail closed without advancing
+  receiver state, no unauthenticated fallback, adversarial
+  relay (drop/duplicate/hold/tamper) in tests. End-to-end:
+  ChillDKG shares delivered only over authenticated peer
+  channels sign an mSPY attestation the existing verifier
+  accepts; impersonated/non-participant dealers and
+  session/recipient substitution abort. Honest limits in
+  the module: in-process emulation, not Noise/TLS/sockets,
+  no wire claim, roster trust/operator selection is the
+  operational layer, per-handshake forward secrecy only, a
+  dropped frame stalls until re-handshake, not
+  constant-time, throwaway keys. 25 new Python tests.
 - First AMM pools: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC. Public
   testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,

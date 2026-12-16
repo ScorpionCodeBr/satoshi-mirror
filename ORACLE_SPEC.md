@@ -49,8 +49,27 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   the same parameters is the proactive-refresh special case).
   Still emulation: simulated subshare delivery, abstract
   operator indices, old-share erasure is an operational duty.
-  The operator set itself -- identities, bonds, removal
-  votes, rotation schedule -- is not built.
+  Share delivery now has its authenticated channel:
+  `prototype/auth_transport.py` (2026-12-15) emulates the
+  transport resharing and DKG delivery presuppose -- a roster
+  pins one Schnorr identity key per participant, peers run a
+  mutual handshake (ephemeral ECDH plus both identity
+  signatures binding roster hash, context, ids, roles and
+  ephemerals), per-direction encrypt-then-MAC keys come from
+  HKDF, frames carry no sender field (identity is derived
+  from the handshake, never asserted), and strict sequencing
+  makes replay, reordering, tampering, truncation and
+  cross-session injection fail closed without advancing
+  receiver state; there is no unauthenticated fallback. The
+  ChillDKG adapter delivers private shares only over these
+  channels and the result signs through the same FROST
+  session. Still emulation: in-process only, not Noise/TLS
+  or sockets, no wire claim, the roster is only as
+  trustworthy as whoever built it, per-handshake forward
+  secrecy only, a dropped frame stalls the channel until
+  re-handshake (fail-closed on purpose). The operator set
+  itself -- identities, bonds, removal votes, rotation
+  schedule -- is not built.
 - **Rotation:** operators are reviewed annually; an operator that
   misses more than 5% of rounds in a quarter, or that signs a price
   more than 1% from the median twice in a quarter, is removed.
