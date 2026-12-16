@@ -48,6 +48,7 @@ import random
 from fractions import Fraction
 
 from derivatives import FORWARD_TENORS_DAYS, DerivativeEngine
+from price_path import PricePathError, check_price_path
 
 SYMBOLS = ("mSPY", "mAAPL", "mPETR4", "mVALE3", "mMSFT",
            "mQQQ", "mMXRF11")
@@ -120,13 +121,23 @@ def _moved(cents, bps):
 
 
 def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
-                             btc_shock=None, asset_shock=None):
+                             btc_shock=None, asset_shock=None,
+                             price_path=None):
     """Run the deterministic emulated rolling derivative book.
 
     ``btc_shock=(day, bps)`` replaces that day's BTC move;
     ``asset_shock=(day, symbol, bps)`` replaces that symbol's
     move. Both are fault-injection inputs for tests, not
-    discovered events. Contracts expiring after the horizon
+    discovered events. ``price_path`` optionally injects a
+    shared hourly ``price_path.PricePath`` covering exactly
+    ``days * 24`` hours: contracts open at mark 0 and day
+    ``d`` marks at hourly mark ``d * 24``; a day shock then
+    replaces the whole move from the previous day mark to
+    that day's mark. Without a path the driver walks its own
+    seeded daily stream exactly as before. A path whose
+    length or symbols do not match this run is refused
+    before anything runs; shocks transform this book's copy
+    of the path only. Contracts expiring after the horizon
     stay open (held pots are in the conservation check); every
     contract expiring on/before it settles and rolls.
     """
@@ -134,11 +145,33 @@ def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
     _require_int(seed, "seed")
     btc_shock = _check_shock(btc_shock, "btc_shock", days, False)
     asset_shock = _check_shock(asset_shock, "asset_shock", days, True)
+    path = None
+    if price_path is not None:
+        try:
+            path = check_price_path(price_path, days * 24, SYMBOLS)
+            # A day-0 shock never landed in the legacy walk
+            # (the loop starts at day 1); keep that meaning.
+            if btc_shock is not None and btc_shock[0] > 0:
+                day = btc_shock[0]
+                path = path.with_btc_shock(
+                    day * 24 - 1, btc_shock[2],
+                    base_mark=(day - 1) * 24)
+            if asset_shock is not None and asset_shock[0] > 0:
+                day = asset_shock[0]
+                path = path.with_asset_shock(
+                    day * 24 - 1, asset_shock[1], asset_shock[2],
+                    base_mark=(day - 1) * 24)
+        except PricePathError as exc:
+            raise DerivativeRunError(str(exc)) from None
 
     rng = random.Random(seed)
     engine = DerivativeEngine()
-    btc_cents = _BTC_START_CENTS
-    asset_cents = dict(_ASSET_START_CENTS)
+    if path is not None:
+        btc_cents = path.btc_at(0)
+        asset_cents = path.assets_at(0)
+    else:
+        btc_cents = _BTC_START_CENTS
+        asset_cents = dict(_ASSET_START_CENTS)
 
     opened = {"forward": 0, "call": 0, "put": 0}
     settled = {"forward": 0, "call": 0, "put": 0}
@@ -178,25 +211,31 @@ def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
         open_contract(symbol, kind, tenor, 0)
 
     for day in range(1, days + 1):
-        btc_bps = _BTC_MOVES.get(day)
-        if btc_shock is not None and day == btc_shock[0]:
-            btc_bps = btc_shock[2]
-        if btc_bps is None:
-            btc_bps = rng.randint(-_WALK_BPS, _WALK_BPS)
-        if btc_bps:
-            btc_cents = max(1_000, round(
-                _moved(btc_cents, btc_bps) / 1_000) * 1_000)
-        jump = _ASSET_JUMPS.get(day)
-        for symbol in SYMBOLS:
-            if asset_shock is not None and day == asset_shock[0] \
-                    and symbol == asset_shock[1]:
-                bps = asset_shock[2]
-            elif jump is not None and symbol == jump[0]:
-                bps = jump[1]
-            else:
-                bps = rng.randint(-_WALK_BPS, _WALK_BPS)
-            if bps:
-                asset_cents[symbol] = _moved(asset_cents[symbol], bps)
+        if path is not None:
+            btc_cents = path.btc_at(day * 24)
+            asset_cents = path.assets_at(day * 24)
+        else:
+            btc_bps = _BTC_MOVES.get(day)
+            if btc_shock is not None and day == btc_shock[0]:
+                btc_bps = btc_shock[2]
+            if btc_bps is None:
+                btc_bps = rng.randint(-_WALK_BPS, _WALK_BPS)
+            if btc_bps:
+                btc_cents = max(1_000, round(
+                    _moved(btc_cents, btc_bps) / 1_000) * 1_000)
+            jump = _ASSET_JUMPS.get(day)
+            for symbol in SYMBOLS:
+                if asset_shock is not None \
+                        and day == asset_shock[0] \
+                        and symbol == asset_shock[1]:
+                    bps = asset_shock[2]
+                elif jump is not None and symbol == jump[0]:
+                    bps = jump[1]
+                else:
+                    bps = rng.randint(-_WALK_BPS, _WALK_BPS)
+                if bps:
+                    asset_cents[symbol] = _moved(
+                        asset_cents[symbol], bps)
 
         for symbol, kind, tenor in book:
             con = engine.contracts[live[(symbol, kind, tenor)]]
@@ -239,5 +278,7 @@ def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
         "settled_pot_inception_cents": settled_pot_inception_cents,
         "settled_pot_settlement_cents": settled_pot_settlement_cents,
         "final_btc_cents": btc_cents,
+        "final_asset_cents": dict(asset_cents),
+        "price_path": path.summary() if path is not None else None,
         "conservation_ok": engine.conservation_check(),
     }

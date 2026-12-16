@@ -768,12 +768,19 @@ haircut fails with a named reason per book, a clean short
 window is incomplete, and a coverage mismatch between books
 is refused. Derivative cap hits do not fail it: the cap is
 an agreed term and that book has no insurance fund to draw.
-Honest limits: the books run on separate seeded streams with
-the same schedule shape, not one shared price path, and
-spot/perp insurance sub-funds are separate emulations --
-whether they share sub-funds in production is an open design
-question, not decided here. The default composed run passes
-with no draw in any book; launch gates are unchanged.
+All three books run on one shared seeded price path
+(`prototype/price_path.py`): hourly BTC and per-asset USD
+marks generated once, fed to spot and perps hourly and
+sampled by forwards/options at day marks, so the same crash
+hits every book at the same price. Honest limits: the path
+is a seeded model with independent per-asset walks (stress
+correlation comes only from the scheduled crashes/jumps
+landing everywhere at once), and spot/perp insurance
+sub-funds are separate emulations -- whether they share
+sub-funds in production is an open design question, not
+decided here. The default composed run passes with no draw
+in any book (34 liquidations across spot and perps on the
+shared path); launch gates are unchanged.
 
 ## 9. Fees and the cost proof
 

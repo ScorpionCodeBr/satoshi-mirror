@@ -3862,6 +3862,50 @@
   Next attackable: one shared seeded price path feeding all
   three books, so cross-book loss correlation is modelled by
   the path and not only by the shared schedule.
+- One shared seeded price path across all three books DONE
+  2026-12-16 (Mirror loop): `prototype/price_path.py` --
+  one deterministic hourly path (BTC/USD + per-symbol USD,
+  exact integer cents, hours+1 marks, mark 0 at inception,
+  seeded +/-25 bps walk with the scheduled corroborated
+  stress: BTC -20% h1000 / +12% h1100 / -25% h1700 / +15%
+  h1800, asset jumps mSPY +320 bps h10, mPETR4 -280 h720,
+  mQQQ +350 h1440, mMXRF11 -300 h2000) generated once and
+  fed to all three books, replacing the recorded limit that
+  each book walked its own seeded stream. Spot and perp
+  drivers accept `price_path=` and settle/reprice at hourly
+  marks (spot AMM oracle = path asset/BTC ratio normalised
+  to each pool's seeded ratio, so a BTC crash reprices every
+  pool's qBTC oracle and recentres; halts remain
+  uncorroborated bad prints corroborated back to the path);
+  the derivative driver samples the hourly path at day
+  marks (mark day x 24, intraday moves invisible to it).
+  Standalone driver defaults are unchanged (own seeded
+  streams, same numbers); the composed criterion run now
+  generates the shared path from its seed by default (or
+  takes an injected one), and a malformed or
+  length/symbol-mismatched path is refused before any book
+  runs. Per-book fault injections (`spot_btc_shock`,
+  `perp_*_shock`, `derivative_*_shock`, `spot_shortfall`)
+  transform only that book's copy of the path as a
+  persistent level shift and still fail/pass their legs as
+  before. Default composed run still passes on the shared
+  path, with changed counts: spot 15,117 swaps (3 refused,
+  3 halts, 11 liquidations, worst deviation 10.23 bps, no
+  draw), perps 1,883 funding settlements (2 clamped, 23
+  liquidations/reopenings, no draw, no haircut), derivatives
+  161 opened / 154 settled / 7 open, 126 rolls, no cap
+  bound; 34 liquidations in total, final BTC US$ 68,830 in
+  every book, all conservation exact. A -60% BTC shock
+  injected into the shared path itself moves all three
+  books at once (spot draws, all 14 perp sides liquidate,
+  derivative marks the same crashed BTC). Honest limits:
+  seeded path is not market data, per-asset walks are
+  independent (no factor model -- stress correlation comes
+  only from scheduled crashes/jumps landing everywhere at
+  once), perp funding premium and spot halts stay book/feed
+  events, spot/perp sub-fund sharing across books remains
+  an open design question not decided here, launch gates
+  unchanged. 10 new Python tests (943 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

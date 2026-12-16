@@ -14,7 +14,13 @@ class's open notional. Logical hours, default 2,160
   (+/-25 bps/hour), with scheduled corroborated stress:
   BTC -20% at hour 1000 and -25% at hour 1700 with partial
   recoveries, few-percent asset jumps -- the same schedule
-  shape as the Phase 2 run, so the two are comparable.
+  shape as the Phase 2 run, so the two are comparable. With
+  ``price_path=`` injected (the composed criterion run does
+  this) the book settles at the shared path's hourly marks
+  instead of walking its own stream, so the same crash hits
+  spot, perp and derivative books at the same price; the
+  funding mark premium stays a seeded book event, not a
+  price, and still draws on ``seed``.
 - Variation margin settles hourly; funding settles every
   8 hours at a seeded mark premium (+/-40 bps), with two
   scheduled manipulated-mark prints (+300 bps) that the
@@ -48,6 +54,7 @@ from fractions import Fraction
 
 import decisions as D
 from perps import FUNDING_INTERVAL_HOURS, PerpEngine
+from price_path import PricePathError, check_price_path
 
 SYMBOLS = ("mSPY", "mAAPL", "mPETR4", "mVALE3", "mMSFT",
            "mQQQ", "mMXRF11")
@@ -124,23 +131,47 @@ def _moved(cents, bps):
 
 
 def run_emulated_perps(hours=DEFAULT_HOURS, seed=DEFAULT_SEED,
-                       btc_shock=None, asset_shock=None):
+                       btc_shock=None, asset_shock=None,
+                       price_path=None):
     """Run the deterministic emulated perp book.
 
     ``btc_shock=(hour, bps)`` replaces that hour's BTC move;
     ``asset_shock=(hour, symbol, bps)`` replaces that
     symbol's move. Both are fault-injection inputs for
-    tests, not discovered events.
+    tests, not discovered events. ``price_path`` optionally
+    injects a shared ``price_path.PricePath``: positions open
+    at mark 0, settle hourly at mark ``hour + 1`` and reopen
+    at the then-current mark; without it the driver walks its
+    own seeded stream exactly as before. A path whose length
+    or symbols do not match this run is refused before
+    anything runs. Shocks with a path transform this book's
+    copy of the path (a per-book fault injection; the shared
+    path object is unchanged).
     """
     _require_int(hours, "hours", minimum=1)
     _require_int(seed, "seed")
     btc_shock = _check_shock(btc_shock, "btc_shock", hours, False)
     asset_shock = _check_shock(asset_shock, "asset_shock", hours, True)
+    path = None
+    if price_path is not None:
+        try:
+            path = check_price_path(price_path, hours, SYMBOLS)
+            if btc_shock is not None:
+                path = path.with_btc_shock(btc_shock[0], btc_shock[2])
+            if asset_shock is not None:
+                path = path.with_asset_shock(
+                    asset_shock[0], asset_shock[1], asset_shock[2])
+        except PricePathError as exc:
+            raise PerpRunError(str(exc)) from None
 
     rng = random.Random(seed)
     engine = PerpEngine()
-    btc_cents = _BTC_START_CENTS
-    asset_cents = dict(_ASSET_START_CENTS)
+    if path is not None:
+        btc_cents = path.btc_at(0)
+        asset_cents = path.assets_at(0)
+    else:
+        btc_cents = _BTC_START_CENTS
+        asset_cents = dict(_ASSET_START_CENTS)
     # Seed each class sub-fund at 5% of its open notional
     # (one matched pair per symbol counts once: the pair's
     # notional is the exposure either side can gap against).
@@ -174,36 +205,47 @@ def run_emulated_perps(hours=DEFAULT_HOURS, seed=DEFAULT_SEED,
     draws = []         # (hour, symbol, class, draw_cents, haircut)
 
     for hour in range(hours):
+        if path is not None:
+            # Reopenings price at the start-of-hour mark, the
+            # price the previous hour settled at.
+            btc_cents = path.btc_at(hour)
+            asset_cents = path.assets_at(hour)
         for (symbol, side), at in list(reopen_at.items()):
             if at == hour:
                 open_side(symbol, side, hour)
                 reopenings += 1
                 del reopen_at[(symbol, side)]
 
-        btc_bps = _BTC_MOVES.get(hour)
-        if btc_shock is not None and hour == btc_shock[0]:
-            btc_bps = btc_shock[2]
-        if btc_bps is None:
-            btc_bps = rng.randint(-_WALK_BPS, _WALK_BPS)
-        if btc_bps:
-            # Quantise BTC to a US$ 10 grid: exact-Fraction
-            # margins divide by the BTC price every hour, and
-            # unquantised cent prices compound denominators
-            # without bound over 2,160 settlements (the same
-            # fix phase2_run.py applies to oracle prices).
-            btc_cents = max(1_000, round(
-                _moved(btc_cents, btc_bps) / 1_000) * 1_000)
-        jump = _ASSET_JUMPS.get(hour)
-        for symbol in SYMBOLS:
-            if asset_shock is not None and hour == asset_shock[0] \
-                    and symbol == asset_shock[1]:
-                bps = asset_shock[2]
-            elif jump is not None and symbol == jump[0]:
-                bps = jump[1]
-            else:
-                bps = rng.randint(-_WALK_BPS, _WALK_BPS)
-            if bps:
-                asset_cents[symbol] = _moved(asset_cents[symbol], bps)
+        if path is not None:
+            btc_cents = path.btc_at(hour + 1)
+            asset_cents = path.assets_at(hour + 1)
+        else:
+            btc_bps = _BTC_MOVES.get(hour)
+            if btc_shock is not None and hour == btc_shock[0]:
+                btc_bps = btc_shock[2]
+            if btc_bps is None:
+                btc_bps = rng.randint(-_WALK_BPS, _WALK_BPS)
+            if btc_bps:
+                # Quantise BTC to a US$ 10 grid: exact-Fraction
+                # margins divide by the BTC price every hour, and
+                # unquantised cent prices compound denominators
+                # without bound over 2,160 settlements (the same
+                # fix phase2_run.py applies to oracle prices).
+                btc_cents = max(1_000, round(
+                    _moved(btc_cents, btc_bps) / 1_000) * 1_000)
+            jump = _ASSET_JUMPS.get(hour)
+            for symbol in SYMBOLS:
+                if asset_shock is not None \
+                        and hour == asset_shock[0] \
+                        and symbol == asset_shock[1]:
+                    bps = asset_shock[2]
+                elif jump is not None and symbol == jump[0]:
+                    bps = jump[1]
+                else:
+                    bps = rng.randint(-_WALK_BPS, _WALK_BPS)
+                if bps:
+                    asset_cents[symbol] = _moved(
+                        asset_cents[symbol], bps)
 
         for symbol in SYMBOLS:
             engine.settle(symbol, btc_cents, asset_cents[symbol])
@@ -266,5 +308,7 @@ def run_emulated_perps(hours=DEFAULT_HOURS, seed=DEFAULT_SEED,
             (d[4] for d in draws), Fraction(0)),
         "insurance_qbtc": dict(engine.insurance),
         "final_btc_cents": btc_cents,
+        "final_asset_cents": dict(asset_cents),
+        "price_path": path.summary() if path is not None else None,
         "conservation_ok": engine.conservation_check(),
     }

@@ -52,14 +52,25 @@ it:
 Modelled positions (wired in 2026-12-16): alongside the AMM
 pools, the driver opens one ``mirror_chain.MirrorChain``
 position per symbol at its class target ratio and reprices
-hourly -- BTC/USD on its own seeded walk with scheduled
-corroborated crashes (-20% at hour 1000, -25% at hour 1700,
-partial recoveries after), each asset's USD price on an
-independent seeded walk that also takes the scheduled
-corroborated jumps. Keepers liquidate every hour at/below
-the class line, so an insurance draw is now an event the
-engine produces (or not), recorded into the criterion in
-qBTC when it happens; ``shortfall`` remains only as a
+hourly -- by default BTC/USD on its own seeded walk with
+scheduled corroborated crashes (-20% at hour 1000, -25% at
+hour 1700, partial recoveries after), each asset's USD price
+on an independent seeded walk that also takes the scheduled
+corroborated jumps. With ``price_path=`` injected (the
+composed criterion run does this), positions reprice at the
+shared path's hourly marks instead, and each AMM pool's
+oracle price is the path-implied asset/BTC ratio normalised
+to the pool's seeded ratio (a constant unit scale per
+symbol, so pool depth and the depeg guard behave as before
+while oracle moves are exactly the shared path's relative
+moves -- a BTC crash moves every pool's qBTC price, as it
+would in production; path moves are corroborated by
+construction, and the scheduled halts remain uncorroborated
+bad prints deviating from the path, corroborated back to
+the path price the next hour). Keepers liquidate every hour
+at/below the class line, so an insurance draw is now an
+event the engine produces (or not), recorded into the
+criterion in qBTC when it happens; ``shortfall`` remains only as a
 fault-injection input, and ``btc_shock`` injects a single
 extra BTC move so tests can prove the draw path end to end.
 Class assignment here is an emulation assumption (broad
@@ -85,6 +96,7 @@ from fractions import Fraction
 
 from amm import AmmError
 from mirror_chain import MirrorChain
+from price_path import PricePathError, check_price_path
 from amm_testnet import (
     EXPANSION_SYMBOLS, LAUNCH_SYMBOLS, SECOND_WAVE_SYMBOLS,
     AmmTestnet,
@@ -332,15 +344,19 @@ class Phase2Criterion:
         }
 
 
-def _moved_price(price, bps):
-    """Price moved by exact bps, quantised to the price grid."""
-    moved = price * Fraction(10_000 + bps, 10_000)
-    scaled = moved * _PRICE_GRID
+def _quantised(price):
+    """Exact price quantised to the price grid, half up."""
+    scaled = price * _PRICE_GRID
     # Round half up in integers; the grid keeps denominators
     # bounded over thousands of compounding hourly moves.
     units = (2 * scaled.numerator + scaled.denominator) \
         // (2 * scaled.denominator)
     return Fraction(max(units, 1), _PRICE_GRID)
+
+
+def _moved_price(price, bps):
+    """Price moved by exact bps, quantised to the price grid."""
+    return _quantised(price * Fraction(10_000 + bps, 10_000))
 
 
 def _deploy_seeded():
@@ -364,14 +380,24 @@ def _deploy_seeded():
 
 
 def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
-                        shortfall=None, btc_shock=None):
+                        shortfall=None, btc_shock=None,
+                        price_path=None):
     """Run the deterministic emulated Phase 2 criterion run.
 
     ``shortfall`` is an optional fault-injection input,
     ``(hour, symbol, amount_q)``: a modelled insurance draw
     recorded at that hour, so tests can prove the verdict
     fails on a draw. It is an input event, not something
-    the driver discovers.
+    the driver discovers. ``price_path`` optionally injects
+    a shared ``price_path.PricePath`` (see that module for
+    mark conventions): modelled positions reprice at its
+    hourly marks and AMM oracle prices follow its
+    asset/BTC ratios. Without it the driver walks its own
+    seeded streams exactly as before. A path whose length or
+    symbols do not match this run is refused before anything
+    runs. ``btc_shock`` with a path transforms this book's
+    copy of the path (a per-book fault injection; the shared
+    path object is unchanged).
     """
     _require_int(hours, "hours", minimum=1)
     _require_int(seed, "seed")
@@ -408,6 +434,14 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                 f"shortfall symbol {shortfall_symbol!r} is not one "
                 f"of {list(ALL_SYMBOLS)}")
         _require_int(shortfall_amount, "shortfall amount_q", minimum=1)
+    path = None
+    if price_path is not None:
+        try:
+            path = check_price_path(price_path, hours, ALL_SYMBOLS)
+            if btc_shock is not None:
+                path = path.with_btc_shock(shock_hour, shock_bps)
+        except PricePathError as exc:
+            raise Phase2Error(str(exc)) from None
 
     rng = random.Random(seed)
     net = _deploy_seeded()
@@ -415,9 +449,13 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     # Modelled positions on their own RNG stream.
     pos_rng = random.Random(seed + 1)
     chain = MirrorChain()
-    btc_cents = _BTC_START_CENTS
-    asset_cents = {s: int(_PRICES[s] * btc_cents)
-                   for s in ALL_SYMBOLS}
+    if path is not None:
+        btc_cents = path.btc_at(0)
+        asset_cents = path.assets_at(0)
+    else:
+        btc_cents = _BTC_START_CENTS
+        asset_cents = {s: int(_PRICES[s] * btc_cents)
+                       for s in ALL_SYMBOLS}
     for symbol in ALL_SYMBOLS:
         chain.mint("lp", symbol, _SYMBOL_CLASS[symbol],
                    _POSITION_VALUE_CENTS, btc_cents,
@@ -430,14 +468,31 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     swept_per_symbol = {s: [0, 0] for s in ALL_SYMBOLS}
     insurance_sweeps = 0
     pending_corroboration = None    # (symbol, attempted price)
+    if path is not None:
+        # The jumps are already in the path; count the ones
+        # this window contains rather than re-applying them.
+        corroborated_jumps = len(path.asset_jumps)
+
+    def path_oracle_price(symbol, mark):
+        # Path-implied asset/BTC ratio, normalised to the
+        # pool's seeded ratio: oracle moves are exactly the
+        # shared path's relative moves.
+        relative = Fraction(path.asset_at(symbol, mark),
+                            path.asset_at(symbol, 0)) \
+            * Fraction(path.btc_at(0), path.btc_at(mark))
+        return _quantised(_PRICES[symbol] * relative)
 
     for hour in range(hours):
         # A halted pool's move is corroborated the next hour,
         # before that hour's walk: the breaker costs one
-        # bucket of trading, not the run.
+        # bucket of trading, not the run. On a shared path the
+        # corroborated price is the path price -- the halted
+        # print was the bad one, not the path.
         corroborated_this_hour = None
         if pending_corroboration is not None:
             symbol, price = pending_corroboration
+            if path is not None:
+                price = path_oracle_price(symbol, hour + 1)
             net.update_oracle(symbol, price, corroborated=True)
             corroborated_this_hour = symbol
             pending_corroboration = None
@@ -453,13 +508,21 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                     halt_events.append((hour, symbol))
                     pending_corroboration = (symbol, attempted)
                 continue
+            if symbol == corroborated_this_hour:
+                continue
+            if path is not None:
+                # Path moves are corroborated by construction:
+                # a BTC crash reprices every pool's qBTC oracle
+                # at once, and the pool recentres on it.
+                net.update_oracle(
+                    symbol, path_oracle_price(symbol, hour + 1),
+                    corroborated=True)
+                continue
             if jump is not None and symbol == jump[0]:
                 net.update_oracle(
                     symbol, _moved_price(pool.oracle_price, jump[1]),
                     corroborated=True)
                 corroborated_jumps += 1
-                continue
-            if symbol == corroborated_this_hour:
                 continue
             bps = rng.randint(-_WALK_BPS, _WALK_BPS)
             if bps:
@@ -517,23 +580,27 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                 swept_per_symbol[symbol][1] += amount_q
 
         # Reprice modelled positions and let keepers act.
-        btc_bps = _BTC_MOVES.get(hour)
-        if btc_shock is not None and hour == shock_hour:
-            btc_bps = shock_bps
-        if btc_bps is None:
-            btc_bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
-        if btc_bps:
-            btc_cents = max(1, btc_cents * (10_000 + btc_bps)
-                            // 10_000)
-        for symbol in ALL_SYMBOLS:
-            if jump is not None and symbol == jump[0]:
-                bps = jump[1]
-            else:
-                bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
-            if bps:
-                asset_cents[symbol] = max(
-                    1, asset_cents[symbol] * (10_000 + bps)
-                    // 10_000)
+        if path is not None:
+            btc_cents = path.btc_at(hour + 1)
+            asset_cents = path.assets_at(hour + 1)
+        else:
+            btc_bps = _BTC_MOVES.get(hour)
+            if btc_shock is not None and hour == shock_hour:
+                btc_bps = shock_bps
+            if btc_bps is None:
+                btc_bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
+            if btc_bps:
+                btc_cents = max(1, btc_cents * (10_000 + btc_bps)
+                                // 10_000)
+            for symbol in ALL_SYMBOLS:
+                if jump is not None and symbol == jump[0]:
+                    bps = jump[1]
+                else:
+                    bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
+                if bps:
+                    asset_cents[symbol] = max(
+                        1, asset_cents[symbol] * (10_000 + bps)
+                        // 10_000)
         for result in chain.liquidate_all(
                 {s: (btc_cents, asset_cents[s])
                  for s in ALL_SYMBOLS}):
@@ -582,5 +649,7 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             1 for p in chain.positions.values() if not p.closed),
         "chain_insurance_qbtc": dict(chain.insurance),
         "final_btc_cents": btc_cents,
+        "final_asset_cents": dict(asset_cents),
+        "price_path": path.summary() if path is not None else None,
         "conservation_ok": chain.conservation_check(),
     }

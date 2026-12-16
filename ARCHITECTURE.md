@@ -126,10 +126,11 @@ forwards/options) are judged together over the same
 90-day window by `prototype/criterion_run.py`: pass only
 with no insurance draw or haircut in any book, every
 derivative contract accounted, and all conservation checks
-exact -- on separate seeded streams with the same schedule
-shape, not one shared price path, and with spot/perp
-sub-funds emulated separately (sharing them in production
-is an open design question).
+exact -- on one shared seeded hourly price path
+(`prototype/price_path.py`, sampled at day marks by the
+derivative book), with spot/perp sub-funds emulated
+separately (sharing them in production is an open design
+question).
 
 ## Data flow — buying mPETR4 (AMM path)
 

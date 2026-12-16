@@ -41,14 +41,28 @@ terms bound -- but treating an agreed term binding as a
 criterion failure would punish the book for the contract
 working as written.
 
+All three books run on ONE shared seeded price path
+(``price_path.py``): generated once from ``seed`` for the
+window (or injected via ``price_path=``), fed to the spot
+and perp books at hourly marks and sampled by the derivative
+book at day marks (hourly mark ``day * 24``). The same BTC
+crash, recovery and asset jump therefore hit every book at
+the same price, so cross-book correlation of losses is
+modelled by the path itself, not only by a shared schedule.
+Per-book fault injections transform that book's copy of the
+path from the shock on; the shared path object is unchanged.
+
 Honest framing -- what this composition is not:
 
-- The three books run on their own seeded streams with the
-  same schedule shape (same seed, same stress hours/days).
-  They do NOT share one price path: a BTC crash lands at the
-  same logical time in each book, but the walks around it
-  differ, so cross-book correlation of losses is modelled
-  only by the shared schedule, not by a shared path.
+- The shared path is a seeded model, not market data: its
+  per-asset walks are independent (no factor model), so
+  stress correlation comes only from the scheduled BTC
+  crashes and asset jumps landing on every book at once.
+  The spot AMM oracle follows the path's asset/BTC ratio
+  normalised to each pool's seeded ratio (constant unit
+  scale per symbol), and the perp funding mark premium and
+  spot uncorroborated-print halts remain book/feed events
+  in their drivers, not prices on the path.
 - Spot and perp insurance sub-funds are separate emulations
   here, each seeded and drawn on independently. Whether the
   two books share sub-funds in production -- so a perp draw
@@ -79,6 +93,8 @@ from fractions import Fraction
 from derivative_run import run_emulated_derivatives
 from perp_run import run_emulated_perps
 from phase2_run import ALL_SYMBOLS, REQUIRED_HOURS, run_emulated_phase2
+from price_path import (
+    PricePathError, check_price_path, generate_price_path)
 
 REQUIRED_DAYS = REQUIRED_HOURS // 24     # 90 days
 DEFAULT_SEED = 20261216
@@ -174,7 +190,7 @@ def _check_shortfall(shortfall, hours):
 
 
 def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
-                           derivative_days=None,
+                           derivative_days=None, price_path=None,
                            spot_shortfall=None, spot_btc_shock=None,
                            perp_btc_shock=None, perp_asset_shock=None,
                            derivative_btc_shock=None,
@@ -185,8 +201,14 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     it must be a whole number of days so the derivative book's
     daily coverage can match it exactly. ``derivative_days``
     exists only so a mismatch can be stated and refused: when
-    given it must equal ``hours // 24``. The remaining
-    arguments are fault injections passed to the drivers.
+    given it must equal ``hours // 24``. ``price_path``
+    optionally injects the one shared ``price_path.PricePath``
+    all three books run on; by default it is generated from
+    ``seed`` for the window. An injected path whose length or
+    symbols do not match the window is refused before any
+    book runs. The remaining arguments are fault injections
+    passed to the drivers; each transforms only that book's
+    copy of the shared path.
     """
     _require_int(hours, "hours", minimum=1)
     _require_int(seed, "seed")
@@ -217,16 +239,25 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     derivative_asset_shock = _check_shock(
         derivative_asset_shock, "derivative_asset_shock", days,
         "day", True)
+    if price_path is None:
+        path = generate_price_path(hours, seed)
+    else:
+        try:
+            path = check_price_path(price_path, hours, ALL_SYMBOLS)
+        except PricePathError as exc:
+            raise CriterionRunError(str(exc)) from None
 
     spot = run_emulated_phase2(hours=hours, seed=seed,
                                shortfall=spot_shortfall,
-                               btc_shock=spot_btc_shock)
+                               btc_shock=spot_btc_shock,
+                               price_path=path)
     perp = run_emulated_perps(hours=hours, seed=seed,
                               btc_shock=perp_btc_shock,
-                              asset_shock=perp_asset_shock)
+                              asset_shock=perp_asset_shock,
+                              price_path=path)
     derivative = run_emulated_derivatives(
         days=days, seed=seed, btc_shock=derivative_btc_shock,
-        asset_shock=derivative_asset_shock)
+        asset_shock=derivative_asset_shock, price_path=path)
 
     failures = []
     incompletes = []
@@ -348,6 +379,9 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         "hours": hours,
         "days": days,
         "seed": seed,
+        # The one shared path all three books ran on, before
+        # any per-book fault-injection transform.
+        "price_path": path.summary(),
         "spot": {
             "status": spot_verdict["status"],
             "observed_hours": spot_verdict["observed_hours"],
@@ -364,6 +398,8 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             "haircut_total_cents": spot_haircut_cents,
             "max_deviation_bps": max(
                 spot["max_deviation_bps"].values()),
+            "final_btc_cents": spot["final_btc_cents"],
+            "final_asset_cents": spot["final_asset_cents"],
             "conservation_ok": spot["conservation_ok"],
         },
         "perp": {
@@ -378,6 +414,8 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             "insurance_draw_total_cents":
                 perp["insurance_draw_total_cents"],
             "haircut_total_cents": perp["haircut_total_cents"],
+            "final_btc_cents": perp["final_btc_cents"],
+            "final_asset_cents": perp["final_asset_cents"],
             "conservation_ok": perp["conservation_ok"],
         },
         "derivative": {
@@ -392,6 +430,8 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             "cap_hits": derivative["cap_hits"],
             "wipeouts": derivative["wipeouts"],
             "premiums_cents": derivative["premiums_cents"],
+            "final_btc_cents": derivative["final_btc_cents"],
+            "final_asset_cents": derivative["final_asset_cents"],
             "conservation_ok": derivative["conservation_ok"],
         },
         "totals": {
