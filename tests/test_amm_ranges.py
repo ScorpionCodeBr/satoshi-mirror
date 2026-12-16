@@ -9,7 +9,7 @@ from fractions import Fraction
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
 
 from amm import AmmError, quote_router  # noqa: E402
-from amm_ranges import RangePool  # noqa: E402
+from amm_ranges import FEE_TIERS, RangePool  # noqa: E402
 
 # Oracle sqrt price 2 -> price 4 qBTC-minor per mASSET-minor.
 SQRT = Fraction(2)
@@ -213,6 +213,74 @@ class TestGuardBreakerRouter(unittest.TestCase):
         pool.update_oracle(Fraction(23, 10))  # trips breaker
         routed = quote_router(pool, "m_to_q", 10_000)
         self.assertEqual(routed.path, "redeem")
+
+
+class TestFeeTiersAndTickGrid(unittest.TestCase):
+    def test_default_tier_is_documented_5bps(self):
+        pool = make_pool()
+        self.assertEqual(pool.fee_tier_bps, 5)
+        self.assertEqual(pool.tick_spacing, 10)
+        self.assertEqual(pool.grid_step, Fraction(1, 1000))
+        pool.add_position("lp", *NARROW, LIQ)
+        quote = pool.swap("q_to_m", 10_000, max_deviation_bps=1_000)
+        self.assertEqual((quote.fee, quote.fee_tier_bps), (5, 5))
+
+    def test_unknown_tier_refused(self):
+        for bad in (0, 7, -5, True, "5"):
+            with self.assertRaises(AmmError):
+                RangePool("mSPY", SQRT, fee_tier_bps=bad)
+
+    def test_dearer_tier_charges_more_and_splits_same(self):
+        pool = RangePool("mSPY", SQRT, fee_tier_bps=30)
+        pid, _, _ = pool.add_position("lp", Fraction(1), Fraction(4), LIQ)
+        quote = pool.swap("q_to_m", 10_000)
+        self.assertEqual(quote.fee, 30)
+        self.assertEqual(quote.insurance_fee, 6)  # still 20%
+        self.assertEqual(pool.positions[pid].fees_owed_q, 24)
+        assert_reserves_cover(self, pool)
+
+    def test_cheap_tier_fee_rounds_up_never_free(self):
+        pool = RangePool("mSPY", SQRT, fee_tier_bps=1)
+        pool.add_position("lp", *WIDE, LIQ)
+        quote = pool.swap("q_to_m", 100)  # 1 bp of 100 = 0.01 -> 1
+        self.assertEqual(quote.fee, 1)
+
+    def test_off_grid_bound_refused_state_unchanged(self):
+        pool = RangePool("mSPY", SQRT, fee_tier_bps=30)  # step 0.005
+        with self.assertRaises(AmmError):
+            pool.add_position("lp", Fraction(1901, 1000), NARROW[1], LIQ)
+        self.assertEqual(pool.positions, {})
+        self.assertEqual((pool.reserve_m, pool.reserve_q), (0, 0))
+
+    def test_snap_widens_to_grid(self):
+        pool = RangePool("mSPY", SQRT, fee_tier_bps=30)
+        lo = pool.snap_down(Fraction(1903, 1000))
+        hi = pool.snap_up(Fraction(2097, 1000))
+        self.assertEqual((lo, hi), NARROW)  # widened, never narrowed
+        self.assertTrue(pool.on_grid(lo) and pool.on_grid(hi))
+        pool.add_position("lp", lo, hi, LIQ)  # snapped range accepted
+        # On-grid values snap to themselves.
+        self.assertEqual(pool.snap_down(lo), lo)
+        self.assertEqual(pool.snap_up(hi), hi)
+
+    def test_coarser_tier_rejects_finer_range(self):
+        # The same bounds are legal at 5 bps, illegal at 100 bps:
+        # dearer pools cannot be sliced into dust ranges.
+        fine = RangePool("mSPY", SQRT, fee_tier_bps=5)
+        fine.add_position("lp", Fraction(199, 100), Fraction(201, 100), LIQ)
+        coarse = RangePool("mSPY", SQRT, fee_tier_bps=100)
+        with self.assertRaises(AmmError):
+            coarse.add_position(
+                "lp", Fraction(199, 100), Fraction(201, 100), LIQ)
+        self.assertEqual(FEE_TIERS, {1: 1, 5: 10, 30: 50, 100: 200})
+
+    def test_router_sees_tier_fee(self):
+        # A 100 bps pool loses to the 10 bps mint/redeem backstop
+        # on fee alone -- tier choice is measurable, not cosmetic.
+        pool = RangePool("mSPY", SQRT, fee_tier_bps=100)
+        pool.add_position("wide", *WIDE, 10 * LIQ)
+        routed = quote_router(pool, "q_to_m", 10_000)
+        self.assertEqual(routed.path, "mint")
 
 
 if __name__ == "__main__":

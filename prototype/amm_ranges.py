@@ -34,7 +34,28 @@ boundary for free (the v3 gap behaviour, kept honest rather
 than papered over), and running out of boundaries refuses
 the whole swap with state unchanged.
 
-Rules carried over unchanged from ``amm.py``: 0.05% swap fee
+Fee tiers and tick grid (the v3 pairing, emulated): a pool is
+created at one fee tier -- 1, 5 (the documented 0.05%
+default), 30 or 100 bps -- and the tier fixes the tick
+spacing (1/10/50/200 grid units, coarser for dearer tiers
+-- 50 where v3 uses 60, so the linear grid divides a unit
+sqrt price exactly instead of stranding integer bounds
+off-grid,
+so a high-fee pool cannot be sliced into dust ranges).
+Position bounds must sit on the grid: exact multiples of
+``spacing / 10000`` in sqrt price. That grid is linear in
+sqrt price, not v3's logarithmic ``1.0001**tick`` -- the
+log grid's sqrt bounds are irrational and this module keeps
+every amount an exact Fraction; the linear grid preserves
+the property that matters here (bounds are discrete,
+tier-coarsened, and snappable) and the difference is a
+recorded emulation limit, not a hidden one. ``snap_down`` /
+``snap_up`` map a desired bound to the nearest grid point
+so an LP widens, never narrows, by rounding. The tier is a
+pool-creation parameter for comparison; which tier any
+asset launches at is not decided here.
+
+Rules carried over unchanged from ``amm.py``: swap fee
 rounded up, split 80% to (active) LPs / 20% to the insurance
 accumulator; the 1% depeg guard refuses trades that push
 the price further from the oracle while always allowing
@@ -50,9 +71,11 @@ so rounding favours the pool; fee claims accumulate as exact
 Fractions and collect floored, the sub-unit remainder
 staying owed.
 
-Honest limits -- emulation, not deployment: one pool, no
-tick spacing/rounding grid (bounds are arbitrary rationals),
-no fee tiers, no rollup/token contracts/MEV model, no
+Honest limits -- emulation, not deployment: one pool, the
+tick grid is linear in sqrt price (not v3's log grid; see
+above), fee tiers are per-pool creation parameters with no
+multi-pool routing across tiers, no
+rollup/token contracts/MEV model, no
 timestamps (TWAP and breaker windows are caller inputs),
 insurance collection has no authorisation model, positions
 are not transferable/NFTs, throwaway amounts only.
@@ -75,6 +98,11 @@ from amm import (
 )
 
 _SYMBOL = re.compile(r"^m[A-Z0-9]{2,12}$")
+
+# Fee tier (bps) -> tick spacing in grid units, the v3
+# pairing: dearer tiers get coarser grids.
+FEE_TIERS = {1: 1, 5: 10, 30: 50, 100: 200}
+GRID_UNIT = Fraction(1, 10_000)  # sqrt-price grid quantum
 
 
 def _require_sqrt(value, label):
@@ -125,6 +153,7 @@ class RangeQuote:
     price_after: Fraction
     deviation_after_bps: Fraction
     boundaries_crossed: int
+    fee_tier_bps: int = SWAP_FEE_BPS
     # Internal execution plan: (sqrt_after, net_consumed,
     # active position ids) per step, for fee attribution.
     _steps: tuple = field(default=(), repr=False, compare=False)
@@ -135,10 +164,17 @@ class RangeQuote:
 class RangePool:
     """One mASSET/qBTC pool of per-LP range positions."""
 
-    def __init__(self, symbol, oracle_sqrt_price):
+    def __init__(self, symbol, oracle_sqrt_price,
+                 fee_tier_bps=SWAP_FEE_BPS):
         if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
             raise AmmError(f"bad asset symbol {symbol!r}")
+        if isinstance(fee_tier_bps, bool) \
+                or fee_tier_bps not in FEE_TIERS:
+            raise AmmError(
+                f"fee tier must be one of {sorted(FEE_TIERS)} bps, "
+                f"got {fee_tier_bps!r}")
         self.symbol = symbol
+        self.fee_tier_bps = fee_tier_bps
         self._oracle_sqrt = _require_sqrt(
             oracle_sqrt_price, "oracle sqrt price")
         self._sqrt_price = self._oracle_sqrt
@@ -166,6 +202,30 @@ class RangePool:
 
     def deviation_bps(self):
         return _deviation_bps(self.spot_price(), self.oracle_price)
+
+    @property
+    def tick_spacing(self):
+        return FEE_TIERS[self.fee_tier_bps]
+
+    @property
+    def grid_step(self):
+        """Smallest allowed distance between sqrt bounds."""
+        return self.tick_spacing * GRID_UNIT
+
+    def on_grid(self, sqrt_value):
+        value = _require_sqrt(sqrt_value, "sqrt bound")
+        return (value / self.grid_step).denominator == 1
+
+    def snap_down(self, sqrt_value):
+        """Largest grid point <= value (widen a lower bound)."""
+        value = _require_sqrt(sqrt_value, "sqrt bound")
+        units = value / self.grid_step
+        return (units.numerator // units.denominator) * self.grid_step
+
+    def snap_up(self, sqrt_value):
+        """Smallest grid point >= value (widen an upper bound)."""
+        value = _require_sqrt(sqrt_value, "sqrt bound")
+        return _ceil(value / self.grid_step) * self.grid_step
 
     def active_liquidity(self, sqrt_price=None):
         s = self._sqrt_price if sqrt_price is None else sqrt_price
@@ -201,6 +261,13 @@ class RangePool:
         hi = _require_sqrt(sqrt_upper, "sqrt_upper")
         if lo >= hi:
             raise AmmError("sqrt_lower must be below sqrt_upper")
+        for label, bound in (("sqrt_lower", lo), ("sqrt_upper", hi)):
+            if not self.on_grid(bound):
+                raise AmmError(
+                    f"{label} {bound} is off the "
+                    f"{self.fee_tier_bps} bps tier grid "
+                    f"(step {self.grid_step}); snap_down/snap_up "
+                    "widen to the nearest grid point")
         _require_int(liquidity, "liquidity")
         position = Position(self._next_id, owner, lo, hi, liquidity)
         exact_m, exact_q = position.amounts_at(self._sqrt_price)
@@ -288,7 +355,7 @@ class RangePool:
         _require_int(amount_in, "amount_in")
         if not self.positions:
             raise AmmError("empty pool cannot quote")
-        fee = -(-amount_in * SWAP_FEE_BPS // BPS)  # ceil: never free
+        fee = -(-amount_in * self.fee_tier_bps // BPS)  # ceil
         insurance_fee = fee * INSURANCE_SHARE_BPS // BPS
         lp_fee = fee - insurance_fee
         net_in = Fraction(amount_in - fee)
@@ -367,6 +434,7 @@ class RangePool:
             deviation_after_bps=_deviation_bps(
                 price_after, self.oracle_price),
             boundaries_crossed=crossed,
+            fee_tier_bps=self.fee_tier_bps,
             _steps=tuple(steps), _sqrt_after=s)
 
     def swap(self, direction, amount_in, min_out=1,

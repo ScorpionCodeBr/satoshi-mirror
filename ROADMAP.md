@@ -3524,6 +3524,30 @@
   15 new Python tests. Next attackable: fee tiers / tick grid
   for the AMM ranges, or the Phase 2 success-criterion
   measurement over a longer emulated run.
+- Emulated AMM fee tiers / tick grid DONE 2026-12-16 (Mirror
+  loop): `RangePool` in `prototype/amm_ranges.py` is now
+  created at one fee tier -- 1, 5 (the documented 0.05%
+  default, unchanged), 30 or 100 bps -- and the tier fixes
+  the tick spacing (1/10/50/200 grid units of 1/10000 in
+  sqrt price; 50 where Uniswap v3 uses 60, so the linear
+  grid divides a unit sqrt price exactly). Position bounds
+  must sit on the tier grid -- a dearer pool cannot be
+  sliced into dust ranges, and bounds legal at 5 bps are
+  refused at 100 bps with state unchanged -- and
+  `snap_down`/`snap_up` widen a desired bound to the
+  nearest grid point, never narrowing the LP's range. The
+  80/20 LP/insurance split, depeg guard, breaker and
+  router behaviour are tier-invariant, and the tier is
+  measurable end-to-end: a 100 bps pool loses routing to
+  the 10 bps mint/redeem backstop on fee alone. Honest
+  limits: the grid is linear in sqrt price, not v3's
+  logarithmic `1.0001**tick` (its sqrt bounds are
+  irrational; this module keeps exact Fractions), no
+  multi-pool routing across tiers, and which tier any
+  asset launches at is a launch parameter not decided
+  here. 8 new Python tests. Next attackable: the Phase 2
+  success-criterion measurement over a longer emulated
+  run, or multi-tier routing comparison.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
