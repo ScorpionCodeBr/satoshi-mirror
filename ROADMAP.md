@@ -4091,6 +4091,46 @@
   open design question, launch gates unchanged. No new
   Python test (953 total; propagation and criterion
   pins updated).
+- Scheduled equity-crash propagation on the shared path
+  DONE 2026-12-16 (Mirror loop): the named honest limit
+  from the amplification round is closed -- a scheduled
+  equity-factor shock now propagates through the equity
+  loadings, symmetric to the BTC/crypto shock: an equity
+  crash of -1000 bps (-10%, at the crash threshold) at
+  hour 1300 and a +600 bps recovery at hour 1350 (assumed
+  stress magnitudes, not market data; hours overlap
+  neither the BTC schedule nor the asset jumps).
+  Propagation is additive on top of each series' ordinary
+  composed move for every series, BTC included, with the
+  same crash amplification (effective equity beta x2,
+  capped at |beta| 1.00) and calm beta on recovery: mSPY
+  (0.60, capped at 1.00) and mQQQ (0.90, capped) each take
+  -1000 bps in the crash, mMXRF11 (0.15 -> 0.30) -300,
+  BTC (0.25 -> 0.50) -500; the recovery passes +360 bps
+  to mSPY, +150 to BTC, +90 to mMXRF11. A zero equity
+  loading stays immune, asset jumps still land exactly
+  and take no propagation, BTC scheduled hours are
+  unchanged, and the equity crash opens the same
+  post-crash volatility cluster (x2 for 24h, x3/2 for the
+  next 24h; the recovery opens none). Draws are still
+  consumed schedule-independently. Default composed
+  criterion run still passes, counts moved with the
+  path: spot 15,117 swaps (3 refused, 3 halts, 7
+  liquidations, worst deviation about 10.03 bps, no
+  draw), perps 1,883 funding settlements (2 clamped, 19
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 154 settled / 7 open; 26 liquidations in
+  total (was 24 before the equity shock -- the equity
+  crash bites the perp book harder than the spot book, a
+  path effect, not a safety proof), final BTC
+  US$ 72,110 in every book, all conservation exact.
+  Honest limits: ordinary-hour factor loadings are still
+  not amplified outside scheduled shocks; the equity
+  schedule is one assumed stress step, not market data
+  or an estimated regime-switching fit; spot/perp
+  sub-fund sharing remains an open design question,
+  launch gates unchanged. 2 new Python tests (955
+  total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

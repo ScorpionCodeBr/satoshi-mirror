@@ -780,22 +780,24 @@ assets mostly on equity with small crypto loadings), plus
 idiosyncratic noise -- a two-factor simplification, not
 estimated from market data, with scheduled BTC moves
 landing exactly on BTC and propagating to every asset
-through its small crypto loading (a crash doubles the
-effective beta, capped at 1.00 -- the assumed
-crash-correlation step; recoveries use the calm beta)
-and opening
-a two-step post-crash volatility cluster (ordinary moves
-x2 for 24h, x3/2 for the next 24h; an assumed regime,
-not an estimated GARCH fit) while asset jumps land
-exactly and do not propagate -- and spot/perp
+through its small crypto loading and a scheduled equity
+crash (-10% at hour 1300, +6% recovery at 1350; assumed
+stress) propagating through the equity loadings to every
+series, BTC included (a crash doubles the effective
+beta, capped at 1.00 -- the assumed crash-correlation
+step; recoveries use the calm beta) and each crash
+opening a two-step post-crash volatility cluster
+(ordinary moves x2 for 24h, x3/2 for the next 24h; an
+assumed regime, not an estimated GARCH fit) while asset
+jumps land exactly and do not propagate -- and spot/perp
 insurance sub-funds are separate emulations -- whether
 they share
 sub-funds in production is an open design question, not
 decided here. The default composed run passes with no draw
-in any book (24 liquidations across spot and perps on the
-two-factor shared path with crash-amplified propagation
-and post-crash volatility clustering); launch gates are
-unchanged.
+in any book (26 liquidations across spot and perps on the
+two-factor shared path with crash-amplified BTC/equity
+shock propagation and post-crash volatility clustering);
+launch gates are unchanged.
 
 ## 9. Fees and the cost proof
 

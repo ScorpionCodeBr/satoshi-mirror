@@ -77,11 +77,31 @@ Conventions, stated plainly:
   crash beta 0.06) -120 bps, while the +12% recovery
   propagates back up at the calm beta (+240 bps to mQQQ):
   the regime is asymmetric, as crash correlation is --
-  while BTC
-  itself still lands exactly on the scheduled move. A
-  scheduled asset jump is asset-specific and does not
-  propagate. Volatility clusters after a scheduled crash
-  (BTC move <= -10%): ordinary composed moves -- factor
+  while BTC itself still lands exactly on the scheduled
+  move. Symmetrically, a scheduled equity-factor shock --
+  an equity crash of -1000 bps (-10%, at the crash
+  threshold) at hour 1300 and a +600 bps recovery at hour
+  1350, assumed stress magnitudes, not market data --
+  propagates to every series, BTC included, as an additive
+  ``round_half_away(equity_beta * scheduled_bps)`` on top
+  of its ordinary composed move, with the same crash
+  amplification on the equity loading: mSPY (calm equity
+  beta 0.60, crash beta capped at 1.00) and mQQQ (0.90,
+  capped at 1.00) each take an extra -1000 bps in the
+  equity crash, mMXRF11 (0.15 -> 0.30) -300 bps and BTC
+  (0.25 -> 0.50) -500 bps, while the +600 bps recovery
+  propagates at the calm beta (+360 bps to mSPY, +150 to
+  BTC, +90 to mMXRF11). An equity crash is the core risk
+  for the mSPY/mAAPL book and was previously present only
+  as small hourly factor draws; the equity schedule's
+  hours overlap neither the BTC schedule nor the asset
+  jumps, and at an equity-shock hour no series has an
+  exact scheduled move of its own, so every series takes
+  its ordinary composed move plus the propagation. A
+  scheduled asset jump is asset-specific, lands exactly,
+  and does not propagate (and takes no propagation).
+  Volatility clusters after a scheduled crash (a BTC or
+  equity move <= -10%): ordinary composed moves -- factor
   plus idiosyncratic, every series -- are scaled x2 for
   the next 24 hours and x3/2 for the 24 after that
   (round half away from zero, exact Fractions), the
@@ -122,14 +142,17 @@ every market, betas are constant and assumed rather than
 estimated, factor and idiosyncratic draws are uniform and
 independent across hours apart from the stated
 post-crash volatility cluster (x2 for 24h, x3/2 for the
-next 24h after a scheduled BTC crash of 10% or more --
-a two-step assumed regime, not an estimated GARCH fit),
-and the crash correlation regime is one assumed step --
-a scheduled crash doubles the crypto loading it
-propagates through (capped at |beta| 1.00) while
-recoveries use the calm beta, with no estimated
-regime-switching fit and no amplification of the equity
-loading or of ordinary-hour factor loadings);
+next 24h after a scheduled BTC or equity crash of 10%
+or more -- a two-step assumed regime, not an estimated
+GARCH fit), the crash correlation regime is one assumed
+step -- a scheduled crash doubles the loading it
+propagates through (crypto for a BTC shock, equity for
+an equity shock, capped at |beta| 1.00) while recoveries
+use the calm beta, with no estimated regime-switching
+fit and no amplification of ordinary-hour factor
+loadings outside scheduled shocks, and the equity
+schedule itself (-1000 bps at hour 1300, +600 at 1350)
+is one assumed stress step, not market data);
 the funding mark premium in the perp book and the spot
 book's uncorroborated-print halts are feed/book events, not
 prices, and stay in their drivers. Exact int/Fraction
@@ -178,13 +201,19 @@ _MAX_BETA_HUNDREDTHS = 300              # |beta| <= 3.00
 _MAX_DRAW_BPS = 1_000                   # factor/idiosyncratic bound cap
 BTC_MOVES = {1000: -2_000, 1100: 1_200,
              1700: -2_500, 1800: 1_500}
+# Scheduled equity-factor shocks, assumed stress magnitudes
+# (not market data): a -10% equity crash at the crash
+# threshold, then a +6% recovery. Hours overlap neither
+# BTC_MOVES nor ASSET_JUMPS.
+EQUITY_MOVES = {1300: -1_000, 1350: 600}
 ASSET_JUMPS = {10: ("mSPY", 320), 720: ("mPETR4", -280),
                1440: ("mQQQ", 350), 2000: ("mMXRF11", -300)}
 _BTC_GRID_CENTS = 1_000                 # US$ 10 quantisation grid
-CRASH_CLUSTER_THRESHOLD_BPS = -1_000    # scheduled BTC move at or
-                                        # below this opens a vol cluster
+CRASH_CLUSTER_THRESHOLD_BPS = -1_000    # scheduled BTC/equity move
+                                        # at or below this opens a
+                                        # vol cluster / amplifies
 CRASH_CLUSTER_WINDOW_HOURS = 24         # hours at each cluster step
-CRASH_BETA_AMPLIFICATION = 2            # crypto beta multiplier when a
+CRASH_BETA_AMPLIFICATION = 2            # beta multiplier when a
                                         # scheduled crash propagates
 CRASH_BETA_CAP_HUNDREDTHS = 100         # amplified |beta| cap (1.00)
 
@@ -248,23 +277,33 @@ def _decomposed_bps(crypto_beta_hundredths,
         + idiosyncratic_bps)
 
 
-def _propagated_bps(crypto_beta_hundredths, scheduled_bps):
-    """Additive move a scheduled BTC shock passes to an asset.
+def _propagated_bps(beta_hundredths, scheduled_bps):
+    """Additive move a scheduled factor shock passes on.
 
-    ``round_half_away(crypto_beta * scheduled_bps)`` in exact
+    ``round_half_away(beta * scheduled_bps)`` in exact
     integer bps, betas in integer hundredths -- the same
-    stated rounding as the decomposition. A scheduled crash
-    (move <= -10%, the cluster threshold) amplifies the
-    loading first: correlations spike in a crash, so the
-    effective crypto beta doubles, capped at |beta| 1.00 --
-    a -20% BTC crash passes -800 bps to a 0.20-beta asset
-    and -120 bps to a 0.03-beta one, not the -400/-60 the
-    calm beta would give. Recoveries and smaller scheduled
-    moves propagate at the calm beta (the +12% recovery
-    passes +240 bps to the 0.20-beta asset): the regime is
-    asymmetric, as crash correlation is.
+    stated rounding as the decomposition. The caller picks
+    the loading for the shocked factor: the crypto beta for
+    a scheduled BTC shock (passed to every asset; BTC itself
+    lands exactly on its scheduled move), the equity beta
+    for a scheduled equity shock (passed to every series,
+    BTC included). A scheduled crash (move <= -10%, the
+    cluster threshold) amplifies the loading first:
+    correlations spike in a crash, so the effective beta
+    doubles, capped at |beta| 1.00 -- a -20% BTC crash
+    passes -800 bps to a 0.20-crypto-beta asset and -120
+    bps to a 0.03-beta one, not the -400/-60 the calm beta
+    would give, and the -10% equity crash passes -1000 bps
+    to a 0.60- or 0.90-equity-beta asset (both capped at
+    1.00), -300 bps to a 0.15-beta one and -500 bps to BTC
+    (0.25 -> 0.50). Recoveries and smaller scheduled moves
+    propagate at the calm beta (the +12% BTC recovery
+    passes +240 bps to the 0.20-beta asset; the +600 bps
+    equity recovery passes +360 bps to mSPY and +150 to
+    BTC): the regime is asymmetric, as crash correlation
+    is.
     """
-    beta = crypto_beta_hundredths
+    beta = beta_hundredths
     if scheduled_bps <= CRASH_CLUSTER_THRESHOLD_BPS:
         beta = max(-CRASH_BETA_CAP_HUNDREDTHS,
                    min(CRASH_BETA_CAP_HUNDREDTHS,
@@ -275,16 +314,17 @@ def _propagated_bps(crypto_beta_hundredths, scheduled_bps):
 def _vol_multiplier(hour):
     """Post-crash volatility-cluster scale for ``hour``.
 
-    A scheduled BTC crash (move <= -10%) opens a cluster:
-    ordinary composed moves scale x2 for the next
-    ``CRASH_CLUSTER_WINDOW_HOURS`` hours and x3/2 for the
-    window after that; overlapping clusters take the
-    largest scale, never compounding. The crash hour
-    itself and any rally schedule no cluster. Exact
-    Fraction, so scaling rounds once, half away from zero.
+    A scheduled crash in either factor (a BTC or equity
+    move <= -10%) opens a cluster: ordinary composed moves
+    scale x2 for the next ``CRASH_CLUSTER_WINDOW_HOURS``
+    hours and x3/2 for the window after that; overlapping
+    clusters take the largest scale, never compounding.
+    The crash hour itself and any rally schedule no
+    cluster. Exact Fraction, so scaling rounds once, half
+    away from zero.
     """
     scale = Fraction(1)
-    for crash_hour, bps in BTC_MOVES.items():
+    for crash_hour, bps in {**BTC_MOVES, **EQUITY_MOVES}.items():
         if bps > CRASH_CLUSTER_THRESHOLD_BPS:
             continue
         age = hour - crash_hour
@@ -715,11 +755,18 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
     what each factor adds. Scheduled stress replaces the
     affected series' composed move for that hour exactly
     (same hours and magnitudes as before the factor model),
-    and a scheduled BTC move additionally propagates to
-    every asset as ``round_half_away(crypto_beta *
-    scheduled_bps)`` added to its ordinary composed move
-    (crash moves amplify the beta x2, capped at 1.00);
-    stress outside the window simply does not land. Draws
+    a scheduled BTC move additionally propagates to every
+    asset as ``round_half_away(crypto_beta *
+    scheduled_bps)`` added to its ordinary composed move,
+    and a scheduled equity move (``EQUITY_MOVES``: -1000
+    bps at hour 1300, +600 at 1350, assumed stress)
+    propagates to every series, BTC included, as
+    ``round_half_away(equity_beta * scheduled_bps)`` added
+    to its ordinary composed move -- crash moves amplify
+    the beta x2, capped at 1.00, recoveries use the calm
+    beta, and a crash in either factor opens the
+    post-crash volatility cluster; stress outside the
+    window simply does not land. Draws
     are consumed every hour whether or not a scheduled
     move lands, in crypto factor, equity factor, BTC, then
     symbol order, so the stream is schedule-independent and
@@ -768,15 +815,26 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
                                    idiosyncratic[name])
             return _round_half_away(move * vol_scale)
 
-        btc_bps = BTC_MOVES.get(hour)
-        if btc_bps is None:
+        scheduled_btc = BTC_MOVES.get(hour)
+        scheduled_equity = EQUITY_MOVES.get(hour)
+        if scheduled_btc is not None:
+            # BTC lands exactly on its scheduled move; the
+            # equity schedule never shares its hour, and an
+            # exact move takes no propagation in any case.
+            btc_bps = scheduled_btc
+        else:
             btc_bps = composed("BTC")
+            if scheduled_equity is not None:
+                btc_bps += _propagated_bps(
+                    loadings_of["BTC"][1], scheduled_equity)
         btc.append(_quantised_btc(_moved(btc[-1], btc_bps))
                    if btc_bps else btc[-1])
         jump = ASSET_JUMPS.get(hour)
-        scheduled_btc = BTC_MOVES.get(hour)
         for symbol in symbols:
             if jump is not None and symbol == jump[0]:
+                # A jump lands exactly and takes no
+                # propagation, even if a factor shock ever
+                # shared its hour.
                 bps = jump[1]
                 jumps.append((hour, symbol, bps))
             else:
@@ -784,6 +842,9 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
                 if scheduled_btc is not None:
                     bps += _propagated_bps(
                         loadings_of[symbol][0], scheduled_btc)
+                if scheduled_equity is not None:
+                    bps += _propagated_bps(
+                        loadings_of[symbol][1], scheduled_equity)
             assets[symbol].append(
                 _moved(assets[symbol][-1], bps) if bps
                 else assets[symbol][-1])

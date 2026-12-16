@@ -64,14 +64,16 @@ Honest framing -- what this composition is not:
   simplification with constant assumed loadings (not
   estimated from market data); scheduled BTC moves land
   exactly on BTC and propagate to every asset through its
-  small crypto loading -- a scheduled crash doubles the
-  effective beta (capped at 1.00, the assumed
-  crash-correlation step) while recoveries use the calm
-  beta -- and each crash opens a two-step post-crash
-  volatility cluster (ordinary moves x2 for 24h, x3/2 for
-  the next 24h), while
-  scheduled asset jumps land exactly and do not
-  propagate. The spot AMM oracle follows the path's
+  small crypto loading, and a scheduled equity crash
+  (-1000 bps at hour 1300, +600 bps recovery at 1350;
+  assumed stress, not market data) propagates through
+  the equity loadings to every series, BTC included --
+  a scheduled crash doubles the effective beta (capped
+  at 1.00, the assumed crash-correlation step) while
+  recoveries use the calm beta -- and each crash opens a
+  two-step post-crash volatility cluster (ordinary moves
+  x2 for 24h, x3/2 for the next 24h), while scheduled
+  asset jumps land exactly and do not propagate. The spot AMM oracle follows the path's
   asset/BTC ratio normalised to each pool's seeded ratio
   (constant unit scale per symbol), and the perp funding
   mark premium and

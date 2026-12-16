@@ -17,7 +17,8 @@ from phase2_run import Phase2Error, run_emulated_phase2  # noqa: E402
 from price_path import (  # noqa: E402
     ASSET_JUMPS, ASSET_LOADINGS_HUNDREDTHS, ASSET_START_CENTS,
     BTC_LOADINGS_HUNDREDTHS, BTC_MOVES, BTC_START_CENTS,
-    CRYPTO_FACTOR_BPS, EQUITY_FACTOR_BPS, IDIOSYNCRATIC_BPS,
+    CRYPTO_FACTOR_BPS, EQUITY_FACTOR_BPS, EQUITY_MOVES,
+    IDIOSYNCRATIC_BPS,
     SYMBOLS, PricePath, PricePathError, _decomposed_bps,
     _propagated_bps, _vol_multiplier,
     check_price_path, generate_price_path)
@@ -162,7 +163,7 @@ class TestFactorModel(unittest.TestCase):
         # ordering: equity-equity correlation must materially
         # exceed BTC-equity correlation, which the single
         # factor had backwards.
-        skip = set(BTC_MOVES) | set(ASSET_JUMPS)
+        skip = set(BTC_MOVES) | set(EQUITY_MOVES) | set(ASSET_JUMPS)
         factored = generate_price_path(2160, SEED)
         baseline = generate_price_path(
             2160, SEED, crypto_factor_bps=0, equity_factor_bps=0)
@@ -199,7 +200,7 @@ class TestFactorModel(unittest.TestCase):
             Fraction(11, 20))
 
     def _mean_abs_return(self, path, symbol):
-        skip = set(BTC_MOVES) | set(ASSET_JUMPS)
+        skip = set(BTC_MOVES) | set(EQUITY_MOVES) | set(ASSET_JUMPS)
         if symbol == "BTC":
             returns = hourly_returns(path.btc_cents, skip)
         else:
@@ -222,7 +223,7 @@ class TestFactorModel(unittest.TestCase):
                            5 * self._mean_abs_return(path, "mSPY"))
         self.assertGreater(self._mean_abs_return(path, "mSPY"), 0)
         self.assertEqual(self._mean_abs_return(path, "mMXRF11"), 0)
-        skip = set(BTC_MOVES) | set(ASSET_JUMPS)
+        skip = set(BTC_MOVES) | set(EQUITY_MOVES) | set(ASSET_JUMPS)
         btc = hourly_returns(path.btc_cents, skip)
         spy = hourly_returns(
             path.asset_cents[path.symbols.index("mSPY")], skip)
@@ -241,7 +242,7 @@ class TestFactorModel(unittest.TestCase):
         self.assertGreater(self._mean_abs_return(path, "mQQQ"),
                            self._mean_abs_return(path, "mSPY"))
         self.assertGreater(self._mean_abs_return(path, "BTC"), 0)
-        skip = set(BTC_MOVES) | set(ASSET_JUMPS)
+        skip = set(BTC_MOVES) | set(EQUITY_MOVES) | set(ASSET_JUMPS)
         qqq = hourly_returns(
             path.asset_cents[path.symbols.index("mQQQ")], skip)
         spy = hourly_returns(
@@ -364,15 +365,76 @@ class TestFactorModel(unittest.TestCase):
             if symbol != "mSPY":
                 self.assertEqual(ratio(symbol, 10), 1, symbol)
 
+    def test_scheduled_equity_shock_propagates_through_equity_beta(self):
+        # The equity schedule overlaps neither the BTC
+        # schedule nor the asset jumps, so no series has an
+        # exact scheduled move of its own at an equity hour.
+        self.assertEqual(EQUITY_MOVES, {1300: -1_000, 1350: 600})
+        self.assertFalse(set(EQUITY_MOVES) & set(BTC_MOVES))
+        self.assertFalse(set(EQUITY_MOVES) & set(ASSET_JUMPS))
+        # Exact propagation arithmetic through the equity
+        # loading, halves away from zero. The -1000 bps
+        # crash is at the amplification threshold: effective
+        # equity beta doubles, capped at |beta| 1.00, so
+        # mSPY (0.60) and mQQQ (0.90) both cap at 1.00.
+        self.assertEqual(_propagated_bps(60, -1_000), -1_000)
+        self.assertEqual(_propagated_bps(90, -1_000), -1_000)
+        self.assertEqual(_propagated_bps(15, -1_000), -300)
+        self.assertEqual(_propagated_bps(25, -1_000), -500)
+        self.assertEqual(_propagated_bps(-80, -1_000), 1_000)
+        self.assertEqual(_propagated_bps(0, -1_000), 0)
+        # The +600 bps recovery propagates at the calm beta,
+        # and a sub-crash move is not amplified.
+        self.assertEqual(_propagated_bps(60, 600), 360)
+        self.assertEqual(_propagated_bps(25, 600), 150)
+        self.assertEqual(_propagated_bps(15, 600), 90)
+        self.assertEqual(_propagated_bps(60, -999), -599)
+        # With factors and noise off, the only move at an
+        # equity-shock hour is the propagated shock, for
+        # every series including BTC: the crash takes mSPY
+        # and mQQQ down 10%, mMXRF11 3% and BTC 5%; the
+        # recovery lifts mSPY 3.6%, BTC 1.5%, mMXRF11 0.9%.
+        path = generate_price_path(2160, SEED,
+                                   crypto_factor_bps=0,
+                                   equity_factor_bps=0,
+                                   idiosyncratic_bps=0)
+        def ratio(symbol, hour):
+            if symbol == "BTC":
+                return Fraction(path.btc_at(hour + 1),
+                                path.btc_at(hour))
+            return Fraction(path.asset_at(symbol, hour + 1),
+                            path.asset_at(symbol, hour))
+        for symbol, expected in (("mSPY", Fraction(90, 100)),
+                                 ("mQQQ", Fraction(90, 100)),
+                                 ("mMXRF11", Fraction(97, 100)),
+                                 ("BTC", Fraction(95, 100))):
+            self.assertLess(abs(ratio(symbol, 1300) - expected),
+                            Fraction(1, 1000), symbol)
+        self.assertLess(ratio("mSPY", 1300), ratio("BTC", 1300))
+        self.assertLess(ratio("BTC", 1300), ratio("mMXRF11", 1300))
+        self.assertLess(ratio("mMXRF11", 1300), 1)
+        for symbol, expected in (("mSPY", Fraction(1036, 1000)),
+                                 ("BTC", Fraction(1015, 1000)),
+                                 ("mMXRF11", Fraction(1009, 1000))):
+            self.assertLess(abs(ratio(symbol, 1350) - expected),
+                            Fraction(1, 1000), symbol)
+
     def test_volatility_clusters_after_scheduled_crash(self):
         # Exact two-step regime: x2 for 24h after each
-        # scheduled crash (-20% at 1000, -25% at 1700), x3/2
-        # for the next 24h, x1 elsewhere -- the crash hour
-        # itself and the +12%/+15% recoveries open no cluster.
+        # scheduled crash (-20% BTC at 1000, -10% equity at
+        # 1300, -25% BTC at 1700), x3/2 for the next 24h,
+        # x1 elsewhere -- the crash hour itself and the
+        # +12%/+6%/+15% recoveries open no cluster (the
+        # equity recovery at 1350 lands after its crash's
+        # cluster has ended at 1348).
         for hour, expected in ((999, 1), (1000, 1), (1001, 2),
                                (1024, 2), (1025, Fraction(3, 2)),
                                (1048, Fraction(3, 2)), (1049, 1),
-                               (1100, 1), (1101, 1), (1701, 2),
+                               (1100, 1), (1101, 1), (1299, 1),
+                               (1300, 1), (1301, 2), (1324, 2),
+                               (1325, Fraction(3, 2)),
+                               (1348, Fraction(3, 2)), (1349, 1),
+                               (1350, 1), (1351, 1), (1701, 2),
                                (1725, Fraction(3, 2)), (1749, 1),
                                (1801, 1)):
             self.assertEqual(_vol_multiplier(hour),
@@ -418,6 +480,27 @@ class TestFactorModel(unittest.TestCase):
                          path.asset_at("mVALE3", 1000))
         self.assertLess(path.asset_at("mQQQ", 1001),
                         path.asset_at("mQQQ", 1000))
+
+    def test_zero_equity_loading_takes_no_equity_propagation(self):
+        # A stated zero equity loading is immune to the
+        # scheduled equity crash and recovery: with factors
+        # and noise off it does not move at either equity
+        # hour, while a loaded peer falls then recovers.
+        loadings = {"BTC": BTC_LOADINGS_HUNDREDTHS,
+                    **ASSET_LOADINGS_HUNDREDTHS,
+                    "mVALE3": (12, 0)}
+        path = generate_price_path(2160, SEED,
+                                   crypto_factor_bps=0,
+                                   equity_factor_bps=0,
+                                   idiosyncratic_bps=0,
+                                   loadings=loadings)
+        for hour in EQUITY_MOVES:
+            self.assertEqual(path.asset_at("mVALE3", hour + 1),
+                             path.asset_at("mVALE3", hour), hour)
+        self.assertLess(path.asset_at("mSPY", 1301),
+                        path.asset_at("mSPY", 1300))
+        self.assertGreater(path.asset_at("mSPY", 1351),
+                           path.asset_at("mSPY", 1350))
 
     def test_malformed_factor_params_refused(self):
         good = {"BTC": BTC_LOADINGS_HUNDREDTHS,

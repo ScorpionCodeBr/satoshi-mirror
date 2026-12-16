@@ -128,7 +128,12 @@ with no insurance draw or haircut in any book, every
 derivative contract accounted, and all conservation checks
 exact -- on one shared seeded hourly price path
 (`prototype/price_path.py`, sampled at day marks by the
-derivative book), with spot/perp sub-funds emulated
+derivative book) -- including scheduled BTC shocks
+propagating through the crypto loadings and a scheduled
+equity crash/recovery propagating through the equity
+loadings to every series, BTC included, with
+crash-amplified betas and post-crash volatility
+clustering -- with spot/perp sub-funds emulated
 separately (sharing them in production is an open design
 question).
 
