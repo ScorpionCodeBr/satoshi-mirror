@@ -38,8 +38,19 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   hash-chained transcript. Still emulation: synchronous
   in-process calls (silence is a returned None, not a network
   timeout), no parallel sessions, no authenticated transport,
-  exclusion is per-request. The operator set itself --
-  identities, bonds, rotation -- is not built.
+  exclusion is per-request. Operator rotation no longer needs
+  a new pinned key: `prototype/reshare.py` (2026-12-15)
+  emulates resharing -- a quorum of old operators deals its
+  Lagrange-weighted contributions to a new t'-of-n' set, each
+  dealer's constant-term commitment publicly pinned to
+  lambda_i * Y_i from the old commitments, a faulty or silent
+  dealer named, excluded and replaced by re-dealing with a
+  fresh quorum, the group key preserved exactly (resharing to
+  the same parameters is the proactive-refresh special case).
+  Still emulation: simulated subshare delivery, abstract
+  operator indices, old-share erasure is an operational duty.
+  The operator set itself -- identities, bonds, removal
+  votes, rotation schedule -- is not built.
 - **Rotation:** operators are reviewed annually; an operator that
   misses more than 5% of rounds in a quarter, or that signs a price
   more than 1% from the median twice in a quarter, is removed.

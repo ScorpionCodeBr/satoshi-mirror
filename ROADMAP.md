@@ -3198,6 +3198,30 @@
   reputation, removal are the owner's economic layer), a
   coordinator can delay but not forge or redirect. 14 new
   Python tests.
+- Emulated resharing / operator rotation DONE 2026-12-15
+  (Mirror loop): `prototype/reshare.py` moves the group secret
+  to a new t'-of-n' operator set without changing the group
+  key and without reconstructing the secret -- a quorum of old
+  signers deals its Lagrange-weighted contribution
+  lambda_i * share_i under a fresh polynomial, each dealer's
+  constant-term commitment publicly pinned to lambda_i * Y_i
+  from the old Feldman commitments (no proof of possession
+  needed; a substituted constant fails a check anyone can
+  run), subshares verified per recipient. A faulty/silent
+  dealer cannot be dropped mid-quorum (the constants would no
+  longer sum to the secret), so the coordinator names,
+  excludes and re-deals with a fresh quorum, succeeding
+  whenever at least t honest old signers remain and failing
+  closed otherwise. Same-parameter resharing is proactive
+  refresh: new shares are fresh and old-epoch shares do not
+  verify against the new commitments. End-to-end: ChillDKG
+  7-of-11 rotated to a fresh 7-of-11 set signs an mSPY
+  attestation the existing verifier accepts under the
+  original pinned key. Honest limits in the module: simulated
+  subshare delivery (no encryption/transport/deadlines),
+  abstract operator indices (identities/bonds/removal are the
+  owner's layer), old-share erasure operational, not
+  constant-time, throwaway keys. 12 new Python tests.
 - First AMM pools: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC. Public
   testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,
