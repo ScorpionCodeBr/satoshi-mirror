@@ -71,9 +71,13 @@ Honest framing -- what this composition is not:
   a scheduled crash doubles the effective beta (capped
   at 1.00, the assumed crash-correlation step) while
   recoveries use the calm beta -- and each crash opens a
-  two-step post-crash volatility cluster (ordinary moves
-  x2 for 24h, x3/2 for the next 24h), while scheduled
-  asset jumps land exactly and do not propagate. The spot AMM oracle follows the path's
+  two-step post-crash cluster (ordinary moves x2 for
+  24h, x3/2 for the next 24h -- volatility up -- and
+  ordinary-hour loadings amplified x3/2 then x5/4
+  inside it, capped at 1.00 -- correlation up; assumed
+  parameters, scheduled crash/recovery hours exempt),
+  while scheduled asset jumps land exactly and do not
+  propagate. The spot AMM oracle follows the path's
   asset/BTC ratio normalised to each pool's seeded ratio
   (constant unit scale per symbol), and the perp funding
   mark premium and

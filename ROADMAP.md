@@ -4131,6 +4131,56 @@
   sub-fund sharing remains an open design question,
   launch gates unchanged. 2 new Python tests (955
   total).
+- Post-crash cluster loading amplification on the shared
+  path DONE 2026-12-16 (Mirror loop): the named honest
+  limit from the equity-shock round is closed --
+  correlation now stays elevated through the post-crash
+  cluster, not only in the scheduled crash hour. On
+  ordinary hours inside the cluster (no scheduled BTC
+  or equity move that hour) both factor loadings of
+  every series amplify x3/2 for the first 24h and x5/4
+  for the next 24h (assumed parameters, not estimated;
+  the excess over the calm loading halves at the second
+  step, as the volatility excess does, and both sit
+  below the crash hour's x2 peak), effective |beta|
+  capped at 1.00: mSPY equity 0.60 -> 0.90 -> 0.75,
+  mQQQ 0.90 caps at 1.00 in both steps, mMXRF11
+  0.15 -> 0.225 -> 0.1875, BTC equity 0.25 -> 0.375 ->
+  0.3125 (crypto already at cap), zero loading immune.
+  The two cluster effects are distinct and both apply:
+  loading amplification raises the common-factor share
+  against idiosyncratic noise (correlation up, the
+  idiosyncratic draw itself unamplified), then the
+  existing volatility scale (x2, then x3/2) scales the
+  whole composed move (volatility up) -- factor
+  coefficient x3 then x15/8 against calm before cap and
+  rounding, idiosyncratic only x2 then x3/2. Precedence
+  is explicit: a scheduled crash or recovery hour takes
+  no cluster amplification even inside an earlier
+  cluster, so the crash hour keeps exactly its x2
+  propagation rule with nothing stacked on it,
+  recoveries and calm hours are unchanged, propagation
+  and asset jumps are never cluster-amplified (jumps
+  still land exactly), overlapping clusters take the
+  largest multiplier, and draws are still consumed
+  schedule-independently. Default composed criterion
+  run still passes, counts moved with the path: spot
+  15,117 swaps (3 refused, 3 halts, 8 liquidations,
+  worst deviation about 10.03 bps, no draw), perps
+  1,883 funding settlements (2 clamped, 19
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 154 settled / 7 open; 27 liquidations in
+  total (was 26 before cluster loading amplification --
+  one more spot liquidation on the more correlated
+  cluster path, a path effect, not a safety proof),
+  final BTC US$ 72,230 in every book, all conservation
+  exact. Honest limits: assumed two-step parameters,
+  not an estimated regime-switching/GARCH fit; both
+  factors amplify equally whichever factor crashed, and
+  the 1.00 cap binds the high equity loadings in both
+  steps, compressing their ordering; spot/perp sub-fund
+  sharing remains an open design question, launch gates
+  unchanged. 2 new Python tests (957 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

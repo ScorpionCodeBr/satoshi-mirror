@@ -19,7 +19,9 @@ from price_path import (  # noqa: E402
     BTC_LOADINGS_HUNDREDTHS, BTC_MOVES, BTC_START_CENTS,
     CRYPTO_FACTOR_BPS, EQUITY_FACTOR_BPS, EQUITY_MOVES,
     IDIOSYNCRATIC_BPS,
-    SYMBOLS, PricePath, PricePathError, _decomposed_bps,
+    SYMBOLS, PricePath, PricePathError,
+    _cluster_loading_multiplier, _decomposed_bps,
+    _effective_beta_hundredths, _ordinary_composed_bps,
     _propagated_bps, _vol_multiplier,
     check_price_path, generate_price_path)
 
@@ -213,9 +215,10 @@ class TestFactorModel(unittest.TestCase):
         # move is crypto beta x crypto factor, so BTC (1.00)
         # must move far more than mSPY (0.10), in the same
         # direction, and mMXRF11 (0.03) barely at all -- its
-        # composed move rounds to at most 1 bp, under one
-        # cent at its price, so it does not move outside its
-        # scheduled jump.
+        # composed move rounds to at most 1 bp calm and 2 bp
+        # inside a post-crash cluster (loading x3/2, vol
+        # x2), under one cent at its price either way, so it
+        # does not move outside scheduled stress.
         path = generate_price_path(2160, SEED,
                                    equity_factor_bps=0,
                                    idiosyncratic_bps=0)
@@ -461,6 +464,126 @@ class TestFactorModel(unittest.TestCase):
         self.assertLess(abs(Fraction(quiet.btc_at(1001),
                                      quiet.btc_at(1000))
                             - Fraction(80, 100)), Fraction(1, 1000))
+
+    def test_cluster_loading_amplification_schedule(self):
+        # Ordinary hours inside a post-crash cluster amplify
+        # both loadings x3/2 for 24h, then x5/4 for 24h --
+        # the same windows as the volatility cluster, the
+        # excess over calm halving at the second step --
+        # after each scheduled crash (BTC 1000/1700, equity
+        # 1300). Crash hours, recovery hours and calm hours
+        # amplify nothing.
+        for hour, expected in ((999, 1), (1000, 1),
+                               (1001, Fraction(3, 2)),
+                               (1024, Fraction(3, 2)),
+                               (1025, Fraction(5, 4)),
+                               (1048, Fraction(5, 4)), (1049, 1),
+                               (1100, 1), (1101, 1), (1299, 1),
+                               (1300, 1), (1301, Fraction(3, 2)),
+                               (1325, Fraction(5, 4)),
+                               (1348, Fraction(5, 4)), (1349, 1),
+                               (1350, 1), (1351, 1),
+                               (1701, Fraction(3, 2)),
+                               (1725, Fraction(5, 4)), (1749, 1),
+                               (1800, 1), (1801, 1)):
+            self.assertEqual(_cluster_loading_multiplier(hour),
+                             Fraction(expected), hour)
+        # Precedence: a scheduled crash/recovery hour takes
+        # no cluster amplification even inside an earlier
+        # crash's cluster, so nothing stacks on the crash
+        # hour's existing x2 propagation rule (pinned in
+        # the propagation tests) and recoveries stay calm.
+        for hour in (1001, 1025, 1301):
+            self.assertEqual(
+                _cluster_loading_multiplier(
+                    hour, scheduled_shock=True),
+                Fraction(1), hour)
+        # Effective loadings, exact: decay step, cap at
+        # |beta| 1.00 in both steps for the high equity
+        # loadings, BTC's crypto loading already at the cap,
+        # zero immune, sign preserved, calm untouched.
+        first, second = Fraction(3, 2), Fraction(5, 4)
+        self.assertEqual(_effective_beta_hundredths(60, first), 90)
+        self.assertEqual(_effective_beta_hundredths(60, second), 75)
+        self.assertEqual(_effective_beta_hundredths(90, first), 100)
+        self.assertEqual(_effective_beta_hundredths(90, second), 100)
+        self.assertEqual(_effective_beta_hundredths(-90, first), -100)
+        self.assertEqual(_effective_beta_hundredths(100, first), 100)
+        self.assertEqual(_effective_beta_hundredths(25, first),
+                         Fraction(75, 2))
+        self.assertEqual(_effective_beta_hundredths(15, second),
+                         Fraction(75, 4))
+        self.assertEqual(_effective_beta_hundredths(0, first), 0)
+        self.assertEqual(_effective_beta_hundredths(0, second), 0)
+        self.assertEqual(
+            _effective_beta_hundredths(90, Fraction(1)), 90)
+
+    def test_cluster_loading_amplification_composed_exact(self):
+        # Exact composed moves. Uncapped loadings (0.10,
+        # 0.60), factors +20/+20, no idiosyncratic: calm
+        # 2 + 12 = 14 bps; first cluster window loadings
+        # (0.15, 0.90) give 3 + 18 = 21, then vol x2 = 42;
+        # second window (0.125, 0.75) gives 2.5 + 15 =
+        # 17.5, rounded half away to 18, then vol x3/2 =
+        # 27 -- correlation and volatility both decay.
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, Fraction(1), Fraction(1)), 14)
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, Fraction(2), Fraction(3, 2)), 42)
+        self.assertEqual(_ordinary_composed_bps(
+            10, 60, 20, 20, 0, Fraction(3, 2),
+            Fraction(5, 4)), 27)
+        # The cap binds inside the composition: mQQQ
+        # loadings (0.20, 0.90), factors +20/+10, idio +5.
+        # Calm 4 + 9 + 5 = 18; first window effective
+        # (0.30, 1.00 capped) gives 6 + 10 + 5 = 21, vol
+        # x2 = 42; second (0.25, 1.00 capped) gives
+        # 5 + 10 + 5 = 20, vol x3/2 = 30. The idiosyncratic
+        # 5 is vol-scaled but never loading-amplified --
+        # the two cluster effects stay distinct.
+        self.assertEqual(_ordinary_composed_bps(
+            20, 90, 20, 10, 5, Fraction(1), Fraction(1)), 18)
+        self.assertEqual(_ordinary_composed_bps(
+            20, 90, 20, 10, 5, Fraction(2), Fraction(3, 2)), 42)
+        self.assertEqual(_ordinary_composed_bps(
+            20, 90, 20, 10, 5, Fraction(3, 2),
+            Fraction(5, 4)), 30)
+        # A zero loading pair takes no factor move however
+        # wide the factors and however deep the cluster:
+        # only its idiosyncratic draw, vol-scaled, remains.
+        self.assertEqual(_ordinary_composed_bps(
+            0, 0, 22, -22, 7, Fraction(2), Fraction(3, 2)), 14)
+        self.assertEqual(_ordinary_composed_bps(
+            0, 0, 22, -22, 7, Fraction(1), Fraction(1)), 7)
+        # On the generated path a zero-pair series with no
+        # idiosyncratic noise never moves at all -- cluster
+        # hours and scheduled propagation included -- while
+        # a loaded peer does; the seeded stream is still
+        # consumed schedule-independently (a generation
+        # ending inside the first cluster is the prefix of
+        # the full one), and the hour-1440 asset jump still
+        # lands exactly.
+        loadings = {"BTC": BTC_LOADINGS_HUNDREDTHS,
+                    **ASSET_LOADINGS_HUNDREDTHS,
+                    "mVALE3": (0, 0)}
+        path = generate_price_path(2160, SEED,
+                                   idiosyncratic_bps=0,
+                                   loadings=loadings)
+        index = path.symbols.index("mVALE3")
+        self.assertTrue(all(
+            value == ASSET_START_CENTS["mVALE3"]
+            for value in path.asset_cents[index]))
+        self.assertNotEqual(path.asset_at("mQQQ", 1025),
+                            path.asset_at("mQQQ", 1000))
+        short = generate_price_path(1049, SEED)
+        full = generate_price_path(2160, SEED)
+        self.assertEqual(short.btc_cents, full.btc_cents[:1050])
+        self.assertEqual(short.asset_cents[0],
+                         full.asset_cents[0][:1050])
+        jump = Fraction(full.asset_at("mQQQ", 1441),
+                        full.asset_at("mQQQ", 1440))
+        self.assertLess(abs(jump - Fraction(1035, 1000)),
+                        Fraction(1, 1000))
 
     def test_zero_crypto_loading_takes_no_propagation(self):
         # A stated zero crypto loading is immune to the

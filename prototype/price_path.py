@@ -107,7 +107,47 @@ Conventions, stated plainly:
   (round half away from zero, exact Fractions), the
   stylised post-crash vol regime; scheduled moves, asset
   jumps and crash propagation themselves are never
-  scaled, and a rally schedules no cluster. The seeded
+  scaled, and a rally schedules no cluster. Correlation
+  stays elevated through the same cluster, not only in
+  the crash hour: on ordinary hours inside it -- hours
+  with no scheduled BTC or equity move -- both factor
+  loadings of every series are amplified x3/2 for the
+  first 24 hours and x5/4 for the next 24 (assumed
+  parameters, not estimated; the excess over the calm
+  loading halves at the second step, as the volatility
+  excess does, and both steps sit below the crash hour's
+  x2, which stays the peak), effective |beta| capped at
+  1.00, so mSPY's equity loading runs 0.60 -> 0.90 ->
+  0.75, mQQQ's 0.90 caps at 1.00 in both steps,
+  mMXRF11's 0.15 -> 0.225 -> 0.1875 and BTC's equity
+  loading 0.25 -> 0.375 -> 0.3125 (its crypto loading is
+  already at the 1.00 cap), while a zero loading stays
+  zero and immune. The two cluster effects are distinct
+  and both apply, without double-counting either: the
+  loading amplification raises the common-factor share
+  of the move relative to idiosyncratic noise
+  (correlation up), the volatility scale then scales
+  the whole composed move (volatility up) -- so before
+  the cap and the two stated roundings, the factor
+  component's coefficient against its calm value is
+  x3/2 x2 = x3 in the first window and x5/4 x3/2 =
+  x15/8 in the second, while the idiosyncratic
+  component's is only the volatility scale (x2, then
+  x3/2). Precedence is explicit: a scheduled BTC or
+  equity move hour -- crash or recovery -- takes no
+  cluster loading amplification at all, even if it fell
+  inside an earlier crash's cluster, so the crash hour
+  keeps exactly its existing rule (propagation through
+  the x2-amplified, capped loading; ordinary component
+  at calm loadings) with no second amplification stacked
+  on it, and a recovery hour is likewise unchanged
+  (calm-beta propagation, calm loadings, opens no
+  cluster); the cluster multiplier applies only to the
+  ordinary composed component, never to propagation, a
+  scheduled move, or an asset jump, which still lands
+  exactly. Calm hours outside any cluster are unchanged.
+  Overlapping clusters take the largest multiplier,
+  never compounding, as with the volatility scale. The seeded
   draws are consumed whether or not
   a scheduled move lands, so the stream does not depend on
   the schedule. BTC is quantised
@@ -144,13 +184,17 @@ independent across hours apart from the stated
 post-crash volatility cluster (x2 for 24h, x3/2 for the
 next 24h after a scheduled BTC or equity crash of 10%
 or more -- a two-step assumed regime, not an estimated
-GARCH fit), the crash correlation regime is one assumed
-step -- a scheduled crash doubles the loading it
-propagates through (crypto for a BTC shock, equity for
-an equity shock, capped at |beta| 1.00) while recoveries
-use the calm beta, with no estimated regime-switching
-fit and no amplification of ordinary-hour factor
-loadings outside scheduled shocks, and the equity
+GARCH fit), the crash correlation regime is assumed
+steps, not an estimated regime-switching fit -- a
+scheduled crash doubles the loading it propagates
+through (crypto for a BTC shock, equity for an equity
+shock, capped at |beta| 1.00) while recoveries use the
+calm beta, and ordinary hours inside the post-crash
+cluster amplify both loadings x3/2 then x5/4 (same cap;
+both factors equally, whichever factor crashed -- a
+simplification, and the cap binds the high equity
+loadings in both steps, compressing their ordering),
+and the equity
 schedule itself (-1000 bps at hour 1300, +600 at 1350)
 is one assumed stress step, not market data);
 the funding mark premium in the perp book and the spot
@@ -216,6 +260,13 @@ CRASH_CLUSTER_WINDOW_HOURS = 24         # hours at each cluster step
 CRASH_BETA_AMPLIFICATION = 2            # beta multiplier when a
                                         # scheduled crash propagates
 CRASH_BETA_CAP_HUNDREDTHS = 100         # amplified |beta| cap (1.00)
+# Assumed ordinary-hour loading amplification inside the
+# post-crash cluster (not estimated): x3/2 for the first
+# window, x5/4 for the second -- the excess over the calm
+# loading halves, as the volatility excess does, and both
+# sit below the crash hour's x2 peak. Same cap as above.
+CLUSTER_LOADING_MULTIPLIER_FIRST = Fraction(3, 2)
+CLUSTER_LOADING_MULTIPLIER_SECOND = Fraction(5, 4)
 
 
 class PricePathError(ValueError):
@@ -265,10 +316,12 @@ def _decomposed_bps(crypto_beta_hundredths,
     """One hour's composed move in exact integer bps.
 
     ``crypto_beta * crypto_factor + equity_beta *
-    equity_factor + idiosyncratic`` with betas in integer
-    hundredths, rounded half away from zero -- the stated
-    rounding rule; everything downstream (bps applied to
-    integer cents, half up) is unchanged.
+    equity_factor + idiosyncratic`` with betas in
+    hundredths (integers for calm loadings, exact
+    Fractions for cluster-amplified ones), rounded half
+    away from zero -- the stated rounding rule;
+    everything downstream (bps applied to integer cents,
+    half up) is unchanged.
     """
     return _round_half_away(
         Fraction(crypto_beta_hundredths * crypto_factor_bps
@@ -334,6 +387,93 @@ def _vol_multiplier(hour):
                 <= 2 * CRASH_CLUSTER_WINDOW_HOURS:
             scale = max(scale, Fraction(3, 2))
     return scale
+
+
+def _cluster_loading_multiplier(hour, scheduled_shock=False):
+    """Ordinary-hour loading amplification for ``hour``.
+
+    Correlation stays elevated through the post-crash
+    cluster, decaying with it: on an ordinary hour inside
+    a cluster (the 24 hours after a scheduled BTC or
+    equity crash, then the 24 after that -- the same
+    windows as ``_vol_multiplier``) both factor loadings
+    are amplified x3/2, then x5/4 (assumed parameters,
+    not estimated; the excess over the calm loading
+    halves at the second step and both sit below the
+    crash hour's x2 peak). Overlapping clusters take the
+    largest multiplier, never compounding. Precedence: a
+    scheduled BTC or equity move hour -- crash or
+    recovery -- takes no cluster amplification at all
+    (``scheduled_shock=True`` returns 1 even inside an
+    earlier crash's cluster), so the crash hour keeps
+    exactly its propagation rule with no second
+    amplification stacked on it and a recovery hour is
+    unchanged; calm hours return 1.
+    """
+    if scheduled_shock:
+        return Fraction(1)
+    multiplier = Fraction(1)
+    for crash_hour, bps in {**BTC_MOVES, **EQUITY_MOVES}.items():
+        if bps > CRASH_CLUSTER_THRESHOLD_BPS:
+            continue
+        age = hour - crash_hour
+        if 1 <= age <= CRASH_CLUSTER_WINDOW_HOURS:
+            multiplier = max(
+                multiplier, CLUSTER_LOADING_MULTIPLIER_FIRST)
+        elif CRASH_CLUSTER_WINDOW_HOURS < age \
+                <= 2 * CRASH_CLUSTER_WINDOW_HOURS:
+            multiplier = max(
+                multiplier, CLUSTER_LOADING_MULTIPLIER_SECOND)
+    return multiplier
+
+
+def _effective_beta_hundredths(beta_hundredths, multiplier):
+    """Loading in hundredths under a cluster multiplier.
+
+    Exact Fraction: ``beta * multiplier`` capped at
+    |beta| 1.00, the same ceiling the crash-hour
+    propagation amplification applies -- so mQQQ's 0.90
+    equity loading caps at 1.00 in both cluster steps
+    rather than reaching 1.35/1.125, BTC's 1.00 crypto
+    loading is unchanged, and a zero loading stays zero
+    (immune). A multiplier of 1 (calm or scheduled hour)
+    returns the calm loading untouched, cap included.
+    """
+    if multiplier == 1:
+        return Fraction(beta_hundredths)
+    return max(Fraction(-CRASH_BETA_CAP_HUNDREDTHS),
+               min(Fraction(CRASH_BETA_CAP_HUNDREDTHS),
+                   beta_hundredths * multiplier))
+
+
+def _ordinary_composed_bps(crypto_beta_hundredths,
+                           equity_beta_hundredths,
+                           crypto_factor_bps, equity_factor_bps,
+                           idiosyncratic_bps, vol_scale,
+                           loading_multiplier):
+    """One ordinary hour's composed move in integer bps.
+
+    Both loadings are amplified by ``loading_multiplier``
+    (capped, see ``_effective_beta_hundredths``) before
+    the decomposition, and the composed move is then
+    scaled by ``vol_scale`` -- the two distinct cluster
+    effects: loading amplification raises the common-
+    factor share against idiosyncratic noise (correlation
+    up; the idiosyncratic draw itself is not amplified),
+    volatility scaling raises the whole move (volatility
+    up). Rounding is the stated two steps, each half away
+    from zero: decomposition first, then vol scaling.
+    Scheduled moves, propagation and asset jumps never
+    pass through here.
+    """
+    move = _decomposed_bps(
+        _effective_beta_hundredths(crypto_beta_hundredths,
+                                   loading_multiplier),
+        _effective_beta_hundredths(equity_beta_hundredths,
+                                   loading_multiplier),
+        crypto_factor_bps, equity_factor_bps,
+        idiosyncratic_bps)
+    return _round_half_away(move * vol_scale)
 
 
 def _check_draw_bound(value, label):
@@ -765,7 +905,13 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
     to its ordinary composed move -- crash moves amplify
     the beta x2, capped at 1.00, recoveries use the calm
     beta, and a crash in either factor opens the
-    post-crash volatility cluster; stress outside the
+    post-crash cluster: ordinary composed moves scale x2
+    for 24h then x3/2 for 24h (volatility up) and, on
+    ordinary hours only, both loadings amplify x3/2 then
+    x5/4 under the same cap (correlation up; assumed
+    parameters, and a scheduled crash/recovery hour takes
+    no cluster amplification, so its existing rule is
+    unchanged); stress outside the
     window simply does not land. Draws
     are consumed every hour whether or not a scheduled
     move lands, in crypto factor, equity factor, BTC, then
@@ -806,17 +952,24 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
             idiosyncratic[symbol] = rng.randint(
                 -idiosyncratic_bps, idiosyncratic_bps)
 
+        scheduled_btc = BTC_MOVES.get(hour)
+        scheduled_equity = EQUITY_MOVES.get(hour)
         vol_scale = _vol_multiplier(hour)
+        # Cluster loading amplification is for ordinary
+        # hours only: a scheduled crash/recovery hour keeps
+        # calm loadings in its ordinary component (its
+        # propagation rule is unchanged, nothing stacks).
+        loading_multiplier = _cluster_loading_multiplier(
+            hour,
+            scheduled_shock=scheduled_btc is not None
+            or scheduled_equity is not None)
 
         def composed(name):
             crypto_beta, equity_beta = loadings_of[name]
-            move = _decomposed_bps(crypto_beta, equity_beta,
-                                   crypto_factor, equity_factor,
-                                   idiosyncratic[name])
-            return _round_half_away(move * vol_scale)
-
-        scheduled_btc = BTC_MOVES.get(hour)
-        scheduled_equity = EQUITY_MOVES.get(hour)
+            return _ordinary_composed_bps(
+                crypto_beta, equity_beta, crypto_factor,
+                equity_factor, idiosyncratic[name], vol_scale,
+                loading_multiplier)
         if scheduled_btc is not None:
             # BTC lands exactly on its scheduled move; the
             # equity schedule never shares its hour, and an

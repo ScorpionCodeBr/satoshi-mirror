@@ -26,7 +26,7 @@ class TestExtendedVerdict(unittest.TestCase):
         self.assertEqual(spot["swaps_executed"], 15_117)
         self.assertEqual(spot["swaps_refused"], 3)
         self.assertEqual(spot["halts"], 3)
-        self.assertEqual(spot["liquidations"], 7)
+        self.assertEqual(spot["liquidations"], 8)
         self.assertEqual(spot["insurance_draw_count"], 0)
         self.assertGreater(spot["max_deviation_bps"], 10)
         self.assertLess(spot["max_deviation_bps"], 11)
@@ -62,15 +62,18 @@ class TestExtendedVerdict(unittest.TestCase):
         # included, both with crash-regime amplification
         # (a crash doubles the effective beta, capped at
         # 1.00; recoveries use the calm beta), and each
-        # scheduled crash opens a post-crash volatility
-        # cluster (ordinary moves x2 for 24h, x3/2 for the
-        # next 24h), which is why the liquidation counts
-        # above differ from the crypto-amplification-only
-        # path's 8/16, the clustering-only path's 11/18,
-        # the propagation-only path's 9/17, the
+        # scheduled crash opens a post-crash cluster
+        # (ordinary moves x2 for 24h, x3/2 for the
+        # next 24h, and ordinary-hour loadings amplified
+        # x3/2 then x5/4 inside it, capped at 1.00), which
+        # is why the liquidation counts above differ from
+        # the pre-cluster-loading path's 7/19, the
+        # crypto-amplification-only path's 8/16, the
+        # clustering-only path's 11/18, the
+        # propagation-only path's 9/17, the
         # pre-propagation two-factor path's 12/18, the
         # single-factor path's 7/14 and the
-        # independent-walk path's 11/23 (26 liquidations
+        # independent-walk path's 11/23 (27 liquidations
         # in total, still no draw or haircut -- a path
         # effect, not a safety proof).
         path = result["price_path"]
@@ -84,7 +87,7 @@ class TestExtendedVerdict(unittest.TestCase):
                          [20, 90])
         self.assertEqual(path["loadings_hundredths"]["mMXRF11"],
                          [3, 15])
-        self.assertEqual(path["final_btc_cents"], 7_211_000)
+        self.assertEqual(path["final_btc_cents"], 7_223_000)
         for book in (spot, perp, derivative):
             self.assertEqual(book["final_btc_cents"],
                              path["final_btc_cents"])
@@ -93,7 +96,7 @@ class TestExtendedVerdict(unittest.TestCase):
         totals = result["totals"]
         self.assertEqual(totals["insurance_draw_count"], 0)
         self.assertEqual(totals["haircut_total_cents"], 0)
-        self.assertEqual(totals["liquidations"], 26)
+        self.assertEqual(totals["liquidations"], 27)
         self.assertTrue(totals["conservation_ok"])
 
     def test_short_clean_window_is_incomplete_not_pass_or_fail(self):

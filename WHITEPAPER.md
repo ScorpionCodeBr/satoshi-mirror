@@ -786,17 +786,22 @@ stress) propagating through the equity loadings to every
 series, BTC included (a crash doubles the effective
 beta, capped at 1.00 -- the assumed crash-correlation
 step; recoveries use the calm beta) and each crash
-opening a two-step post-crash volatility cluster
-(ordinary moves x2 for 24h, x3/2 for the next 24h; an
-assumed regime, not an estimated GARCH fit) while asset
+opening a two-step post-crash cluster (ordinary moves
+x2 for 24h, x3/2 for the next 24h -- volatility up --
+and ordinary-hour factor loadings amplified x3/2 then
+x5/4 inside it, capped at |beta| 1.00 -- correlation
+up; assumed parameters, not an estimated GARCH or
+regime-switching fit, and scheduled crash/recovery
+hours take no cluster amplification) while asset
 jumps land exactly and do not propagate -- and spot/perp
 insurance sub-funds are separate emulations -- whether
 they share
 sub-funds in production is an open design question, not
 decided here. The default composed run passes with no draw
-in any book (26 liquidations across spot and perps on the
+in any book (27 liquidations across spot and perps on the
 two-factor shared path with crash-amplified BTC/equity
-shock propagation and post-crash volatility clustering);
+shock propagation and post-crash volatility/correlation
+clustering);
 launch gates are unchanged.
 
 ## 9. Fees and the cost proof
