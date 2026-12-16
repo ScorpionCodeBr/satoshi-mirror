@@ -3650,6 +3650,34 @@
   engine into the Phase 2 long run so the 2,160-hour criterion
   is judged over modelled positions (mint/top-up/liquidation
   flow), not only AMM pools with an injected draw.
+- Engine wired into the Phase 2 long run DONE 2026-12-16
+  (Mirror loop): `run_emulated_phase2` now also opens one
+  passive `mirror_chain` position per symbol at its class
+  target ratio ($1M notional each; class assignment an
+  emulation assumption -- broad ETFs/large caps A, Brazilian
+  cyclicals B, the FII C -- not a registry classification)
+  and reprices hourly: BTC/USD on its own seeded walk with
+  scheduled corroborated crashes (-20% at hour 1000, -25%
+  at hour 1700, partial recoveries after), each asset USD
+  price on an independent seeded walk taking the scheduled
+  corroborated jumps. Keepers liquidate every hour at/below
+  the class line, and any shortfall the engine produces is
+  recorded into the criterion as an observed draw (qBTC),
+  fund payment plus class haircut -- draws are modelled
+  events now, not only the `shortfall=` fault injection.
+  Default 2,160-hour run still passes, now earned over
+  modelled positions: 7 partial liquidations from the
+  crashes, 0 full closes, 0 draws, all 7 positions open,
+  conservation exact. A `btc_shock=` fault injection proves
+  the other leg: a single-bucket -60% BTC gap full-closes
+  the class A/B positions under 100%, the engine books the
+  draw + haircut, and the verdict fails on observed events.
+  Honest limits: passive owners (no top-ups), same-bucket
+  liquidation (no keeper latency/gas -- a real gap could
+  draw where this run does not), seeded price paths are not
+  market data. 2 new Python tests. Next attackable: short
+  positions (WHITEPAPER section 3.1 sign-flipped twin) in
+  the emulated engine, then perps/funding.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

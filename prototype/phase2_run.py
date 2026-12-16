@@ -49,22 +49,42 @@ it:
   insurance draw at a stated hour -- a fault-injection
   input for tests, not a discovered event.
 
+Modelled positions (wired in 2026-12-16): alongside the AMM
+pools, the driver opens one ``mirror_chain.MirrorChain``
+position per symbol at its class target ratio and reprices
+hourly -- BTC/USD on its own seeded walk with scheduled
+corroborated crashes (-20% at hour 1000, -25% at hour 1700,
+partial recoveries after), each asset's USD price on an
+independent seeded walk that also takes the scheduled
+corroborated jumps. Keepers liquidate every hour at/below
+the class line, so an insurance draw is now an event the
+engine produces (or not), recorded into the criterion in
+qBTC when it happens; ``shortfall`` remains only as a
+fault-injection input, and ``btc_shock`` injects a single
+extra BTC move so tests can prove the draw path end to end.
+Class assignment here is an emulation assumption (broad
+ETFs/large caps A, Brazilian cyclicals B, the FII C), not a
+registry classification.
+
 Honest limits -- emulation only: the hours are logical, not
-wall-clock; the oracle path is a seeded model, not market
-data, and proves nothing about real prices; there is no
-rollup, no public testnet and no bug bounty (external-actor
-items, post-v1.0); an insurance draw is an input event --
-the liquidation engine that would produce one is not
-modelled here; the fund is per-class (owner decision
-2026-12-16), so draws recorded per symbol book against that
-symbol's class sub-fund. Exact int/Fraction arithmetic throughout, no floats
-near money, throwaway amounts, never real funds or mainnet.
+wall-clock; the oracle/BTC/asset paths are seeded models, not
+market data, and prove nothing about real prices; positions
+are passive (no owner top-ups, no keeper latency or gas, so
+liquidation is same-bucket -- a real gap could draw where
+this run does not); there is no rollup, no public testnet
+and no bug bounty (external-actor items, post-v1.0); the
+fund is per-class (owner decision 2026-12-16), so draws
+recorded per symbol book against that symbol's class
+sub-fund. Exact int/Fraction arithmetic throughout, no
+floats near money, throwaway amounts, never real funds or
+mainnet.
 """
 
 import random
 from fractions import Fraction
 
 from amm import AmmError
+from mirror_chain import MirrorChain
 from amm_testnet import (
     EXPANSION_SYMBOLS, LAUNCH_SYMBOLS, SECOND_WAVE_SYMBOLS,
     AmmTestnet,
@@ -102,6 +122,19 @@ _CORROBORATED_JUMPS = {10: ("mSPY", 320), 720: ("mPETR4", -280),
                        1440: ("mQQQ", 350), 2000: ("mMXRF11", -300)}
 _HALT_EVENTS = {24: "mPETR4", 1080: "mMSFT", 1800: "mVALE3"}
 _OVERSIZED_ATTEMPTS = {36: "mSPY", 900: "mAAPL", 1620: "mQQQ"}
+
+# Modelled positions: one per symbol, passive owners, hourly
+# keeper liquidation. BTC/USD starts at $100,000 (cents) and
+# walks on a separate seeded stream so the AMM sequence above
+# is unchanged; scheduled crashes exercise liquidation without
+# gapping through 100% in a single bucket.
+_SYMBOL_CLASS = {"mSPY": "A", "mAAPL": "A", "mPETR4": "B",
+                 "mVALE3": "B", "mMSFT": "A", "mQQQ": "A",
+                 "mMXRF11": "C"}
+_BTC_START_CENTS = 10_000_000
+_POSITION_VALUE_CENTS = 100_000_000     # $1M notional each
+_BTC_MOVES = {1000: -2_000, 1100: 1_200,
+              1700: -2_500, 1800: 1_500}
 
 
 class Phase2Error(ValueError):
@@ -331,7 +364,7 @@ def _deploy_seeded():
 
 
 def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
-                        shortfall=None):
+                        shortfall=None, btc_shock=None):
     """Run the deterministic emulated Phase 2 criterion run.
 
     ``shortfall`` is an optional fault-injection input,
@@ -342,6 +375,22 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     """
     _require_int(hours, "hours", minimum=1)
     _require_int(seed, "seed")
+    if btc_shock is not None:
+        try:
+            shock_hour, shock_bps = btc_shock
+        except (TypeError, ValueError):
+            raise Phase2Error(
+                "btc_shock must be (hour, bps), "
+                f"got {btc_shock!r}") from None
+        _require_int(shock_hour, "btc_shock hour", minimum=0)
+        if shock_hour >= hours:
+            raise Phase2Error(
+                f"btc_shock hour {shock_hour} is outside the "
+                f"{hours}-hour run")
+        _require_int(shock_bps, "btc_shock bps")
+        if not -9_999 < shock_bps < 100_000:
+            raise Phase2Error(
+                f"btc_shock bps {shock_bps} outside (-9999, 100000)")
     if shortfall is not None:
         try:
             shortfall_hour, shortfall_symbol, shortfall_amount = shortfall
@@ -363,6 +412,18 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     rng = random.Random(seed)
     net = _deploy_seeded()
     criterion = Phase2Criterion(ALL_SYMBOLS)
+    # Modelled positions on their own RNG stream.
+    pos_rng = random.Random(seed + 1)
+    chain = MirrorChain()
+    btc_cents = _BTC_START_CENTS
+    asset_cents = {s: int(_PRICES[s] * btc_cents)
+                   for s in ALL_SYMBOLS}
+    for symbol in ALL_SYMBOLS:
+        chain.mint("lp", symbol, _SYMBOL_CLASS[symbol],
+                   _POSITION_VALUE_CENTS, btc_cents,
+                   asset_cents[symbol])
+    liquidations = full_liquidations = 0
+    modelled_draws = []      # (hour, symbol, draw_qbtc, haircut_cents)
     swaps_executed = swaps_refused = 0
     halts = corroborated_jumps = oversized_attempts = 0
     halt_events = []
@@ -455,6 +516,39 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                 swept_per_symbol[symbol][0] += amount_m
                 swept_per_symbol[symbol][1] += amount_q
 
+        # Reprice modelled positions and let keepers act.
+        btc_bps = _BTC_MOVES.get(hour)
+        if btc_shock is not None and hour == shock_hour:
+            btc_bps = shock_bps
+        if btc_bps is None:
+            btc_bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
+        if btc_bps:
+            btc_cents = max(1, btc_cents * (10_000 + btc_bps)
+                            // 10_000)
+        for symbol in ALL_SYMBOLS:
+            if jump is not None and symbol == jump[0]:
+                bps = jump[1]
+            else:
+                bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
+            if bps:
+                asset_cents[symbol] = max(
+                    1, asset_cents[symbol] * (10_000 + bps)
+                    // 10_000)
+        for result in chain.liquidate_all(
+                {s: (btc_cents, asset_cents[s])
+                 for s in ALL_SYMBOLS}):
+            liquidations += 1
+            full_liquidations += bool(result["full"])
+            shortfall_cents = (result["draw_cents"]
+                               + result["haircut_cents"])
+            if shortfall_cents > 0:
+                draw_qbtc = shortfall_cents / btc_cents
+                criterion.record_insurance_draw(
+                    hour, result["symbol"], draw_qbtc)
+                modelled_draws.append(
+                    (hour, result["symbol"], draw_qbtc,
+                     result["haircut_cents"]))
+
         criterion.observe(hour, net.observe(hour))
 
     verdict = criterion.verdict()
@@ -481,4 +575,12 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             for s in ALL_SYMBOLS},
         "final_oracle_prices": {
             s: net.pool(s).oracle_price for s in ALL_SYMBOLS},
+        "liquidations": liquidations,
+        "full_liquidations": full_liquidations,
+        "modelled_insurance_draws": modelled_draws,
+        "positions_open": sum(
+            1 for p in chain.positions.values() if not p.closed),
+        "chain_insurance_qbtc": dict(chain.insurance),
+        "final_btc_cents": btc_cents,
+        "conservation_ok": chain.conservation_check(),
     }

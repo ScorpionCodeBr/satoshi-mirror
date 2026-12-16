@@ -199,6 +199,39 @@ class TestEmulatedDriver(unittest.TestCase):
                          Fraction(5_000))
         self.assertIn("mSPY", verdict["reasons"][0])
 
+    def test_modelled_positions_liquidate_without_draw(self):
+        # Scheduled BTC crashes (-20%, -25%) push positions to
+        # their lines; hourly keepers restore them partially,
+        # so the pass is earned over modelled positions and no
+        # insurance draw is produced.
+        summary = run_emulated_phase2()
+        self.assertGreater(summary["liquidations"], 0)
+        self.assertEqual(summary["full_liquidations"], 0)
+        self.assertEqual(summary["modelled_insurance_draws"], [])
+        self.assertEqual(summary["positions_open"], len(ALL_SYMBOLS))
+        self.assertTrue(summary["conservation_ok"])
+        self.assertEqual(summary["verdict"]["status"], "pass")
+
+    def test_btc_gap_shock_produces_modelled_draw_and_fails(self):
+        # A single-bucket -60% BTC gap takes class A/B positions
+        # under 100%: the engine itself produces the draw (fund
+        # pays what it has, residual is the class haircut) and
+        # the criterion fails on observed events, not injection.
+        summary = run_emulated_phase2(
+            hours=48, btc_shock=(30, -6_000))
+        verdict = summary["verdict"]
+        self.assertEqual(verdict["status"], "fail")
+        self.assertGreater(summary["full_liquidations"], 0)
+        self.assertGreater(len(summary["modelled_insurance_draws"]), 0)
+        self.assertGreater(verdict["insurance_draw_total"], 0)
+        self.assertTrue(summary["conservation_ok"])
+        for hour, symbol, draw_qbtc, haircut in \
+                summary["modelled_insurance_draws"]:
+            self.assertEqual(hour, 30)
+            self.assertIn(symbol, ALL_SYMBOLS)
+            self.assertGreater(draw_qbtc, 0)
+            self.assertGreaterEqual(haircut, 0)
+
     def test_driver_inputs_validated(self):
         with self.assertRaises(Phase2Error):
             run_emulated_phase2(hours=0)
@@ -210,6 +243,10 @@ class TestEmulatedDriver(unittest.TestCase):
             run_emulated_phase2(hours=48, shortfall=(1, "mNVDA", 1))
         with self.assertRaises(Phase2Error):
             run_emulated_phase2(hours=48, shortfall=(1, "mSPY", 0))
+        with self.assertRaises(Phase2Error):
+            run_emulated_phase2(hours=48, btc_shock=(48, -100))
+        with self.assertRaises(Phase2Error):
+            run_emulated_phase2(hours=48, btc_shock=(1, -10_000))
 
 
 if __name__ == "__main__":
