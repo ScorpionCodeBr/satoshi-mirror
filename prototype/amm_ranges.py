@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Emulated per-LP range positions for the mASSET/qBTC AMM.
+
+Phase 2 slice after ``amm.py`` (ROADMAP.md "per-LP AMM
+ranges"): the shared-range, auto-recentring pool of ``amm.py``
+answers "what does the documented design do"; this module
+emulates the alternative the whitepaper leaves open --
+LP-chosen concentrated-liquidity ranges (the Uniswap v3
+shape) -- so the two can be compared on the same fee, depeg
+guard and circuit-breaker rules instead of argued about.
+
+Model, in exact Fraction arithmetic (no floats near money):
+price is quoted through its square root ``s`` (qBTC per
+mASSET is ``s**2``), supplied by callers as int/Fraction so
+every amount stays rational. A position is
+``(owner, s_lower, s_upper, liquidity L)`` and holds, at
+spot ``s``:
+
+- ``s <= s_lower``: all mASSET, ``x = L*(1/s_lower - 1/s_upper)``;
+- ``s >= s_upper``: all qBTC, ``y = L*(s_upper - s_lower)``;
+- between: ``x = L*(1/s - 1/s_upper)``, ``y = L*(s - s_lower)``.
+
+Only positions whose range contains the spot are *active*:
+they alone supply swap depth and earn the LP fee share,
+pro-rata by ``L`` over each swap step. A position the price
+has left earns nothing and sits single-sided until the price
+returns or the owner withdraws -- that asymmetry (narrow
+range = more fees per unit capital while in range, zero
+while out, full conversion at the boundary) is exactly what
+auto-recentring in ``amm.py`` trades away, and it is now
+measurable. Swaps walk boundary to boundary; crossing a
+stretch with no active liquidity moves the price to the next
+boundary for free (the v3 gap behaviour, kept honest rather
+than papered over), and running out of boundaries refuses
+the whole swap with state unchanged.
+
+Rules carried over unchanged from ``amm.py``: 0.05% swap fee
+rounded up, split 80% to (active) LPs / 20% to the insurance
+accumulator; the 1% depeg guard refuses trades that push
+the price further from the oracle while always allowing
+corrective arbitrage; the section 5.3 circuit breaker halts
+trading and deposits on an uncorroborated >10% oracle move
+but never withdrawal. One rule deliberately differs: a
+corroborated oracle move does NOT recentre anything -- LP
+ranges are the LPs' choice, the spot only moves by trading,
+and a pool whose ranges no longer cover the oracle simply
+has no depth there until someone adds it. Deposits are
+rounded up to integer minor units and swap output floored,
+so rounding favours the pool; fee claims accumulate as exact
+Fractions and collect floored, the sub-unit remainder
+staying owed.
+
+Honest limits -- emulation, not deployment: one pool, no
+tick spacing/rounding grid (bounds are arbitrary rationals),
+no fee tiers, no rollup/token contracts/MEV model, no
+timestamps (TWAP and breaker windows are caller inputs),
+insurance collection has no authorisation model, positions
+are not transferable/NFTs, throwaway amounts only.
+"""
+
+import re
+from dataclasses import dataclass, field
+from fractions import Fraction
+
+from amm import (
+    BPS,
+    CIRCUIT_BREAKER_BPS,
+    DEFAULT_MAX_DEVIATION_BPS,
+    INSURANCE_SHARE_BPS,
+    SWAP_FEE_BPS,
+    AmmError,
+    _deviation_bps,
+    _require_int,
+    _require_price,
+)
+
+_SYMBOL = re.compile(r"^m[A-Z0-9]{2,12}$")
+
+
+def _require_sqrt(value, label):
+    return _require_price(value, label)
+
+
+def _ceil(frac):
+    return -(-frac.numerator // frac.denominator)
+
+
+def _floor(frac):
+    return frac.numerator // frac.denominator
+
+
+@dataclass
+class Position:
+    position_id: int
+    owner: str
+    sqrt_lower: Fraction
+    sqrt_upper: Fraction
+    liquidity: int
+    fees_owed_m: Fraction = Fraction(0)
+    fees_owed_q: Fraction = Fraction(0)
+
+    def amounts_at(self, sqrt_price):
+        """Exact (m, q) principal this position holds at a spot."""
+        s = sqrt_price
+        lo, hi, liq = self.sqrt_lower, self.sqrt_upper, self.liquidity
+        if s <= lo:
+            return liq * (1 / lo - 1 / hi), Fraction(0)
+        if s >= hi:
+            return Fraction(0), liq * (hi - lo)
+        return liq * (1 / s - 1 / hi), liq * (s - lo)
+
+    def is_active(self, sqrt_price):
+        return self.sqrt_lower <= sqrt_price < self.sqrt_upper
+
+
+@dataclass(frozen=True)
+class RangeQuote:
+    direction: str            # "q_to_m" or "m_to_q"
+    amount_in: int
+    fee: int
+    insurance_fee: int
+    lp_fee: int
+    amount_out: int
+    price_before: Fraction    # qBTC per mASSET, marginal
+    price_after: Fraction
+    deviation_after_bps: Fraction
+    boundaries_crossed: int
+    # Internal execution plan: (sqrt_after, net_consumed,
+    # active position ids) per step, for fee attribution.
+    _steps: tuple = field(default=(), repr=False, compare=False)
+    _sqrt_after: Fraction = field(default=Fraction(0), repr=False,
+                                   compare=False)
+
+
+class RangePool:
+    """One mASSET/qBTC pool of per-LP range positions."""
+
+    def __init__(self, symbol, oracle_sqrt_price):
+        if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
+            raise AmmError(f"bad asset symbol {symbol!r}")
+        self.symbol = symbol
+        self._oracle_sqrt = _require_sqrt(
+            oracle_sqrt_price, "oracle sqrt price")
+        self._sqrt_price = self._oracle_sqrt
+        self.positions = {}
+        self._next_id = 1
+        self.reserve_m = 0
+        self.reserve_q = 0
+        self.insurance_m = 0
+        self.insurance_q = 0
+        self.halted = False
+        self.halt_reason = None
+
+    # -- views -------------------------------------------------------
+
+    @property
+    def oracle_price(self):
+        return self._oracle_sqrt ** 2
+
+    @property
+    def sqrt_price(self):
+        return self._sqrt_price
+
+    def spot_price(self):
+        return self._sqrt_price ** 2
+
+    def deviation_bps(self):
+        return _deviation_bps(self.spot_price(), self.oracle_price)
+
+    def active_liquidity(self, sqrt_price=None):
+        s = self._sqrt_price if sqrt_price is None else sqrt_price
+        return sum(p.liquidity for p in self.positions.values()
+                   if p.is_active(s))
+
+    def _active_at(self, s, up=True):
+        # Boundary ownership is direction-aware: at s == upper
+        # a position is exhausted going up but fully active
+        # coming back down, and vice versa at s == lower.
+        if up:
+            return [p for p in self.positions.values() if p.is_active(s)]
+        return [p for p in self.positions.values()
+                if p.sqrt_lower < s <= p.sqrt_upper]
+
+    # -- liquidity ---------------------------------------------------
+
+    def add_position(self, owner, sqrt_lower, sqrt_upper, liquidity):
+        """Open a range position; returns (position_id, m, q owed).
+
+        The deposit is whatever the range holds at the current
+        spot -- two-sided in range, single-sided out of it --
+        rounded up per side. There is no oracle-ratio test as
+        in ``amm.py``: choosing a range away from the oracle
+        is the LP's right, and its cost (no fees until the
+        price arrives) is the LP's too.
+        """
+        if self.halted:
+            raise AmmError(f"pool halted: {self.halt_reason}")
+        if not isinstance(owner, str) or not owner:
+            raise AmmError("owner must be a non-empty string")
+        lo = _require_sqrt(sqrt_lower, "sqrt_lower")
+        hi = _require_sqrt(sqrt_upper, "sqrt_upper")
+        if lo >= hi:
+            raise AmmError("sqrt_lower must be below sqrt_upper")
+        _require_int(liquidity, "liquidity")
+        position = Position(self._next_id, owner, lo, hi, liquidity)
+        exact_m, exact_q = position.amounts_at(self._sqrt_price)
+        amount_m, amount_q = _ceil(exact_m), _ceil(exact_q)
+        self.positions[position.position_id] = position
+        self._next_id += 1
+        self.reserve_m += amount_m
+        self.reserve_q += amount_q
+        return position.position_id, amount_m, amount_q
+
+    def _owned(self, owner, position_id):
+        position = self.positions.get(position_id)
+        if position is None:
+            raise AmmError(f"no position {position_id}")
+        if position.owner != owner:
+            raise AmmError(f"position {position_id} is not {owner}'s")
+        return position
+
+    def collect_fees(self, owner, position_id):
+        """Pay out accrued LP fees, floored; remainder stays owed."""
+        position = self._owned(owner, position_id)
+        out_m = _floor(position.fees_owed_m)
+        out_q = _floor(position.fees_owed_q)
+        if out_m > self.reserve_m or out_q > self.reserve_q:
+            raise AmmError("fee claim exceeds reserves (invariant broken)")
+        position.fees_owed_m -= out_m
+        position.fees_owed_q -= out_q
+        self.reserve_m -= out_m
+        self.reserve_q -= out_q
+        return out_m, out_q
+
+    def remove_position(self, owner, position_id):
+        """Close a position: principal at spot plus fees, floored.
+
+        Never halted: exit is always open (section 5.3
+        asymmetry), including single-sided out-of-range exits.
+        """
+        position = self._owned(owner, position_id)
+        exact_m, exact_q = position.amounts_at(self._sqrt_price)
+        out_m = _floor(exact_m + position.fees_owed_m)
+        out_q = _floor(exact_q + position.fees_owed_q)
+        if out_m > self.reserve_m or out_q > self.reserve_q:
+            raise AmmError("position claim exceeds reserves "
+                           "(invariant broken)")
+        del self.positions[position_id]
+        self.reserve_m -= out_m
+        self.reserve_q -= out_q
+        return out_m, out_q
+
+    def collect_insurance(self):
+        collected = (self.insurance_m, self.insurance_q)
+        self.insurance_m = 0
+        self.insurance_q = 0
+        return collected
+
+    # -- oracle / circuit breaker ------------------------------------
+
+    def update_oracle(self, new_sqrt_price, corroborated=False):
+        """Accept an oracle update, or trip the circuit breaker.
+
+        Unlike ``amm.py`` nothing recentres: ranges belong to
+        the LPs and the spot moves only by trading, so a
+        corroborated jump can leave the pool with no active
+        liquidity at the new oracle -- visible in
+        ``active_liquidity()``, not hidden by a re-solve.
+        """
+        new_sqrt = _require_sqrt(new_sqrt_price, "new oracle sqrt price")
+        move_bps = abs(_deviation_bps(new_sqrt ** 2, self.oracle_price))
+        if move_bps > CIRCUIT_BREAKER_BPS and not corroborated:
+            self.halted = True
+            self.halt_reason = (
+                f"oracle move of {float(move_bps):.0f} bps without "
+                "corroboration (WHITEPAPER.md section 5.3)")
+            return False
+        self._oracle_sqrt = new_sqrt
+        self.halted = False
+        self.halt_reason = None
+        return True
+
+    # -- swaps ---------------------------------------------------------
+
+    def quote(self, direction, amount_in):
+        if direction not in ("q_to_m", "m_to_q"):
+            raise AmmError(f"bad direction {direction!r}")
+        _require_int(amount_in, "amount_in")
+        if not self.positions:
+            raise AmmError("empty pool cannot quote")
+        fee = -(-amount_in * SWAP_FEE_BPS // BPS)  # ceil: never free
+        insurance_fee = fee * INSURANCE_SHARE_BPS // BPS
+        lp_fee = fee - insurance_fee
+        net_in = Fraction(amount_in - fee)
+        if net_in <= 0:
+            raise AmmError("amount is all fee (dust)")
+        up = direction == "q_to_m"  # buying m pushes the price up
+        s = self._sqrt_price
+        remaining = net_in
+        out_exact = Fraction(0)
+        steps = []
+        crossed = 0
+        # Each iteration either consumes the rest, lands on a
+        # boundary, or jumps an empty stretch to one; the
+        # boundary count bounds the loop.
+        for _ in range(2 * len(self.positions) + 2):
+            if remaining == 0:
+                break
+            active = self._active_at(s, up=up)
+            liquidity = sum(p.liquidity for p in active)
+            bounds = [b for p in self.positions.values()
+                      for b in (p.sqrt_lower, p.sqrt_upper)
+                      if (b > s if up else b < s)]
+            boundary = (min(bounds) if up else max(bounds)) if bounds \
+                else None
+            if liquidity == 0:
+                if boundary is None:
+                    raise AmmError(
+                        "range exhausted: no liquidity beyond the "
+                        "last boundary in that direction")
+                # Empty stretch: price jumps to the next
+                # boundary consuming nothing (v3 gap behaviour).
+                s = boundary
+                crossed += 1
+                continue
+            if up:
+                target = s + remaining / liquidity
+                if boundary is not None and target > boundary:
+                    consumed = liquidity * (boundary - s)
+                    out_exact += liquidity * (1 / s - 1 / boundary)
+                    s = boundary
+                    crossed += 1
+                else:
+                    consumed = remaining
+                    out_exact += liquidity * (1 / s - 1 / target)
+                    s = target
+            else:
+                target = 1 / (1 / s + remaining / liquidity)
+                if boundary is not None and target < boundary:
+                    consumed = liquidity * (1 / boundary - 1 / s)
+                    out_exact += liquidity * (s - boundary)
+                    s = boundary
+                    crossed += 1
+                else:
+                    consumed = remaining
+                    out_exact += liquidity * (s - target)
+                    s = target
+            steps.append((consumed,
+                          tuple(p.position_id for p in active)))
+            remaining -= consumed
+        if remaining > 0:
+            raise AmmError("range exhausted: swap larger than all "
+                           "ranges in that direction")
+        amount_out = _floor(out_exact)
+        if amount_out <= 0:
+            raise AmmError("amount too small to buy one minor unit (dust)")
+        reserve_out = self.reserve_m if up else self.reserve_q
+        if amount_out >= reserve_out:
+            raise AmmError(
+                "range exhausted: swap would drain the real reserve")
+        price_after = s ** 2
+        return RangeQuote(
+            direction=direction, amount_in=amount_in, fee=fee,
+            insurance_fee=insurance_fee, lp_fee=lp_fee,
+            amount_out=amount_out, price_before=self.spot_price(),
+            price_after=price_after,
+            deviation_after_bps=_deviation_bps(
+                price_after, self.oracle_price),
+            boundaries_crossed=crossed,
+            _steps=tuple(steps), _sqrt_after=s)
+
+    def swap(self, direction, amount_in, min_out=1,
+             max_deviation_bps=DEFAULT_MAX_DEVIATION_BPS):
+        if self.halted:
+            raise AmmError(f"pool halted: {self.halt_reason}")
+        _require_int(min_out, "min_out")
+        _require_int(max_deviation_bps, "max_deviation_bps", minimum=0)
+        quote = self.quote(direction, amount_in)
+        if quote.amount_out < min_out:
+            raise AmmError(
+                f"slippage: {quote.amount_out} out is below "
+                f"min_out {min_out}")
+        before = abs(self.deviation_bps())
+        after = abs(quote.deviation_after_bps)
+        if after > max_deviation_bps and after > before:
+            raise AmmError(
+                f"depeg guard: post-trade deviation "
+                f"{float(after):.1f} bps exceeds "
+                f"{max_deviation_bps} bps and worsens the peg; "
+                "use the mint/redeem backstop or a smaller size")
+        # Attribute the LP fee over steps pro-rata by net input
+        # consumed, within a step pro-rata by active liquidity:
+        # out-of-range positions earn exactly nothing.
+        net_total = sum(consumed for consumed, _ in quote._steps)
+        for consumed, active_ids in quote._steps:
+            step_fee = Fraction(quote.lp_fee) * consumed / net_total
+            step_liquidity = sum(
+                self.positions[i].liquidity for i in active_ids)
+            for i in active_ids:
+                share = step_fee * self.positions[i].liquidity \
+                    / step_liquidity
+                if direction == "q_to_m":
+                    self.positions[i].fees_owed_q += share
+                else:
+                    self.positions[i].fees_owed_m += share
+        if direction == "q_to_m":
+            self.reserve_q += amount_in - quote.insurance_fee
+            self.reserve_m -= quote.amount_out
+            self.insurance_q += quote.insurance_fee
+        else:
+            self.reserve_m += amount_in - quote.insurance_fee
+            self.reserve_q -= quote.amount_out
+            self.insurance_m += quote.insurance_fee
+        self._sqrt_price = quote._sqrt_after
+        return quote

@@ -3402,8 +3402,38 @@
   missing at a stated tick, not when anyone posted), abort
   bias is attributable, not prevented -- penalty/exclusion
   of named culprits and a robust DKG remain operational /
-  future work. 9 new Python tests. Next attackable: per-LP
-  AMM ranges.
+  future work. 9 new Python tests. Next attackable was
+  per-LP AMM ranges (done below).
+- Emulated per-LP AMM ranges DONE 2026-12-16 (Mirror loop):
+  `prototype/amm_ranges.py` emulates the alternative the
+  shared-range pool left open -- LP-chosen concentrated
+  ranges (Uniswap v3 shape) in exact Fraction arithmetic
+  over sqrt price, so auto-recentring vs LP ranges is a
+  measurable comparison, not an argument. Only in-range
+  positions supply depth and earn the 80% LP fee share
+  (pro-rata by liquidity over each boundary-to-boundary
+  swap step); an out-of-range position earns exactly
+  nothing and sits single-sided, fully converted at its
+  boundary. Same rules as `amm.py` where they should be
+  same (0.05% fee rounded up, 80/20 insurance split, 1%
+  depeg guard with corrective arbitrage always allowed,
+  section 5.3 breaker halting trading/deposits but never
+  withdrawal, router quotes it against the mint/redeem
+  backstop) and one deliberate difference: a corroborated
+  oracle move recentres nothing -- ranges are the LPs'
+  choice, spot moves only by trading, and a pool with no
+  range covering the new oracle visibly has no depth there.
+  Empty stretches between ranges jump for free (the v3 gap
+  behaviour, kept honest); running out of ranges refuses
+  the swap unchanged. Measured in tests: equal liquidity
+  earns equal fees while active, but the narrow range ties
+  up under a quarter of the wide range's capital -- and
+  earns zero the moment price leaves it. Honest limits in
+  the module: no tick grid/fee tiers, no rollup/MEV model,
+  positions not transferable, throwaway amounts. 15 new
+  Python tests. Next attackable: first AMM pools live on
+  testnet (below), or fee tiers / tick grid if the design
+  comparison needs them.
 - First AMM pools live: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC.
   Public testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,

@@ -54,8 +54,8 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
   quoting worse than mint/redeem simply loses the flow.
 
 Honest limits -- emulation, not deployment: one pool, one
-range, all LPs share it pro-rata (no per-LP ranges, ticks or
-fee tiers); no rollup, no token contracts, no MEV/ordering
+range, all LPs share it pro-rata (per-LP ranges are emulated
+separately in ``amm_ranges.py``; no ticks or fee tiers); no rollup, no token contracts, no MEV/ordering
 model, no timestamps (the 5-minute TWAP and the 5-minute
 circuit-breaker window are caller inputs, not clocks here);
 insurance collection has no authorisation model; throwaway

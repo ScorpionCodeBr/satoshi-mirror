@@ -620,7 +620,16 @@ mint/redeem backstop and names the better path. Recentring for a
 moved oracle preserves real reserves and the invariant, and refuses
 beyond roughly multiplier² from the centre — auto-recentring has a
 range, and whether it beats LP-chosen ranges is an open design
-question the emulation now makes measurable.
+question the emulation now makes measurable. The other side is
+emulated too (2026-12-16, `prototype/amm_ranges.py`): LP-chosen
+concentrated ranges where only in-range positions earn the fee
+and an out-of-range position sits single-sided earning nothing,
+under the same fee split, depeg guard and circuit breaker -- but
+a corroborated oracle move recentres nothing, because the ranges
+are the LPs' choice. Equal liquidity earns equal fees while
+active, yet the narrow range in the tests ties up under a
+quarter of the wide range's capital; which design wins is now a
+measurement over price paths, not a preference.
 
 ### 7.3 Short: the inverse mint
 
