@@ -67,7 +67,18 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   or sockets, no wire claim, the roster is only as
   trustworthy as whoever built it, per-handshake forward
   secrecy only, a dropped frame stalls the channel until
-  re-handshake (fail-closed on purpose). The operator set
+  re-handshake (fail-closed on purpose). Resharing subshares
+  now cross that channel: `prototype/auth_reshare.py`
+  (2026-12-16) delivers every subshare over a roster-pinned
+  authenticated channel (operator ids distinct from share
+  indices; a continuing operator's self-subshare crosses no
+  channel), each payload bound to the session and to a hash of
+  the public transcript including the dealing quorum, dealer
+  faults named/excluded/re-dealt as in reshare.py and transport
+  faults aborting the ceremony with no output. Still emulation:
+  in-process channels, the public transcript is assumed a
+  common view (no authenticated broadcast bulletin board yet).
+  The operator set
   itself -- identities, bonds, removal votes, rotation
   schedule -- is not built.
 - **Rotation:** operators are reviewed annually; an operator that

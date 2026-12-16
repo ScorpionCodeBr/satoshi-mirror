@@ -38,11 +38,12 @@ old signers remain and fails closed otherwise.
 
 Honest limits -- emulation, not deployment:
 
-- Simulated share delivery in one process: no encryption, no
-  authenticated transport, no complaint deadlines. In
-  deployment subshares travel encrypted to each new operator
-  and commitments are broadcast; a dealer who aborts mid-round
-  is handled by the same exclude-and-retry, with timeouts.
+- Simulated share delivery in one process: this module itself
+  has no encryption, authenticated transport or complaint
+  deadlines. Authenticated delivery is layered on top in
+  auth_reshare.py (2026-12-16); commitments broadcast and
+  mid-round abort timeouts remain deployment concerns handled
+  by the same exclude-and-retry.
 - Operator identities are abstract indices. Who the new
   operators are, bonds, removal votes and the rotation
   schedule are the owner's economic layer (ORACLE_SPEC.md

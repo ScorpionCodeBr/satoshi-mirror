@@ -10,7 +10,8 @@ is that prerequisite slice, and it also carries the ChillDKG share
 delivery adapter that proves the channel end to end: DKG shares
 (chilldkg.py) are delivered peer-to-peer over authenticated
 channels, and the resulting DkgOutput signs through frost_oracle.py
-unchanged.
+unchanged. Resharing subshare delivery over the same channel
+followed in auth_reshare.py (2026-12-16).
 
 Design, in one paragraph: a roster pins one Schnorr identity key
 (secp256k1, the curve frost_oracle.py already uses) per participant

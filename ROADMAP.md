@@ -3243,6 +3243,30 @@
   operational layer, per-handshake forward secrecy only, a
   dropped frame stalls until re-handshake, not
   constant-time, throwaway keys. 25 new Python tests.
+- Emulated authenticated resharing delivery DONE 2026-12-16
+  (Mirror loop): `prototype/auth_reshare.py` closes the loop the
+  transport was built for -- every resharing subshare crosses a
+  mutually authenticated, roster-pinned channel (a continuing
+  operator's subshare to itself crosses none), operator ids are
+  distinct from share indices so the same numeric index in two
+  epochs never silently means the same person and one operator
+  cannot hold two shares of one epoch, and each payload binds
+  the session, dealer/recipient indices and a hash of the public
+  transcript (old group point and parameters, dealing quorum --
+  the Lagrange weights depend on it -- new parameters, dealer
+  commitments), so a subshare dealt for one quorum or transcript
+  is refused in another. Dealer faults keep the reshare.py
+  semantics (named, excluded, re-dealt over fresh channels);
+  transport faults (impersonation, substitution, replay, wrong
+  session) abort with no output, never retried around by
+  excluding a dealer the evidence does not name. End-to-end:
+  rotation to a fully replaced operator set signs an mSPY
+  attestation the existing verifier accepts under the original
+  pinned key. Honest limits in the module: in-process channels,
+  public transcript assumed a common view (authenticated
+  broadcast bulletin board is a later slice), no complaint
+  deadlines, old-share erasure operational, throwaway keys.
+  13 new Python tests.
 - First AMM pools: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC. Public
   testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,
