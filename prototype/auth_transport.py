@@ -53,10 +53,13 @@ Honest limits -- emulation, not deployment:
   trade this slice makes on purpose.
 - The DKG adapter authenticates private share delivery. The public
   part of a contribution (Feldman commitments, proof of possession)
-  is assumed to be a common transcript every participant sees
-  identically; an authenticated broadcast bulletin board for it is
-  a later slice. A dealer's self-share never leaves the dealer, so
-  it crosses no channel.
+  is a common transcript only when the caller supplies the bulletin
+  board (dkg_board.py): each dealer's transcript is posted
+  write-once before delivery and recipients check shares against
+  the hash derived from the board entry. Without a board the
+  transcript is still an assumed common view, as before. A
+  dealer's self-share never leaves the dealer, so it crosses no
+  channel.
 """
 
 import hashlib
@@ -726,13 +729,24 @@ def contribution_public_hash(contribution):
     public transcript it must verify against; a dealer cannot
     deliver a share for one polynomial under another's commitments.
     """
+    return _public_hash(contribution.dealer_index,
+                        contribution.commitments,
+                        contribution.pop_commitment,
+                        contribution.pop_response)
+
+
+def _public_hash(dealer_index, commitments, pop_commitment,
+                 pop_response):
+    """contribution_public_hash from parts, so dkg_board.py can
+    derive the same hash from a decoded board transcript instead
+    of the dealer's in-memory contribution."""
     digest = hashlib.sha256()
     digest.update(_DOMAIN + b"dkg-contribution-public")
-    digest.update(_u32(contribution.dealer_index))
-    for commitment in contribution.commitments:
+    digest.update(_u32(dealer_index))
+    for commitment in commitments:
         digest.update(F._compress(commitment))
-    digest.update(F._compress(contribution.pop_commitment))
-    digest.update(contribution.pop_response.to_bytes(32, "big"))
+    digest.update(F._compress(pop_commitment))
+    digest.update(pop_response.to_bytes(32, "big"))
     return digest.digest()
 
 
@@ -832,7 +846,8 @@ def receive_dkg_share(channel, frame, *, session_id,
 def run_authenticated_dkg(roster, identities, session_id,
                           threshold=F.DEFAULT_THRESHOLD,
                           num_signers=F.DEFAULT_NUM_SIGNERS, *,
-                          contributions=None):
+                          contributions=None,
+                          expected_public_hashes=None):
     """Full ChillDKG ceremony with authenticated share delivery.
 
     Every ordered dealer->recipient pair (dealer != recipient)
@@ -844,6 +859,14 @@ def run_authenticated_dkg(roster, identities, session_id,
     failure aborts the ceremony with TransportError and no output;
     qualification/disqualification then runs exactly as in
     chilldkg.run_dkg over the delivered shares.
+
+    ``expected_public_hashes``, when given, maps each dealer to
+    the public-transcript hash recipients check shares against --
+    dkg_board.py derives it from the bulletin board entry, never
+    from the dealer's in-memory contribution, so a dealer whose
+    delivered public part differs from its board transcript
+    aborts the ceremony. Without it the hash is derived from the
+    contribution itself (assumed common view, see module limits).
     """
     session_id = _check_session_id(session_id)
     if roster.context != dkg_roster_context(session_id):
@@ -877,11 +900,24 @@ def run_authenticated_dkg(roster, identities, session_id,
             raise TransportError(
                 "contributions must cover each dealer exactly once")
     by_dealer = {c.dealer_index: c for c in contributions}
+    if expected_public_hashes is not None:
+        if not isinstance(expected_public_hashes, dict) \
+                or sorted(expected_public_hashes) \
+                != list(expected_ids) \
+                or any(not isinstance(h, (bytes, bytearray))
+                       or len(h) != 32
+                       for h in expected_public_hashes.values()):
+            raise TransportError(
+                "expected_public_hashes must map exactly the "
+                "dealers to 32-byte hashes")
 
     delivered = {}
     for dealer_id in expected_ids:
         contribution = by_dealer[dealer_id]
-        public_hash = contribution_public_hash(contribution)
+        if expected_public_hashes is None:
+            public_hash = contribution_public_hash(contribution)
+        else:
+            public_hash = bytes(expected_public_hashes[dealer_id])
         shares = {}
         for recipient_id in expected_ids:
             if recipient_id == dealer_id:

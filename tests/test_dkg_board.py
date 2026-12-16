@@ -1,0 +1,245 @@
+"""DKG transcripts on the authenticated bulletin board.
+
+Deterministic throwaway identity secrets and DKG polynomials only;
+nothing here is, or may become, a real oracle or transport key.
+"""
+
+import hashlib
+import os
+import sys
+import unittest
+from dataclasses import replace
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
+                                "prototype"))
+
+import auth_transport as A  # noqa: E402
+import bulletin_board as BB  # noqa: E402
+import chilldkg as D  # noqa: E402
+import dkg_board as DB  # noqa: E402
+import frost_oracle as F  # noqa: E402
+import ledger as L  # noqa: E402
+
+NOW = 1_766_000_000
+SESSION = b"dkg-board-session-1"
+T, N = 3, 5
+
+
+def make_ceremony():
+    identities = {i: A.Identity.generate(i, secret=50_000 + 977 * i)
+                  for i in range(1, N + 1)}
+    roster = A.Roster.from_identities(
+        A.dkg_roster_context(SESSION), identities)
+    contributions = [D.generate_contribution(
+        d, T, N, polynomial=[10_000 * d + 100 * j + 7
+                             for j in range(T)])
+        for d in range(1, N + 1)]
+    return identities, roster, contributions
+
+
+def run(board, identities, roster, contributions):
+    return DB.run_board_dkg(
+        roster, identities, SESSION, board, T, N,
+        contributions=contributions)
+
+
+class TestBoardCeremony(unittest.TestCase):
+    def test_ceremony_over_board_signs_and_attests(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        out = run(board, identities, roster, contributions)
+        self.assertEqual(out.qualified_dealers,
+                         tuple(range(1, N + 1)))
+        self.assertEqual(out.disqualified, ())
+        # One transcript per dealer, posted before delivery,
+        # snapshot verifies from the roster alone, and the
+        # board-derived hash is what recipients checked.
+        self.assertEqual(len(board), N)
+        BB.verify_snapshot(roster, board.snapshot())
+        for contribution in contributions:
+            entry = board.get(
+                contribution.dealer_index,
+                DB.transcript_slot(contribution.dealer_index))
+            self.assertIsNotNone(entry)
+            transcript = DB.decode_transcript(entry.payload)
+            self.assertEqual(transcript["commitments"],
+                             contribution.commitments)
+            self.assertEqual(transcript["pop_commitment"],
+                             contribution.pop_commitment)
+            self.assertEqual(transcript["pop_response"],
+                             contribution.pop_response)
+            self.assertEqual(
+                DB.board_public_hash(
+                    board,
+                    dealer_index=contribution.dealer_index,
+                    threshold=T, num_signers=N),
+                A.contribution_public_hash(contribution))
+        attestation = {"asset": "mSPY", "price_usd_cents": 72_436,
+                       "confidence_bps": 5,
+                       "kind": "official_close", "window_secs": 0,
+                       "source": "test-source",
+                       "observed_at_unix": NOW - 60,
+                       "expires_at_unix": NOW + 3600}
+        signed = F.sign_attestation(
+            out.public, [out.key_package(i) for i in (1, 3, 5)],
+            attestation)
+        verified = L.verify_attestation(
+            signed, out.public.group_xonly.hex(), NOW)
+        self.assertEqual(verified["asset"], "mSPY")
+
+    def test_identical_prepost_is_idempotent_retry(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        board.post(identities[2], DB.transcript_slot(2),
+                   DB.encode_transcript(contributions[1], T, N))
+        out = run(board, identities, roster, contributions)
+        self.assertEqual(out.qualified_dealers,
+                         tuple(range(1, N + 1)))
+        self.assertEqual(len(board), N)
+
+    def test_preposted_conflicting_transcript_aborts(self):
+        # Dealer 1 pre-posts a transcript for OTHER commitments
+        # under its slot; the ceremony's real transcript then
+        # equivocates against the board and aborts with no
+        # output instead of delivering against either view.
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        other = D.generate_contribution(
+            1, T, N, polynomial=[77_001, 77_101, 77_201])
+        board.post(identities[1], DB.transcript_slot(1),
+                   DB.encode_transcript(other, T, N))
+        with self.assertRaises(BB.EquivocationError) as caught:
+            run(board, identities, roster, contributions)
+        self.assertTrue(BB.verify_equivocation(
+            roster, caught.exception.existing,
+            caught.exception.attempted))
+
+    def test_bad_pop_dealer_disqualified_not_aborted(self):
+        identities, roster, contributions = make_ceremony()
+        bad = replace(
+            contributions[0],
+            pop_response=(contributions[0].pop_response + 1)
+            % F._N)
+        contributions[0] = bad
+        board = BB.BulletinBoard(roster)
+        out = run(board, identities, roster, contributions)
+        self.assertEqual(out.qualified_dealers, (2, 3, 4, 5))
+        self.assertEqual(out.disqualified[0][0], 1)
+        self.assertIn("proof of possession",
+                      out.disqualified[0][1])
+        # The faulty transcript is still on the board: the
+        # disqualification is auditable against what was posted.
+        self.assertEqual(len(board), N)
+
+    def test_bad_share_dealer_disqualified_not_aborted(self):
+        identities, roster, contributions = make_ceremony()
+        shares = dict(contributions[1].shares)
+        shares[3] = shares[3] % (F._N - 2) + 1
+        if shares[3] == contributions[1].shares[3]:
+            shares[3] += 1
+        contributions[1] = replace(contributions[1],
+                                   shares=shares)
+        board = BB.BulletinBoard(roster)
+        out = run(board, identities, roster, contributions)
+        self.assertEqual(out.qualified_dealers, (1, 3, 4, 5))
+        self.assertEqual(out.disqualified[0][0], 2)
+        self.assertEqual(len(board), N)
+
+    def test_malformed_shape_aborts_before_any_post(self):
+        identities, roster, contributions = make_ceremony()
+        contributions[2] = replace(
+            contributions[2],
+            commitments=contributions[2].commitments[:T - 1])
+        board = BB.BulletinBoard(roster)
+        with self.assertRaises(A.TransportError):
+            run(board, identities, roster, contributions)
+        self.assertEqual(len(board), 0)
+
+    def test_duplicate_contributions_refused_before_posting(self):
+        identities, roster, contributions = make_ceremony()
+        contributions[4] = contributions[0]
+        board = BB.BulletinBoard(roster)
+        with self.assertRaises(A.TransportError):
+            run(board, identities, roster, contributions)
+        self.assertEqual(len(board), 0)
+
+    def test_board_roster_mismatch_refused(self):
+        identities, roster, contributions = make_ceremony()
+        other_roster = A.Roster.from_identities(
+            b"someone-elses-ceremony", identities)
+        board = BB.BulletinBoard(other_roster)
+        with self.assertRaises(A.TransportError):
+            run(board, identities, roster, contributions)
+        self.assertEqual(len(board), 0)
+
+    def test_unpinned_identity_refused_before_posting(self):
+        identities, roster, contributions = make_ceremony()
+        identities[4] = A.Identity.generate(4, secret=555_555)
+        board = BB.BulletinBoard(roster)
+        with self.assertRaises(A.TransportError):
+            run(board, identities, roster, contributions)
+        self.assertEqual(len(board), 0)
+
+
+class TestExpectedPublicHashes(unittest.TestCase):
+    def test_wrong_expected_hash_aborts_delivery(self):
+        identities, roster, contributions = make_ceremony()
+        hashes = {c.dealer_index:
+                  A.contribution_public_hash(c)
+                  for c in contributions}
+        hashes[2] = hashlib.sha256(b"other transcript").digest()
+        with self.assertRaises(A.TransportError):
+            A.run_authenticated_dkg(
+                roster, identities, SESSION, T, N,
+                contributions=contributions,
+                expected_public_hashes=hashes)
+
+    def test_incomplete_expected_hashes_refused(self):
+        identities, roster, contributions = make_ceremony()
+        hashes = {c.dealer_index:
+                  A.contribution_public_hash(c)
+                  for c in contributions}
+        del hashes[5]
+        with self.assertRaises(A.TransportError):
+            A.run_authenticated_dkg(
+                roster, identities, SESSION, T, N,
+                contributions=contributions,
+                expected_public_hashes=hashes)
+
+
+class TestTranscriptCodec(unittest.TestCase):
+    def test_round_trip_and_strict_parse(self):
+        _, _, contributions = make_ceremony()
+        payload = DB.encode_transcript(contributions[0], T, N)
+        decoded = DB.decode_transcript(payload)
+        self.assertEqual(decoded["threshold"], T)
+        self.assertEqual(decoded["num_signers"], N)
+        self.assertEqual(decoded["dealer_index"], 1)
+        self.assertEqual(decoded["commitments"],
+                         contributions[0].commitments)
+        for bad in (b"", payload[:-1], payload + b"\x00",
+                    b"XXXXXXXX" + payload[8:]):
+            with self.assertRaises(A.TransportError):
+                DB.decode_transcript(bad)
+
+    def test_out_of_range_pop_response_refused_both_ways(self):
+        _, _, contributions = make_ceremony()
+        bad = replace(contributions[0], pop_response=F._N)
+        with self.assertRaises(A.TransportError):
+            DB.encode_transcript(bad, T, N)
+        payload = bytearray(
+            DB.encode_transcript(contributions[0], T, N))
+        payload[-32:] = F._N.to_bytes(32, "big")
+        with self.assertRaises(A.TransportError):
+            DB.decode_transcript(bytes(payload))
+
+    def test_board_hash_missing_entry_refused(self):
+        identities, roster, _ = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        with self.assertRaises(A.TransportError):
+            DB.board_public_hash(board, dealer_index=1,
+                                 threshold=T, num_signers=N)
+
+
+if __name__ == "__main__":
+    unittest.main()

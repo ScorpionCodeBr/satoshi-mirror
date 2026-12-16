@@ -3325,8 +3325,33 @@
   pool, one shared range (no per-LP ranges/ticks/fee tiers),
   no rollup/token contracts/MEV model, TWAP windows are
   caller inputs not clocks, insurance collection has no
-  authorisation model. 22 new Python tests. Next attackable:
-  DKG transcripts on the bulletin board, or per-LP ranges.
+  authorisation model. 22 new Python tests. Next attackable
+  was DKG transcripts on the bulletin board (done below) or
+  per-LP ranges.
+- Emulated DKG transcripts on the bulletin board DONE
+  2026-12-16 (Mirror loop): `prototype/dkg_board.py` removes
+  the last common-view assumption in the oracle ceremony --
+  every dealer's public transcript (Feldman commitments +
+  proof of possession) is posted write-once to the bulletin
+  board before any share is delivered, recipients check
+  shares against the hash derived from the board entry
+  (`run_authenticated_dkg` gained `expected_public_hashes`),
+  and a conflicting pre-posted transcript aborts as
+  roster-verifiable equivocation with no output. Dealer
+  value faults keep chilldkg semantics: bad proof of
+  possession or shares not matching the posted commitments
+  disqualify by name in finalisation, faulty transcript
+  auditable on the board; only a shape-malformed transcript
+  (wrong commitment count, non-point, out-of-range PoP
+  response) aborts, before any post. End-to-end: board-fixed
+  ceremony signs an mSPY attestation the existing verifier
+  accepts. Honest limits in the module: in-process
+  board/channels, generation order not enforced so
+  rushing/abort bias is not prevented beyond the PoP (a real
+  ceremony needs commit-then-reveal with deadlines), forked
+  board views detectable only via compared snapshots,
+  throwaway keys. 14 new Python tests. Next attackable:
+  per-LP AMM ranges, or commit-then-reveal DKG rounds.
 - First AMM pools live: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC.
   Public testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,

@@ -85,9 +85,18 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   prefix-compatible or the fork sequence is named. Resharing
   posts each valid dealer's transcript to the board before
   delivery and recipients check subshares against the
-  board-derived hash. Still emulation: in-process channels
+  board-derived hash. The DKG ceremony does the same:
+  `prototype/dkg_board.py` (2026-12-16) posts every dealer's
+  public transcript (commitments + proof of possession)
+  write-once before any share is delivered, recipients check
+  shares against the board-derived hash, and bad-PoP or
+  bad-share dealers are disqualified by name with their
+  faulty transcript auditable on the board. Still emulation:
+  in-process channels
   and board, no consensus or deadlines, a board can withhold
-  or fork (fork detectable only via compared snapshots).
+  or fork (fork detectable only via compared snapshots), and
+  DKG generation order is not enforced, so rushing/abort bias
+  is not prevented beyond the proof of possession.
   The operator set
   itself -- identities, bonds, removal votes, rotation
   schedule -- is not built.
