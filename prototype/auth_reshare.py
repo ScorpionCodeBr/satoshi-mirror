@@ -46,12 +46,17 @@ Honest limits -- emulation, not deployment:
   operational layer, Python curve math is not constant-time,
   throwaway keys only.
 - The public transcript (old commitments, dealer commitments,
-  quorum) is assumed to be a common view every participant sees
-  identically; an authenticated broadcast bulletin board for it
-  is a later slice. The payload hash stops a dealer delivering
-  subshares for a different transcript than the one recipients
-  check against, but does not by itself make everyone check
-  against the same transcript.
+  quorum) is a common view only when the caller supplies the
+  bulletin board (bulletin_board.py): each valid dealer's
+  transcript is posted under a write-once slot before delivery
+  and recipients check subshares against the hash derived from
+  the board entry, so a dealer equivocating between board and
+  delivery -- or pre-posting a different transcript -- aborts
+  the ceremony. Without a board the transcript is still an
+  assumed common view, as before. Even with a board, a forked
+  board view is detectable only when participants gossip and
+  compare snapshots (bulletin_board.check_common_view); the
+  board can also withhold, which stalls delivery fail-closed.
 - No complaint deadlines or timeouts: a silent dealer is named
   by the coordinator only when the deal hook returns nothing;
   a relay that drops frames stalls delivery, fail-closed.
@@ -65,6 +70,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import auth_transport as A  # noqa: E402
+import bulletin_board as BB  # noqa: E402
 import frost_oracle as F  # noqa: E402
 import reshare as RS  # noqa: E402
 
@@ -86,21 +92,144 @@ def subshare_public_hash(contribution, quorum, old_public,
     """Hash of the public transcript a subshare must verify
     against: old group point and parameters, dealing quorum,
     new parameters, dealer index and dealer commitments."""
+    return _public_hash(contribution.dealer_index,
+                        contribution.commitments, quorum,
+                        old_public, new_threshold, new_num_signers)
+
+
+def _public_hash(dealer_index, commitments, quorum, old_public,
+                 new_threshold, new_num_signers):
     digest = hashlib.sha256()
     digest.update(_DOMAIN + b"subshare-public")
     digest.update(F._compress(old_public.group_point))
     for value in (old_public.threshold, old_public.num_signers,
                   new_threshold, new_num_signers,
-                  contribution.dealer_index):
+                  dealer_index):
         digest.update(A._u32(value))
     quorum = tuple(sorted(quorum))
     digest.update(A._u32(len(quorum)))
     for index in quorum:
         digest.update(A._u32(index))
-    digest.update(A._u32(len(contribution.commitments)))
-    for commitment in contribution.commitments:
+    digest.update(A._u32(len(commitments)))
+    for commitment in commitments:
         digest.update(F._compress(commitment))
     return digest.digest()
+
+
+_TRANSCRIPT_MAGIC = b"SMRSTR01"
+
+
+def transcript_slot(quorum, dealer_index):
+    """Write-once board slot for one dealer's public transcript
+    in one dealing quorum. A re-deal with a fresh quorum is a
+    different slot; the same quorum re-posting is idempotent
+    only for the identical transcript."""
+    return (b"reshare-transcript/"
+            + b",".join(str(i).encode() for i in sorted(quorum))
+            + b"/" + str(dealer_index).encode())
+
+
+def encode_transcript(contribution, quorum, old_public,
+                      new_threshold, new_num_signers):
+    """Canonical public-transcript payload posted to the board:
+    everything subshare_public_hash binds, in the open, so any
+    reader can re-derive the hash recipients check against."""
+    out = [_TRANSCRIPT_MAGIC, F._compress(old_public.group_point)]
+    for value in (old_public.threshold, old_public.num_signers,
+                  new_threshold, new_num_signers,
+                  contribution.dealer_index):
+        out.append(A._u32(value))
+    quorum = tuple(sorted(quorum))
+    out.append(A._u32(len(quorum)))
+    out.extend(A._u32(i) for i in quorum)
+    out.append(A._u32(len(contribution.commitments)))
+    out.extend(F._compress(c) for c in contribution.commitments)
+    return b"".join(out)
+
+
+def decode_transcript(payload):
+    """Strict inverse of encode_transcript. Returns a dict;
+    commitments come back as validated curve points."""
+    fixed = len(_TRANSCRIPT_MAGIC) + 33 + 5 * 4 + 4
+    if not isinstance(payload, (bytes, bytearray)) \
+            or len(payload) < fixed + 4 \
+            or payload[:len(_TRANSCRIPT_MAGIC)] \
+            != _TRANSCRIPT_MAGIC:
+        raise A.TransportError("malformed board transcript")
+    offset = len(_TRANSCRIPT_MAGIC)
+    group_point = A._decompress_point(payload[offset:offset + 33])
+    offset += 33
+    values = []
+    for _ in range(5):
+        values.append(int.from_bytes(payload[offset:offset + 4],
+                                     "big"))
+        offset += 4
+    quorum_len = int.from_bytes(payload[offset:offset + 4], "big")
+    offset += 4
+    if quorum_len < 1 or len(payload) < offset + 4 * quorum_len + 4:
+        raise A.TransportError("malformed board transcript quorum")
+    quorum = tuple(int.from_bytes(payload[offset + 4 * i:
+                                           offset + 4 * i + 4],
+                                  "big")
+                   for i in range(quorum_len))
+    offset += 4 * quorum_len
+    if tuple(sorted(quorum)) != quorum \
+            or len(set(quorum)) != quorum_len:
+        raise A.TransportError("board transcript quorum unsorted")
+    commit_len = int.from_bytes(payload[offset:offset + 4], "big")
+    offset += 4
+    if commit_len < 1 \
+            or len(payload) != offset + 33 * commit_len:
+        raise A.TransportError(
+            "malformed board transcript commitments")
+    commitments = tuple(
+        A._decompress_point(payload[offset + 33 * i:
+                                    offset + 33 * i + 33])
+        for i in range(commit_len))
+    return {"group_point": group_point,
+            "old_threshold": values[0],
+            "old_num_signers": values[1],
+            "new_threshold": values[2],
+            "new_num_signers": values[3],
+            "dealer_index": values[4],
+            "quorum": quorum,
+            "commitments": commitments}
+
+
+def board_public_hash(board, *, dealer_operator_id, quorum,
+                      dealer_index, old_public, new_threshold,
+                      new_num_signers):
+    """The public-transcript hash as the BOARD states it.
+
+    Reads the dealer's write-once entry back, verifies the
+    whole snapshot against the roster, checks the transcript
+    names this ceremony's parameters and quorum, and derives
+    the hash from the board's commitments -- never from the
+    dealer's in-memory contribution. A missing entry, a
+    transcript for other parameters, or a snapshot that does
+    not verify aborts with TransportError.
+    """
+    entry = board.get(dealer_operator_id,
+                      transcript_slot(quorum, dealer_index))
+    if entry is None:
+        raise A.TransportError(
+            f"dealer operator {dealer_operator_id} has no "
+            f"transcript on the board for quorum {tuple(quorum)}")
+    BB.verify_snapshot(board.roster, board.snapshot())
+    transcript = decode_transcript(entry.payload)
+    if transcript["group_point"] != old_public.group_point \
+            or transcript["old_threshold"] != old_public.threshold \
+            or transcript["old_num_signers"] \
+            != old_public.num_signers \
+            or transcript["new_threshold"] != new_threshold \
+            or transcript["new_num_signers"] != new_num_signers \
+            or transcript["dealer_index"] != dealer_index \
+            or transcript["quorum"] != tuple(sorted(quorum)):
+        raise A.TransportError(
+            "board transcript does not name this ceremony")
+    return _public_hash(dealer_index, transcript["commitments"],
+                        quorum, old_public, new_threshold,
+                        new_num_signers)
 
 
 def encode_subshare_payload(session_id, contribution, recipient_index,
@@ -228,7 +357,7 @@ def _check_operator_map(mapping, indices, what):
 def run_authenticated_reshare(old_key_packages, new_threshold,
                               new_num_signers, *, roster, identities,
                               session_id, dealer_operator_ids,
-                              recipient_operator_ids, deal=None):
+                              recipient_operator_ids, deal=None, board=None):
     """Full resharing with authenticated subshare delivery.
 
     ``dealer_operator_ids`` maps each available old share index to
@@ -241,10 +370,19 @@ def run_authenticated_reshare(old_key_packages, new_threshold,
     itself crosses no channel. Dealer faults keep the reshare.py
     semantics (named, excluded, re-dealt with a fresh quorum);
     transport faults abort with TransportError and no output.
-    ``deal`` is the reshare.py test hook.
+    ``deal`` is the reshare.py test hook. ``board``, when
+    given, is a bulletin_board.BulletinBoard over the same
+    roster: each valid dealer's public transcript is posted
+    write-once before delivery and subshares are checked
+    against the board-derived hash, so dealer equivocation
+    between board and delivery aborts the ceremony.
     """
     RS._check_new_params(new_threshold, new_num_signers)
     session_id = A._check_session_id(session_id)
+    if board is not None and board.roster.hash != roster.hash:
+        raise A.TransportError(
+            "bulletin board roster does not match the ceremony "
+            "roster")
     if roster.context != reshare_roster_context(session_id):
         raise A.TransportError(
             "roster context does not bind this ceremony session; "
@@ -327,12 +465,36 @@ def run_authenticated_reshare(old_key_packages, new_threshold,
             if reason is not None:
                 fault = (kp.index, reason)
                 break
+            public_hash = None
+            if board is not None:
+                dealer_operator = dealer_operator_ids[kp.index]
+                board.post(
+                    identities[dealer_operator],
+                    transcript_slot(quorum, kp.index),
+                    encode_transcript(contribution, quorum,
+                                      old_public, new_threshold,
+                                      new_num_signers))
+                public_hash = board_public_hash(
+                    board, dealer_operator_id=dealer_operator,
+                    quorum=quorum, dealer_index=kp.index,
+                    old_public=old_public,
+                    new_threshold=new_threshold,
+                    new_num_signers=new_num_signers)
+                if not hmac.compare_digest(
+                        public_hash,
+                        subshare_public_hash(
+                            contribution, quorum, old_public,
+                            new_threshold, new_num_signers)):
+                    raise A.TransportError(
+                        f"dealer {kp.index} delivered commitments "
+                        f"differ from its board transcript")
             contributions.append(
                 _deliver(contribution, quorum, old_public,
                          new_threshold, new_num_signers, roster,
                          identities, session_id,
                          dealer_operator_ids,
-                         recipient_operator_ids))
+                         recipient_operator_ids,
+                         public_hash=public_hash))
         if fault is not None:
             excluded.append(fault)
             continue
@@ -346,15 +508,17 @@ def run_authenticated_reshare(old_key_packages, new_threshold,
 
 def _deliver(contribution, quorum, old_public, new_threshold,
              new_num_signers, roster, identities, session_id,
-             dealer_operator_ids, recipient_operator_ids):
+             dealer_operator_ids, recipient_operator_ids,
+             public_hash=None):
     """Move one dealer's subshares to the new set over
     authenticated channels; return the contribution as delivered
     (what recipients actually received, not what the dealer
     claims to have sent)."""
     dealer_operator = dealer_operator_ids[contribution.dealer_index]
-    public_hash = subshare_public_hash(
-        contribution, quorum, old_public, new_threshold,
-        new_num_signers)
+    if public_hash is None:
+        public_hash = subshare_public_hash(
+            contribution, quorum, old_public, new_threshold,
+            new_num_signers)
     delivered = {}
     for recipient_index in range(1, new_num_signers + 1):
         recipient_operator = recipient_operator_ids[recipient_index]

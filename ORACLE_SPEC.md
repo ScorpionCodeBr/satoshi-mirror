@@ -75,9 +75,19 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   channel), each payload bound to the session and to a hash of
   the public transcript including the dealing quorum, dealer
   faults named/excluded/re-dealt as in reshare.py and transport
-  faults aborting the ceremony with no output. Still emulation:
-  in-process channels, the public transcript is assumed a
-  common view (no authenticated broadcast bulletin board yet).
+  faults aborting the ceremony with no output. The common
+  view those transcripts need now exists in emulation:
+  `prototype/bulletin_board.py` (2026-12-16) is an append-only
+  hash-chained board of roster-signed, write-once-slot entries;
+  equivocation is refused with both signed entries as
+  roster-verifiable evidence, snapshots re-verify from the
+  roster alone, and gossiped snapshots must be
+  prefix-compatible or the fork sequence is named. Resharing
+  posts each valid dealer's transcript to the board before
+  delivery and recipients check subshares against the
+  board-derived hash. Still emulation: in-process channels
+  and board, no consensus or deadlines, a board can withhold
+  or fork (fork detectable only via compared snapshots).
   The operator set
   itself -- identities, bonds, removal votes, rotation
   schedule -- is not built.

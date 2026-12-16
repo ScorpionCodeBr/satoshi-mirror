@@ -3267,6 +3267,37 @@
   broadcast bulletin board is a later slice), no complaint
   deadlines, old-share erasure operational, throwaway keys.
   13 new Python tests.
+- Emulated authenticated bulletin board DONE 2026-12-16
+  (Mirror loop): `prototype/bulletin_board.py` removes the
+  common-view assumption above -- public ceremony material is
+  posted to an append-only hash-chained board where every
+  entry is signed by a roster-pinned operator identity and
+  binds the roster hash (ceremony context), sequence, author,
+  write-once slot, payload and previous entry hash. Identical
+  re-post is an idempotent retry; a different payload under
+  the same slot is equivocation, refused with both signed
+  entries as evidence verifiable against the roster pin
+  alone. Snapshots are portable bytes, re-verified from the
+  roster (contiguity, chain, pins, signatures, slot
+  uniqueness), and `check_common_view` requires gossiped
+  snapshots to be prefix-compatible, naming the first
+  diverging sequence as fork evidence. Wired into resharing:
+  `run_authenticated_reshare(board=...)` posts each valid
+  dealer's public transcript write-once before delivery and
+  recipients check subshares against the board-derived
+  transcript hash, so a pre-posted conflicting transcript
+  aborts the ceremony with no output; a faulty dealer's
+  invalid transcript is never posted and a re-deal posts
+  under fresh-quorum slots. End-to-end: rotation over the
+  board signs an mSPY attestation the existing verifier
+  accepts under the original pinned key. Honest limits in
+  the module: in-process board, no consensus/replication/
+  timestamps/deadlines, a board can withhold (fail-closed
+  stall) or fork views (detectable only when participants
+  gossip and compare snapshots; no canonical-fork rule),
+  roster trust operational, throwaway keys. 13 new Python
+  tests. Next attackable: first AMM pools emulated
+  (mSPY/qBTC) or DKG transcripts on the same board.
 - First AMM pools: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC. Public
   testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,
