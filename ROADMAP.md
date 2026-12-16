@@ -3434,8 +3434,40 @@
   Python tests. Next attackable: first AMM pools live on
   testnet (below), or fee tiers / tick grid if the design
   comparison needs them.
-- First AMM pools live: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC.
-  Public testnet, bug bounty.
+- Emulated first-pools deployment DONE 2026-12-16 (Mirror
+  loop): `prototype/amm_testnet.py` is the registry a testnet
+  deployment would instantiate -- the roadmap's three first
+  pools (mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC) deployed
+  atomically (exact launch set, all three or none) behind one
+  surface, with the cross-pool behaviour a single pool cannot
+  express. Halt isolation: the section 5.3 breaker is
+  per-asset, so an uncorroborated >10% move halts only that
+  pool's trading/deposits, never the venue's, and never LP
+  withdrawal anywhere. Atomic two-hop routing
+  (mSPY -> qBTC -> mAAPL): both legs execute or the first is
+  rolled back exactly, reserves and insurance accumulators
+  included; `quote_cross` runs the same legs on deep copies,
+  so the quote is the execution. One insurance sweep collects
+  every pool's 20% skim reporting per-symbol amounts plus the
+  qBTC total -- both the pooled and per-class views, deciding
+  neither (the owner's open decision). Success-criterion
+  measurement: caller-supplied logical ticks record each
+  seeded pool's |deviation| (halted pools still observe -- a
+  frozen off-peg spot is the depeg the criterion catches;
+  skipped ticks break a stretch; unobserved pools cannot pass
+  by silence), and `depeg_report` returns the longest >1%
+  stretch per pool against the caller's tick budget.
+  `launch_prices_from_usd` derives exact qBTC oracle prices
+  from registry USD closes over BTC/USD. Honest limits in the
+  module: no rollup/token contracts/public testnet/bug bounty
+  (external-actor items, post-v1.0 under the owner's rule), no
+  MEV model, oracle prices are caller inputs. 15 new Python
+  tests. Next attackable: first six assets emulated live
+  (below), or fee tiers / tick grid if the design comparison
+  needs them.
+- First AMM pools live on a public testnet with a bug bounty
+  (external actors; post-v1.0 limit under the owner's rule,
+  the emulated deployment above is the v1.0 form).
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,
   mMSFT, mQQQ); mMXRF11 second, as the FII and corporate-action proof.
 - Listing proposal flow live on testnet: bond, 7-day challenge,

@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Emulated first AMM pools deployment (Phase 2 testnet slice).
+
+ROADMAP.md Phase 2: "First AMM pools live: mSPY/qBTC,
+mAAPL/qBTC, mPETR4/qBTC. Public testnet, bug bounty." Under the
+owner's "only us and code" rule the deployment itself is
+emulated: this module is the registry a testnet deployment
+would instantiate -- several ``amm.AmmPool`` instances behind
+one surface, with the cross-pool behaviour a single pool
+cannot express:
+
+- **Halt isolation.** The section 5.3 circuit breaker is
+  per-asset: an uncorroborated >10% oracle move in mPETR4
+  halts that pool's trading and deposits, never the other
+  pools', and never LP withdrawal anywhere. One bad feed must
+  not freeze the whole venue.
+- **Atomic two-hop routing.** mSPY -> qBTC -> mAAPL executes
+  both legs or neither: if the second leg refuses (halted,
+  depeg guard, slippage, exhausted range) the first leg is
+  rolled back exactly, reserves and insurance accumulators
+  included. A half-executed cross trade would strand the
+  trader in qBTC they never asked to hold. ``quote_cross``
+  runs the same two legs on deep copies, so the quote is the
+  execution, not an approximation of it.
+- **One insurance sweep.** Each pool skims its 20% fee share
+  into its own accumulator (``amm.py``); the deployment
+  sweeps all pools in one call and reports per-symbol amounts
+  plus the qBTC total, so the fund's income is one auditable
+  number. Whether the fund is pooled or per-class is the
+  owner's open decision -- the sweep reports both views and
+  decides neither.
+- **Success-criterion measurement.** Phase 2 succeeds on "no
+  depeg >1% for >1 hour on any asset". The caller supplies a
+  logical tick (one tick = one observation; mapping ticks to
+  wall-clock hours is the caller's stated convention, not a
+  clock invented here) and ``observe(tick)`` records each
+  seeded pool's absolute deviation; ``depeg_report`` returns
+  the longest consecutive stretch above 100 bps per pool and
+  whether any stretch exceeds the caller's tick budget. A
+  halted pool still observes: its spot is frozen, and a frozen
+  off-peg spot is exactly the depeg the criterion exists to
+  catch. Ticks must not run backwards, and a skipped tick
+  breaks a stretch (unobserved time proves nothing).
+
+Honest limits -- emulation, not deployment: no rollup, no
+token contracts, no public testnet, no bug bounty (all
+post-v1.0 / external-actor items under the owner's rule), no
+MEV/ordering model, oracle prices are caller inputs, amounts
+are throwaway minor units, never real funds. The three launch
+symbols are the roadmap's; deploying a fourth pool is allowed
+by the registry (the listing flow that would gate it on
+testnet is a later Phase 2 slice), so the registry enforces
+uniqueness, not the launch list.
+"""
+
+import copy
+from dataclasses import dataclass
+from fractions import Fraction
+
+from amm import AmmError, AmmPool
+
+LAUNCH_SYMBOLS = ("mSPY", "mAAPL", "mPETR4")
+DEPEG_LIMIT_BPS = 100  # 1%, the Phase 2 success criterion
+
+
+@dataclass(frozen=True)
+class CrossQuote:
+    from_symbol: str
+    to_symbol: str
+    amount_in: int          # mASSET minor units of from_symbol
+    qbtc_mid: int           # qBTC minor units between the legs
+    amount_out: int         # mASSET minor units of to_symbol
+    leg1_fee: int
+    leg2_fee: int
+
+
+class AmmTestnet:
+    """Registry of emulated mASSET/qBTC pools (one per symbol)."""
+
+    def __init__(self):
+        self.pools = {}
+        self._observations = {}   # symbol -> list[(tick, abs_dev_bps)]
+        self._last_tick = None
+
+    # -- deployment --------------------------------------------------
+
+    def deploy(self, symbol, oracle_price, concentration=10):
+        if symbol in self.pools:
+            raise AmmError(
+                f"pool {symbol} already deployed; a second pool for "
+                "one asset would split depth and the depeg record")
+        pool = AmmPool(symbol, oracle_price,
+                       concentration=concentration)
+        self.pools[symbol] = pool
+        self._observations[symbol] = []
+        return pool
+
+    def deploy_launch_pools(self, oracle_prices, concentration=10):
+        """Deploy the roadmap's three first pools atomically.
+
+        ``oracle_prices`` maps each launch symbol to its qBTC
+        price (Fraction/int). All three or none: a partial
+        launch set is refused before anything is deployed.
+        """
+        missing = [s for s in LAUNCH_SYMBOLS if s not in oracle_prices]
+        extra = [s for s in oracle_prices if s not in LAUNCH_SYMBOLS]
+        if missing or extra:
+            raise AmmError(
+                f"launch set is exactly {LAUNCH_SYMBOLS}; "
+                f"missing={missing} extra={extra}")
+        for symbol in LAUNCH_SYMBOLS:
+            if symbol in self.pools:
+                raise AmmError(f"pool {symbol} already deployed")
+        # Construct all three first so a bad price deploys none.
+        built = {s: AmmPool(s, oracle_prices[s],
+                            concentration=concentration)
+                 for s in LAUNCH_SYMBOLS}
+        for symbol, pool in built.items():
+            self.pools[symbol] = pool
+            self._observations[symbol] = []
+        return dict(built)
+
+    def pool(self, symbol):
+        try:
+            return self.pools[symbol]
+        except KeyError:
+            raise AmmError(
+                f"no pool deployed for {symbol!r}; deployed: "
+                f"{sorted(self.pools)}") from None
+
+    # -- per-pool passthroughs ----------------------------------------
+
+    def add_liquidity(self, symbol, provider, amount_m, amount_q):
+        return self.pool(symbol).add_liquidity(
+            provider, amount_m, amount_q)
+
+    def remove_liquidity(self, symbol, provider, shares):
+        return self.pool(symbol).remove_liquidity(provider, shares)
+
+    def swap(self, symbol, direction, amount_in, min_out=1):
+        return self.pool(symbol).swap(direction, amount_in,
+                                      min_out=min_out)
+
+    def update_oracle(self, symbol, new_price, corroborated=False):
+        """Per-asset breaker: only this pool can halt."""
+        return self.pool(symbol).update_oracle(
+            new_price, corroborated=corroborated)
+
+    # -- atomic two-hop routing ---------------------------------------
+
+    def _cross_pools(self, from_symbol, to_symbol):
+        if from_symbol == to_symbol:
+            raise AmmError(
+                "cross trade needs two different assets; use swap() "
+                "for a single pool")
+        return self.pool(from_symbol), self.pool(to_symbol)
+
+    def quote_cross(self, from_symbol, to_symbol, amount_in):
+        """Exact two-hop quote on deep copies; state untouched."""
+        src, dst = self._cross_pools(from_symbol, to_symbol)
+        src, dst = copy.deepcopy(src), copy.deepcopy(dst)
+        leg1 = src.swap("m_to_q", amount_in)
+        leg2 = dst.swap("q_to_m", leg1.amount_out)
+        return CrossQuote(
+            from_symbol=from_symbol, to_symbol=to_symbol,
+            amount_in=amount_in, qbtc_mid=leg1.amount_out,
+            amount_out=leg2.amount_out,
+            leg1_fee=leg1.fee, leg2_fee=leg2.fee)
+
+    def swap_cross(self, from_symbol, to_symbol, amount_in, min_out=1):
+        """mASSET -> qBTC -> mASSET, both legs or neither.
+
+        Any refusal in either leg (halt, depeg guard, slippage
+        against ``min_out``, exhausted range) restores both
+        pools to their exact pre-trade state.
+        """
+        src, dst = self._cross_pools(from_symbol, to_symbol)
+        if isinstance(min_out, bool) or not isinstance(min_out, int) \
+                or min_out < 1:
+            raise AmmError(f"min_out must be an integer >= 1, "
+                           f"got {min_out!r}")
+        snapshot = (copy.deepcopy(src.__dict__),
+                    copy.deepcopy(dst.__dict__))
+        try:
+            leg1 = src.swap("m_to_q", amount_in)
+            leg2 = dst.swap("q_to_m", leg1.amount_out,
+                            min_out=min_out)
+        except AmmError:
+            src.__dict__, dst.__dict__ = snapshot
+            raise
+        return CrossQuote(
+            from_symbol=from_symbol, to_symbol=to_symbol,
+            amount_in=amount_in, qbtc_mid=leg1.amount_out,
+            amount_out=leg2.amount_out,
+            leg1_fee=leg1.fee, leg2_fee=leg2.fee)
+
+    # -- insurance -----------------------------------------------------
+
+    def sweep_insurance(self):
+        """Collect every pool's skimmed fees in one call.
+
+        Returns ``{"per_symbol": {symbol: (m, q)}, "total_q": q}``:
+        the per-symbol view serves a per-class fund, the qBTC
+        total a pooled one. The owner's pooled-vs-per-class
+        decision is not taken here.
+        """
+        per_symbol = {}
+        total_q = 0
+        for symbol in sorted(self.pools):
+            collected = self.pools[symbol].collect_insurance()
+            per_symbol[symbol] = collected
+            total_q += collected[1]
+        return {"per_symbol": per_symbol, "total_q": total_q}
+
+    # -- success-criterion measurement ---------------------------------
+
+    def observe(self, tick):
+        """Record every seeded pool's |deviation| at ``tick``.
+
+        Unseeded pools have no spot and are skipped (no depth,
+        no depeg claim either way). Ticks must strictly
+        increase; re-observing a tick would double-count it.
+        """
+        if isinstance(tick, bool) or not isinstance(tick, int):
+            raise AmmError(f"tick must be an integer, got {tick!r}")
+        if self._last_tick is not None and tick <= self._last_tick:
+            raise AmmError(
+                f"tick {tick} does not advance past "
+                f"{self._last_tick}; observations are append-only")
+        self._last_tick = tick
+        recorded = {}
+        for symbol, pool in self.pools.items():
+            if pool.total_shares == 0:
+                continue
+            deviation = abs(pool.deviation_bps())
+            self._observations[symbol].append((tick, deviation))
+            recorded[symbol] = deviation
+        return recorded
+
+    def depeg_report(self, max_stretch_ticks):
+        """Longest >1% stretch per pool vs the caller's budget.
+
+        A stretch is consecutive ticks (no gaps) with absolute
+        deviation above 100 bps. ``criterion_met`` is True only
+        if every deployed pool was observed at least once and
+        no stretch exceeds ``max_stretch_ticks`` -- an
+        unobserved pool cannot pass by silence.
+        """
+        if isinstance(max_stretch_ticks, bool) \
+                or not isinstance(max_stretch_ticks, int) \
+                or max_stretch_ticks < 0:
+            raise AmmError("max_stretch_ticks must be an integer >= 0")
+        per_symbol = {}
+        criterion_met = bool(self.pools)
+        for symbol in sorted(self.pools):
+            longest = current = 0
+            previous_tick = None
+            for tick, deviation in self._observations[symbol]:
+                if deviation > DEPEG_LIMIT_BPS:
+                    if previous_tick is not None \
+                            and tick == previous_tick + 1:
+                        current += 1
+                    else:
+                        current = 1
+                    longest = max(longest, current)
+                else:
+                    current = 0
+                previous_tick = tick
+            observed = len(self._observations[symbol])
+            per_symbol[symbol] = {
+                "observed_ticks": observed,
+                "longest_depeg_stretch": longest,
+            }
+            if observed == 0 or longest > max_stretch_ticks:
+                criterion_met = False
+        return {"per_symbol": per_symbol,
+                "max_stretch_ticks": max_stretch_ticks,
+                "criterion_met": criterion_met}
+
+    # -- status ---------------------------------------------------------
+
+    def status(self):
+        pools = {}
+        for symbol in sorted(self.pools):
+            pool = self.pools[symbol]
+            pools[symbol] = {
+                "seeded": pool.total_shares > 0,
+                "halted": pool.halted,
+                "halt_reason": pool.halt_reason,
+                "reserve_m": pool.reserve_m,
+                "reserve_q": pool.reserve_q,
+                "insurance_m": pool.insurance_m,
+                "insurance_q": pool.insurance_q,
+                "deviation_bps": (pool.deviation_bps()
+                                  if pool.total_shares else None),
+            }
+        return {"pools": pools,
+                "halted": sorted(s for s, p in self.pools.items()
+                                 if p.halted)}
+
+
+def launch_prices_from_usd(usd_prices, btc_usd):
+    """qBTC-per-mASSET oracle prices from USD closes and BTC/USD.
+
+    Exact Fraction division -- the registry's USD closes
+    (ASSET_REGISTRY.md) over the BTC/USD TWAP, no floats.
+    """
+    if isinstance(btc_usd, bool) \
+            or not isinstance(btc_usd, (int, Fraction)) \
+            or Fraction(btc_usd) <= 0:
+        raise AmmError(f"btc_usd must be a positive int/Fraction, "
+                       f"got {btc_usd!r}")
+    prices = {}
+    for symbol, usd in usd_prices.items():
+        if isinstance(usd, bool) \
+                or not isinstance(usd, (int, Fraction)) \
+                or Fraction(usd) <= 0:
+            raise AmmError(f"USD price for {symbol} must be a "
+                           f"positive int/Fraction, got {usd!r}")
+        prices[symbol] = Fraction(usd) / Fraction(btc_usd)
+    return prices
