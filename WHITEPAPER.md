@@ -805,10 +805,12 @@ an estimated GARCH or
 regime-switching fit, and scheduled crash/recovery
 hours take no cluster amplification) while asset
 jumps land exactly and do not propagate -- and spot/perp
-insurance sub-funds are separate emulations -- whether
-they share
-sub-funds in production is an open design question, not
-decided here. The default composed run passes with no draw
+insurance sub-funds are separate, in the emulations and in
+production alike: six sub-funds (spot A/B/C at 5% of class
+supply, perp A/B/C at 5% of class open notional), no
+cross-draw in either direction, residual haircuts staying in
+the book and class that booked the loss (tribunal
+2026-12-16, DECISIONS.md §5). The default composed run passes with no draw
 in any book (27 liquidations across spot and perps on the
 two-factor shared path with crash-amplified BTC/equity
 shock propagation and post-crash volatility/correlation
@@ -898,6 +900,16 @@ does not itself levy, and check your own obligations.
   their AMM swap fees, and pays only that class's shortfalls.
   Overflow above 7.5% of class supply sweeps to the
   treasury split that pays operators (DECISIONS.md §1).
+- **Spot and perp books never share a sub-fund** (tribunal
+  2026-12-16, DECISIONS.md §5): six sub-funds in all — spot A/B/C
+  at 5% of class supply, perp A/B/C at 5% of class open notional
+  (matched interest counted once) — with no cross-draw in either
+  direction. A perp gap haircuts the perp winning side of that
+  class, never spot holders who funded cover before perps existed
+  and never consented to leveraged-book risk; a spot gap never
+  reaches perp margin money. Perp open-interest caps rise only
+  once the perp sub-fund holds 5% of the new cap, mirroring the
+  spot seeding gate below.
 - The fund pays only the gap the collateral cannot: when a position
   is liquidated below 100% collateral (the §3.4 simultaneous shock),
   the fund covers the shortfall so redeemers are still made whole.
@@ -1017,7 +1029,8 @@ proponent/adversary/consensus record and concrete parameters are in
    and mXAU, then the rest of the first twelve with mNVDA last — each
    gated on 30 clean days and its class insurance sub-fund at target.
 5. **Insurance fund:** per-class sub-funds (A/B/C) at 5% of that
-   class's supply; no pooling across classes.
+   class's supply; no pooling across classes, and spot/perp books
+   hold separate sub-funds with no cross-draw (DECISIONS.md §5).
 6. **qBTC emergency pause:** narrow, 72-hour, exit-preserving pause on
    defined triggers (DECISIONS.md §6); redeem/burn/forced exit never
    halt. **Listing bond:** US$ 500 / 1,000 / 2,500 by class (A/B/C),

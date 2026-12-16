@@ -33,9 +33,13 @@ LAUNCH_WAVES = (("mSPY",), ("mAAPL", "mPETR4"), ("mMXRF11", "mXAU"),
                  "mEWZ", "mNVDA"))
 LAUNCH_GATE_CLEAN_DAYS = 30
 
-# 5. Insurance: per-class sub-funds (owner decision 2026-12-16), not pooled.
+# 5. Insurance: per-class sub-funds (owner decision 2026-12-16), not pooled,
+# and separate per book (tribunal 2026-12-16, DECISIONS.md section 5):
+# spot and perp never share a sub-fund and never draw across books.
 INSURANCE_SCOPE = "per_class"    # one sub-fund per asset class A/B/C
-INSURANCE_TARGET_BPS = 500       # 5% of that class's supply
+INSURANCE_BOOKS = ("spot", "perp")
+INSURANCE_SHARING = "separate_per_book_per_class"  # six sub-funds, no cross-draw
+INSURANCE_TARGET_BPS = 500       # 5% of class supply (spot) / open notional (perp)
 INSURANCE_OVERFLOW_BPS = 750     # sweep above 7.5% to treasury
 
 # 6. qBTC emergency pause.
@@ -183,6 +187,56 @@ def insurance_draw(subfund_cents, shortfall_cents):
         raise ValueError("amounts must be >= 0")
     paid = min(subfund_cents, shortfall_cents)
     return paid, shortfall_cents - paid
+
+
+def _check_book(book):
+    if book not in INSURANCE_BOOKS:
+        raise ValueError(f"unknown insurance book: {book!r}")
+
+
+def book_cap_raise_allowed(book, subfund_cents, new_cap_cents):
+    """Seeding gate for either book's own sub-fund, per class.
+
+    Spot: a class supply cap rises only once the spot sub-fund holds
+    5% of the new cap. Perp: a class open-interest cap rises only
+    once the perp sub-fund holds 5% of the new cap (matched open
+    interest counted once). Neither book's sub-fund can seed the
+    other's cap: the balance passed in must be that book's own.
+    """
+    _check_book(book)
+    return supply_cap_raise_allowed(subfund_cents, new_cap_cents)
+
+
+def insurance_draw_from_subfunds(subfunds, book, asset_class,
+                                 shortfall_cents):
+    """Draw a shortfall from its own (book, class) sub-fund only.
+
+    ``subfunds`` maps ``(book, asset_class)`` to integer cents.
+    Returns ``(paid, residual_haircut, new_subfunds)``; the input
+    mapping is not mutated and every other sub-fund -- the other
+    book's included -- is returned untouched, however large the
+    residual. A perp gap therefore haircuts the perp book, never
+    spot holders, and a spot gap never reaches perp margin money.
+    """
+    _check_book(book)
+    _check_class(asset_class)
+    _check_nonneg_cents("shortfall_cents", shortfall_cents)
+    if not isinstance(subfunds, dict):
+        raise ValueError("subfunds must be a dict keyed by "
+                         "(book, asset_class)")
+    for key, value in subfunds.items():
+        if (not isinstance(key, tuple) or len(key) != 2
+                or key[0] not in INSURANCE_BOOKS
+                or key[1] not in CLASSES):
+            raise ValueError(f"unknown sub-fund key: {key!r}")
+        _check_nonneg_cents(f"subfunds[{key!r}]", value)
+    key = (book, asset_class)
+    if key not in subfunds:
+        raise ValueError(f"missing sub-fund: {key!r}")
+    paid, residual = insurance_draw(subfunds[key], shortfall_cents)
+    new_subfunds = dict(subfunds)
+    new_subfunds[key] = subfunds[key] - paid
+    return paid, residual, new_subfunds
 
 
 def pause_decision(trigger, attesting_operators):

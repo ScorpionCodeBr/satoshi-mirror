@@ -112,6 +112,81 @@ class LaunchInsurancePauseBond(unittest.TestCase):
             with self.assertRaises(ValueError):
                 D.max_supported_cap_cents(bad)
 
+    def test_spot_and_perp_subfunds_are_separate(self):
+        self.assertEqual(D.INSURANCE_BOOKS, ("spot", "perp"))
+        self.assertEqual(D.INSURANCE_SHARING,
+                         "separate_per_book_per_class")
+
+    def test_perp_gap_never_draws_spot_subfund(self):
+        # Hand-computed, mirroring the perp_run fault injection:
+        # class A perp sub-fund US$ 20,000.00 (5% of 4 x US$ 100,000
+        # open notional), spot class A sub-fund US$ 50,000.00 (5% of
+        # US$ 1,000,000 supply). A US$ 60,000.00 perp shortfall pays
+        # the perp sub-fund out exactly and haircuts US$ 40,000.00
+        # inside the perp book; the spot sub-fund is untouched.
+        subfunds = {("spot", "A"): 50_000_00, ("perp", "A"): 20_000_00,
+                    ("spot", "B"): 10_000_00, ("perp", "B"): 10_000_00}
+        paid, residual, after = D.insurance_draw_from_subfunds(
+            subfunds, "perp", "A", 60_000_00)
+        self.assertEqual((paid, residual), (20_000_00, 40_000_00))
+        self.assertEqual(after[("perp", "A")], 0)
+        self.assertEqual(after[("spot", "A")], 50_000_00)
+        self.assertEqual(after[("spot", "B")], 10_000_00)
+        self.assertEqual(after[("perp", "B")], 10_000_00)
+        self.assertEqual(subfunds[("perp", "A")], 20_000_00)  # no mutation
+
+    def test_book_draw_boundaries_and_spot_direction(self):
+        subfunds = {("spot", "C"): 5_000_00, ("perp", "C"): 5_000_00}
+        # Exact cap: shortfall equal to the sub-fund, no haircut.
+        self.assertEqual(
+            D.insurance_draw_from_subfunds(subfunds, "spot", "C",
+                                           5_000_00)[:2],
+            (5_000_00, 0))
+        # One cent over: one cent of haircut, perp sub-fund intact.
+        paid, residual, after = D.insurance_draw_from_subfunds(
+            subfunds, "spot", "C", 5_000_01)
+        self.assertEqual((paid, residual), (5_000_00, 1))
+        self.assertEqual(after[("perp", "C")], 5_000_00)
+        # Zero shortfall pays and haircuts nothing.
+        self.assertEqual(
+            D.insurance_draw_from_subfunds(subfunds, "perp", "C", 0),
+            (0, 0, subfunds))
+
+    def test_book_cap_gate_and_invalid_inputs(self):
+        # Perp class A open-interest cap US$ 400,000.00 needs its own
+        # US$ 20,000.00 sub-fund (5%); one cent short refuses.
+        self.assertTrue(D.book_cap_raise_allowed(
+            "perp", 20_000_00, 400_000_00))
+        self.assertFalse(D.book_cap_raise_allowed(
+            "perp", 19_999_99, 400_000_00))
+        self.assertTrue(D.book_cap_raise_allowed("spot", 0, 0))
+        self.assertFalse(D.book_cap_raise_allowed("spot", 0, 1))
+        subfunds = {("spot", "A"): 50_000_00}
+        for bad_call in (
+                lambda: D.book_cap_raise_allowed("derivatives", 0, 0),
+                lambda: D.book_cap_raise_allowed("perp", -1, 0),
+                lambda: D.book_cap_raise_allowed("perp", True, 0),
+                lambda: D.insurance_draw_from_subfunds(
+                    subfunds, "derivatives", "A", 1),
+                lambda: D.insurance_draw_from_subfunds(
+                    subfunds, "spot", "D", 1),
+                lambda: D.insurance_draw_from_subfunds(
+                    subfunds, "perp", "A", 1),       # missing sub-fund
+                lambda: D.insurance_draw_from_subfunds(
+                    subfunds, "spot", "A", -1),
+                lambda: D.insurance_draw_from_subfunds(
+                    subfunds, "spot", "A", 1.0),
+                lambda: D.insurance_draw_from_subfunds(
+                    {("spot", "A"): -1}, "spot", "A", 1),
+                lambda: D.insurance_draw_from_subfunds(
+                    {("spot", "A"): True}, "spot", "A", 1),
+                lambda: D.insurance_draw_from_subfunds(
+                    {"spot-A": 1}, "spot", "A", 1),
+                lambda: D.insurance_draw_from_subfunds(
+                    [("spot", "A")], "spot", "A", 1)):
+            with self.assertRaises(ValueError):
+                bad_call()
+
     def test_pause_never_halts_exits(self):
         out = D.pause_decision("ec_break_demonstrated", 7)
         self.assertTrue(out["paused"])

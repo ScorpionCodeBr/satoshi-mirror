@@ -4418,6 +4418,42 @@
   spot/perp sub-fund sharing remains an open design
   question, launch gates unchanged. 2 new Python tests
   (963 total).
+- Spot/perp insurance sub-fund sharing CLOSED 2026-12-16
+  (Mirror loop, tribunal recorded in DECISIONS.md section 5):
+  the open question carried by the criterion entries above is
+  decided -- separate sub-funds per book and class, six in all
+  (spot A/B/C at 5% of class supply, perp A/B/C at 5% of class
+  open notional, matched interest counted once), no cross-draw
+  in either direction, residual haircuts staying in the book
+  and class that booked the loss. Numbers behind it: the perp
+  fault injection (mSPY +150% in one bucket) leaves a
+  ~US$ 60,448 shortfall on US$ 100,000 notional, exhausting the
+  US$ 20,056 class A perp sub-fund and haircutting ~US$ 40,393;
+  spot Class A at BTC -50% / asset +10% gaps to 81.8% CR, an
+  18.2%-of-supply shortfall against a 5% fund -- so a shared
+  fund's diversification is weakest exactly in the correlated
+  tail, a combined target locks the same total as the separate
+  pair, and sharing would let the Phase 4 leveraged book, with
+  no decided fee stream to replenish draws, spend cover spot
+  holders' fees built before perps existed. Capped cross-draw
+  from overflow was weighed and rejected for v1.0: it can move
+  at most the 2.5% of supply between the 5% target and the 7.5%
+  overflow sweep, small against those tail shortfalls, for
+  real coupling/audit cost; revisitable only after a decided
+  perp fee and clean perp history, by a new decision. Coded in
+  `prototype/decisions.py` (`INSURANCE_BOOKS`,
+  `INSURANCE_SHARING`, `book_cap_raise_allowed` -- perp
+  open-interest caps gated on the perp sub-fund holding 5% of
+  the new cap, mirroring the spot seeding gate -- and
+  `insurance_draw_from_subfunds`, which leaves every other
+  sub-fund untouched however large the residual); WHITEPAPER.md
+  sections 8/10.2 and the `criterion_run.py` framing updated --
+  the emulations already ran separate, so no run counts change.
+  Honest limits: the 5% perp target is the seeded emulation
+  convention now adopted as the rule, not a measured optimum;
+  no perp fee is decided, so how the perp sub-funds refill
+  after a draw is still open; launch gates unchanged. 4 new
+  Python tests (971 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

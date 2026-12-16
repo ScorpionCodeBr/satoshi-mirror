@@ -125,6 +125,41 @@ hardware, a supplier, a regulator, or any external actor.
   never printed away. Any draw pauses scaling for that class until a
   public post-mortem. Coverage math is unchanged: at 95% class ratio
   the 5% fund covers exactly; at 90% the residual haircut is 5%.
+- **Spot vs perp sharing (tribunal, 2026-12-16; closes the open
+  question recorded in `prototype/criterion_run.py` and WHITEPAPER.md
+  §8): separate sub-funds per book and class — six in all (spot
+  A/B/C, perp A/B/C), no cross-draw in either direction.** Spot
+  targets 5% of class supply; perp targets 5% of class open
+  notional (matched open interest counted once, as `perp_run.py`
+  seeds it), and a perp open-interest cap rises only once the perp
+  sub-fund holds 5% of the new cap, mirroring the spot seeding gate
+  (`book_cap_raise_allowed`, `insurance_draw_from_subfunds` in
+  `prototype/decisions.py`). Alternatives weighed: (a) one shared
+  sub-fund per class — capital-efficient only as diversification,
+  since a combined 5%-of-supply-plus-notional target locks the same
+  total as the separate pair, and the diversification is weakest in
+  the tail that matters: on the shared price path the same crash
+  hits both books at once, and the measured gaps are large against
+  either fund (perp fault injection, mSPY +150% in one bucket: the
+  short's ~US$ 60,448 shortfall on US$ 100,000 notional exhausts the
+  whole US$ 20,056 class A perp sub-fund and still haircuts
+  ~US$ 40,393; spot Class A at BTC −50% / asset +10% gaps to 81.8%
+  CR, an 18.2%-of-supply shortfall against a 5% fund). Sharing
+  would let the later, leveraged book (Phase 4, after 6 clean spot
+  months, with no decided perp fee stream to replenish what it
+  draws) spend cover that spot holders' fees built and that spot
+  holders never consented to risk — the same socialisation the
+  per-class decision rejected between classes. (b) Separate with
+  capped cross-draw from the donor's overflow only — bounded, since
+  the donor never falls below target, but the most it can ever move
+  is the 2.5% of supply between the 5% target and the 7.5% overflow
+  sweep, small against the 18–60% tail shortfalls above, while
+  adding coupling and audit surface between books. Rejected for
+  v1.0; revisitable only after a decided perp fee and clean perp
+  history, by a new decision. Residual haircuts stay where the
+  loss was booked: spot holders of that class, or the perp winning
+  side of that class — never the other book. Forwards/options keep
+  no insurance fund at all (fully collateralised, §8).
 
 ## 6. qBTC emergency pause
 

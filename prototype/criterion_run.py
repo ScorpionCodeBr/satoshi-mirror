@@ -91,15 +91,16 @@ Honest framing -- what this composition is not:
   mark premium and
   spot uncorroborated-print halts remain book/feed events
   in their drivers, not prices on the path.
-- Spot and perp insurance sub-funds are separate emulations
-  here, each seeded and drawn on independently. Whether the
-  two books share sub-funds in production -- so a perp draw
-  could drain what spot relies on, or vice versa -- is NOT
-  decided in this module and not decided anywhere yet; it is
-  recorded as an open design question. The per-class split
-  inside each book is the owner's decision; sharing across
-  books is a further question this run deliberately does not
-  invent an answer to.
+- Spot and perp insurance sub-funds are separate here, each
+  seeded and drawn on independently -- and that is now the
+  production rule too, not just the emulation shape: six
+  sub-funds (spot A/B/C at 5% of class supply, perp A/B/C at
+  5% of class open notional), no cross-draw in either
+  direction (tribunal 2026-12-16, DECISIONS.md section 5;
+  coded as ``insurance_draw_from_subfunds`` in
+  ``decisions.py``). A perp draw can never drain what spot
+  relies on, or vice versa; the residual haircut stays in
+  the book and class that booked the loss.
 - Nothing here launches anything: the perp launch gate (no
   perps before spot has 6 clean months) and the Phase 4-5
   forwards/options gates are unchanged. This is a judge over

@@ -143,8 +143,9 @@ into crypto (x4/3, then x7/6, then x13/12), a crypto
 crash 1/3 into equity (x7/6, then x13/12, then
 x25/24), assumed fractions averaging to 1/2, same in
 all three windows) clustering --
-with spot/perp sub-funds emulated separately (sharing
-them in production is an open design question).
+with spot/perp sub-funds separate in emulation and
+production alike -- six sub-funds, no cross-draw
+(DECISIONS.md section 5).
 
 ## Data flow — buying mPETR4 (AMM path)
 
