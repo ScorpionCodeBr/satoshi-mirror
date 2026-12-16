@@ -610,7 +610,7 @@ P2WSH, ML-DSA-65), the attestation format in
 through the same code; only the pinned key changes), and
 `simulate.py` as the math reference. Open decisions that stay
 with the project owner, not the operator: rollup choice, perp leverage
-cap, launch asset order, pooled vs per-class insurance fund,
+cap, launch asset order,
 qBTC emergency-pause trigger, listing-bond size, and the
 Taproot-vs-P2WSH default. Funding lesson: size any testnet mint
 to what its funding source can actually provide — the canonical

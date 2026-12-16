@@ -3449,8 +3449,9 @@
   included; `quote_cross` runs the same legs on deep copies,
   so the quote is the execution. One insurance sweep collects
   every pool's 20% skim reporting per-symbol amounts plus the
-  qBTC total -- both the pooled and per-class views, deciding
-  neither (the owner's open decision). Success-criterion
+  qBTC total, reported per symbol so it can be booked into the
+  per-class sub-funds (owner decision 2026-12-16: per-class,
+  not pooled). Success-criterion
   measurement: caller-supplied logical ticks record each
   seeded pool's |deviation| (halted pools still observe -- a
   frozen off-peg spot is the depeg the criterion catches;
@@ -3614,8 +3615,8 @@
   logical hours, seeded oracle path (not market data), no
   rollup/testnet/bug bounty, a draw is an input event --
   the liquidation engine that would produce one is not
-  modelled -- and pooled vs per-class fund stays the
-  owner's decision. 14 new Python tests (13 criterion/run,
+  modelled. (Insurance-fund scope decided 2026-12-16:
+  per-class sub-funds, not pooled.) 14 new Python tests (13 criterion/run,
   1 bounded-recentring). Next attackable: the emulated
   auto-liquidation / mint-redeem Mirror Chain slice, which
   is what would turn insurance draws from inputs into

@@ -55,10 +55,9 @@ data, and proves nothing about real prices; there is no
 rollup, no public testnet and no bug bounty (external-actor
 items, post-v1.0); an insurance draw is an input event --
 the liquidation engine that would produce one is not
-modelled here; whether the fund is pooled or per-class is
-the owner's decision and is not taken here (draws are
-recorded per symbol and totalled, which serves either
-view). Exact int/Fraction arithmetic throughout, no floats
+modelled here; the fund is per-class (owner decision
+2026-12-16), so draws recorded per symbol book against that
+symbol's class sub-fund. Exact int/Fraction arithmetic throughout, no floats
 near money, throwaway amounts, never real funds or mainnet.
 """
 

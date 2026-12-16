@@ -27,14 +27,15 @@ ROLLUP = {"dedicated": True, "proof_system": "hash-based STARK/FRI",
 # 3. Leverage cap (Phase 3 perpetuals only, after 6 clean spot months).
 LEVERAGE_CAP = {"A": 2, "B": 2, "C": 1}
 
-# 4. Launch order, gated wave by wave (30 clean days + sub-fund at target).
+# 4. Launch order, gated wave by wave (30 clean days + class sub-fund at target).
 LAUNCH_WAVES = (("mSPY",), ("mAAPL", "mPETR4"), ("mMXRF11", "mXAU"),
                 ("mMSFT", "mQQQ", "mBOVA11", "mVALE3", "mITUB4",
                  "mEWZ", "mNVDA"))
 LAUNCH_GATE_CLEAN_DAYS = 30
 
-# 5. Insurance: per-asset sub-funds.
-INSURANCE_TARGET_BPS = 500       # 5% of that asset's supply
+# 5. Insurance: per-class sub-funds (owner decision 2026-12-16), not pooled.
+INSURANCE_SCOPE = "per_class"    # one sub-fund per asset class A/B/C
+INSURANCE_TARGET_BPS = 500       # 5% of that class's supply
 INSURANCE_OVERFLOW_BPS = 750     # sweep above 7.5% to treasury
 
 # 6. qBTC emergency pause.

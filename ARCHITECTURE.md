@@ -144,7 +144,7 @@ User: 0.421053 BTC in qBTC
 ## Decisions (2026-12-15, see DECISIONS.md)
 
 - Rollup: dedicated Mirror Chain, hash-based proofs only.
-- Insurance fund: per-asset sub-funds (5% of that asset's supply).
+- Insurance fund: per-class sub-funds A/B/C (5% of that class's supply), never one pooled fund.
 - Perpetual leverage cap: 2x for Classes A/B, 1x for Class C.
 - Operator economics, launch order, qBTC pause and listing bond:
   decided in DECISIONS.md, implemented in `prototype/decisions.py`.

@@ -108,16 +108,20 @@ hardware, a supplier, a regulator, or any external actor.
 - **Adversary:** Pooling socializes a Class C blow-up onto Class A
   holders and breaks the per-asset vault independence the architecture
   promises; per-class funds isolate classes but still mix assets.
-- **Consensus:** **Per-asset sub-funds.** Each asset's sub-fund targets
-  5% of that asset's supply, is funded by that asset's fee share (50% of
-  its mint/redeem fees, 20% of its AMM swap fees), and pays only that
-  asset's shortfall. Supply caps for an asset do not rise until its
-  sub-fund holds 5% of the new cap (seeding gate, per asset). Overflow
-  above 7.5% of supply sweeps to the treasury split (§1) so the fund
-  does not hoard. If a sub-fund is exhausted, the residual haircut is
-  pro-rata among that asset's holders only — transparent, pre-stated,
-  never printed away. Any draw pauses scaling for that asset until a
-  public post-mortem. Coverage math is unchanged: at 95% system ratio
+- **Consensus:** **Per-class sub-funds, not one pooled fund** (owner
+  decision 2026-12-16, confirming the council's separate-sub-funds
+  direction at class granularity). Each asset class (A/B/C) has its own
+  sub-fund targeting 5% of that class's aggregate synthetic supply,
+  funded by that class's fee share (50% of its assets' mint/redeem
+  fees, 20% of their AMM swap fees), and paying only that class's
+  shortfalls — a Class C blow-up never draws on Class A holders.
+  Supply caps for a class do not rise until its sub-fund holds 5% of
+  the new class cap (seeding gate, per class). Overflow above 7.5% of
+  class supply sweeps to the treasury split (§1) so the fund does not
+  hoard. If a class sub-fund is exhausted, the residual haircut is
+  pro-rata among that class's holders only — transparent, pre-stated,
+  never printed away. Any draw pauses scaling for that class until a
+  public post-mortem. Coverage math is unchanged: at 95% class ratio
   the 5% fund covers exactly; at 90% the residual haircut is 5%.
 
 ## 6. qBTC emergency pause

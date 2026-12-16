@@ -26,9 +26,9 @@ cannot express:
   into its own accumulator (``amm.py``); the deployment
   sweeps all pools in one call and reports per-symbol amounts
   plus the qBTC total, so the fund's income is one auditable
-  number. Whether the fund is pooled or per-class is the
-  owner's open decision -- the sweep reports both views and
-  decides neither.
+  number. The fund is per-class (owner decision 2026-12-16):
+  per-symbol amounts book into that symbol's class sub-fund;
+  the total is reporting only, never a pooled draw source.
 - **Success-criterion measurement.** Phase 2 succeeds on "no
   depeg >1% for >1 hour on any asset". The caller supplies a
   logical tick (one tick = one observation; mapping ticks to
@@ -312,9 +312,9 @@ class AmmTestnet:
         """Collect every pool's skimmed fees in one call.
 
         Returns ``{"per_symbol": {symbol: (m, q)}, "total_q": q}``:
-        the per-symbol view serves a per-class fund, the qBTC
-        total a pooled one. The owner's pooled-vs-per-class
-        decision is not taken here.
+        per-symbol amounts book into each symbol's class sub-fund
+        (per-class fund, owner decision 2026-12-16); ``total_q``
+        is a reporting total only, not a pooled fund.
         """
         per_symbol = {}
         total_q = 0

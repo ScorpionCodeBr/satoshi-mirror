@@ -78,8 +78,8 @@ first, the remainder is a recorded haircut — WP6).
 
 - The rollup choice (Alpen Strata vs Citrea vs custom BitVM2 rollup) —
   a decision for the project owner; Phase 1 has no rollup.
-- The perpetuals leverage cap, the launch asset order, pooled vs
-  per-class insurance fund, the qBTC emergency-pause trigger policy,
+- The perpetuals leverage cap, the launch asset order, the
+  qBTC emergency-pause trigger policy,
   and the listing-bond size — all decisions for the project owner; Phase 1
   touches none of them.
 - Threshold (7-of-11 FROST) oracle, auto-liquidation, mint/redeem on

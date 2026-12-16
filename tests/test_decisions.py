@@ -61,7 +61,8 @@ class LaunchInsurancePauseBond(unittest.TestCase):
         self.assertEqual(flat[-1], "mNVDA")
         self.assertEqual(len(flat), len(set(flat)))
 
-    def test_per_asset_insurance(self):
+    def test_per_class_insurance(self):
+        self.assertEqual(D.INSURANCE_SCOPE, "per_class")
         self.assertEqual(D.insurance_target_cents(1_000_000_00), 50_000_00)
         self.assertEqual(D.insurance_draw(50_000_00, 50_000_00), (50_000_00, 0))
         self.assertEqual(D.insurance_draw(50_000_00, 100_000_00),

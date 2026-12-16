@@ -752,11 +752,13 @@ does not itself levy, and check your own obligations.
 
 ### 10.2 Insurance fund
 
-- **Per-asset sub-funds, target 5% of that asset's supply** (decided
-  in DECISIONS.md §5), held in qBTC in a separate vault with the same
-  oracle set. Each sub-fund is funded by that asset's fee share: 50% of
-  its mint/redeem fees and 20% of its AMM swap fees, and pays only that
-  asset's shortfall. Overflow above 7.5% of supply sweeps to the
+- **Per-class sub-funds, target 5% of that class's supply** (owner
+  decision 2026-12-16; DECISIONS.md §5) — separate sub-funds for
+  Classes A/B/C, never one pooled fund. Held in qBTC in separate
+  vaults with the same oracle set. Each sub-fund is funded by that
+  class's fee share: 50% of its assets' mint/redeem fees and 20% of
+  their AMM swap fees, and pays only that class's shortfalls.
+  Overflow above 7.5% of class supply sweeps to the
   treasury split that pays operators (DECISIONS.md §1).
 - The fund pays only the gap the collateral cannot: when a position
   is liquidated below 100% collateral (the §3.4 simultaneous shock),
@@ -875,9 +877,9 @@ proponent/adversary/consensus record and concrete parameters are in
    above 2x requires a new decision and stress evidence.
 4. **Launch asset order:** mSPY, then mAAPL, then mPETR4, then mMXRF11
    and mXAU, then the rest of the first twelve with mNVDA last — each
-   gated on 30 clean days and its insurance sub-fund at target.
-5. **Insurance fund:** per-asset sub-funds at 5% of that asset's
-   supply; no pooling across assets or classes.
+   gated on 30 clean days and its class insurance sub-fund at target.
+5. **Insurance fund:** per-class sub-funds (A/B/C) at 5% of that
+   class's supply; no pooling across classes.
 6. **qBTC emergency pause:** narrow, 72-hour, exit-preserving pause on
    defined triggers (DECISIONS.md §6); redeem/burn/forced exit never
    halt. **Listing bond:** US$ 500 / 1,000 / 2,500 by class (A/B/C),
