@@ -555,17 +555,18 @@ if __name__ == "__main__":
     print("Perp margin = notional x (CR_target / leverage); liquidation at "
           "notional x (CR_liquidation / leverage). Same tiers, scaled.")
     notional = 10_000.0
-    for cls, lev in [("A", 3), ("B", 3), ("C", 2)]:
+    for cls, lev in [("A", 2), ("B", 2), ("C", 1)]:  # DECISIONS.md s.3 caps
         cr0, liq = CLASSES[cls]
         margin = notional * cr0 / lev
         liq_level = notional * liq / lev
         print(f"Class {cls}, {lev}x, US$ {notional:,.0f} notional: margin US$ {margin:,.2f}, "
               f"liquidation when margin value falls to US$ {liq_level:,.2f}")
-    assert abs(10_000.0 * 1.80 / 3 - 6_000.00) < 1e-9
-    assert abs(10_000.0 * 1.50 / 3 - 5_000.00) < 1e-9
-    assert abs(10_000.0 * 2.10 / 3 - 7_000.00) < 1e-9
-    assert abs(10_000.0 * 1.70 / 3 - 5_666.6666667) < 1e-6
-    assert abs(10_000.0 * 2.50 / 2 - 12_500.00) < 1e-9
+    assert abs(10_000.0 * 1.80 / 2 - 9_000.00) < 1e-9
+    assert abs(10_000.0 * 1.50 / 2 - 7_500.00) < 1e-9
+    assert abs(10_000.0 * 2.10 / 2 - 10_500.00) < 1e-9
+    assert abs(10_000.0 * 1.70 / 2 - 8_500.00) < 1e-9
+    assert abs(10_000.0 * 2.50 / 1 - 25_000.00) < 1e-9
+    assert abs(10_000.0 * 2.00 / 1 - 20_000.00) < 1e-9
 
     # --------------------------------------- (g) first-asset deep dives
     print("\n== (g) First-asset deep dives, live 8 Dec 2026 closes "

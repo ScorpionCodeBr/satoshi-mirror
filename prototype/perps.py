@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Emulated Phase 3 perpetuals: margin, 8-hour funding, liquidation.
+
+WHITEPAPER.md section 8 / DECISIONS.md section 3, decided
+parameters only: maximum 2x leverage for Classes A and B, 1x (no
+leverage) for Class C; required margin = notional x CR_target /
+leverage; liquidation when the margin value falls to notional x
+CR_liquidation / leverage (both on the entry notional, so the
+worked example is exact: class A 2x on US$ 10,000 needs
+US$ 9,000.00 and liquidates at US$ 7,500.00); funding every
+8 hours paid between longs and shorts. Perpetuals launch only in
+Phase 4, after spot has 6 clean months -- this module is the
+emulation that makes the design measurable before that gate, not
+a launch.
+
+Mechanics modelled:
+
+- Variation margin between matched sides. A price move transfers
+  PnL from the losing side's margin to the winning side's, pro
+  rata by units, but only on the matched open interest
+  (min(long units, short units)): unmatched interest has no
+  counterparty in this book, so it neither gains nor loses --
+  the engine never creates PnL from nothing, and
+  ``conservation_check`` proves it. A real book needs a market
+  maker / LP vault to take the unmatched side; that is a named
+  limit below, not silently assumed away.
+- Funding. Every 8 hours (logical hours, caller-supplied), the
+  premium (mark - oracle) / oracle is charged on the matched
+  notional at the oracle price: mark above oracle, longs pay
+  shorts; below, shorts pay longs. Pro rata by units on each
+  side, net zero across the book. The rate is clamped to
+  +/-1.00% per interval -- an emulation parameter proposed here,
+  not an owner decision -- so one manipulated mark print cannot
+  drain a margin account in a single interval. Settling funding
+  before 8 hours have elapsed since the symbol's last settlement
+  is refused.
+- Liquidation. Permissionless, at or below the liquidation level
+  (inclusive, as in the spot engine): prices settle first, then
+  the keeper takes the 1.00% bonus on entry notional from the
+  remaining margin and the owner keeps the rest. A gap through
+  zero margin is a modelled draw on that class's insurance
+  sub-fund only (per-class, owner decision 2026-12-16); the
+  residual is that class's haircut, never socialised. In a gap
+  the keeper bonus is capped by what exists (zero when margin is
+  negative), mirroring the spot engine.
+- Close releases the margin balance after settling at the
+  current price; a negative-margin position cannot close
+  voluntarily, it must be liquidated. Top-up is always allowed.
+
+All amounts are exact ``Fraction`` qBTC; prices are integer USD
+cents. Honest limits -- emulation only: no rollup or L1 movement,
+caller-supplied mark/oracle/BTC prices with no attestation
+verification, no order book or market maker for unmatched
+interest, no opening/closing fee (none is decided for perps),
+the funding clamp is proposed, not decided, logical hours not
+wall-clock, keeper latency/gas unmodelled (a real gap could draw
+where same-call settlement does not). Nothing here moves real
+money or touches mainnet.
+"""
+
+from fractions import Fraction
+
+try:
+    from prototype import decisions as D
+except ImportError:  # running inside prototype/ directly
+    import decisions as D
+
+FUNDING_INTERVAL_HOURS = 8
+# Proposed emulation parameter, not an owner decision: bound on
+# one interval's funding rate so a manipulated mark cannot drain
+# margin in a single settlement.
+MAX_FUNDING_BPS = 100          # +/-1.00% per 8 hours
+KEEPER_BONUS_BPS = 100         # 1.00% of notional (section 9.1)
+
+
+class PerpError(Exception):
+    pass
+
+
+class PerpPosition:
+    __slots__ = ("pid", "owner", "symbol", "asset_class", "side",
+                 "leverage", "units", "entry_asset_cents",
+                 "entry_notional_cents", "margin", "last_asset_cents",
+                 "opened_hour", "closed")
+
+    def __init__(self, pid, owner, symbol, asset_class, side, leverage,
+                 units, entry_asset_cents, entry_notional_cents, margin,
+                 opened_hour):
+        self.pid = pid
+        self.owner = owner
+        self.symbol = symbol
+        self.asset_class = asset_class
+        self.side = side                  # "long" or "short"
+        self.leverage = leverage
+        self.units = units                # Fraction
+        self.entry_asset_cents = entry_asset_cents
+        self.entry_notional_cents = entry_notional_cents
+        self.margin = margin              # qBTC, Fraction (may go < 0)
+        self.last_asset_cents = entry_asset_cents
+        self.opened_hour = opened_hour
+        self.closed = False
+
+
+class PerpEngine:
+    """One emulated perp book: positions, per-class insurance."""
+
+    def __init__(self):
+        self.positions = {}
+        self._next_pid = 1
+        self.insurance = {c: Fraction(0) for c in D.CLASSES}  # qBTC
+        self.events = []
+        self._last_funding_hour = {}   # symbol -> logical hour
+        self.unallocated_haircut = Fraction(0)  # qBTC, see liquidate
+        self._in = Fraction(0)
+        self._out = Fraction(0)
+
+    # -- helpers --------------------------------------------------
+    @staticmethod
+    def _check_prices(*prices):
+        if any(p <= 0 for p in prices):
+            raise PerpError("prices must be positive cents")
+
+    def _open(self, pid):
+        pos = self.positions.get(pid)
+        if pos is None or pos.closed:
+            raise PerpError(f"no open position {pid}")
+        return pos
+
+    def _book(self, symbol):
+        return [p for p in self.positions.values()
+                if not p.closed and p.symbol == symbol]
+
+    def margin_value_cents(self, pos, btc_usd_cents):
+        """Settled margin balance valued in cents at the BTC price."""
+        return pos.margin * btc_usd_cents
+
+    def liquidation_level_cents(self, pos):
+        return Fraction(D.perp_liquidation_level_cents(
+            pos.entry_notional_cents, pos.asset_class, pos.leverage))
+
+    def liquidatable(self, pos, btc_usd_cents):
+        """At/below the level on settled margin (call settle first)."""
+        if pos.closed:
+            return False
+        return (self.margin_value_cents(pos, btc_usd_cents)
+                <= self.liquidation_level_cents(pos))
+
+    # -- lifecycle ------------------------------------------------
+    def open(self, owner, symbol, asset_class, side, notional_cents,
+             leverage, btc_usd_cents, asset_usd_cents, hour=0):
+        """Post decided margin and open a long/short perp.
+
+        Margin is supplied from outside and booked as inflow.
+        Leverage above the class cap (2x A/B, 1x C) is refused.
+        Returns the new position id.
+        """
+        D._check_class(asset_class)
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        if side not in ("long", "short"):
+            raise PerpError(f"unknown side: {side!r}")
+        if notional_cents <= 0:
+            raise PerpError("notional must be positive")
+        if not isinstance(leverage, int) or isinstance(leverage, bool):
+            raise PerpError("leverage must be an integer")
+        try:
+            margin_cents = D.perp_margin_cents(
+                notional_cents, asset_class, leverage)
+        except ValueError as exc:
+            raise PerpError(str(exc)) from exc
+        margin = Fraction(margin_cents) / btc_usd_cents
+        self._in += margin
+        pid = self._next_pid
+        self._next_pid += 1
+        self.positions[pid] = PerpPosition(
+            pid, owner, symbol, asset_class, side, leverage,
+            Fraction(notional_cents) / asset_usd_cents,
+            asset_usd_cents, notional_cents, margin, hour)
+        self.events.append({"kind": "open", "pid": pid, "symbol": symbol,
+                            "class": asset_class, "side": side,
+                            "leverage": leverage,
+                            "notional_cents": Fraction(notional_cents),
+                            "margin_cents": Fraction(margin_cents)})
+        return pid
+
+    def top_up(self, pid, qbtc):
+        pos = self._open(pid)
+        if qbtc <= 0:
+            raise PerpError("top-up must be positive")
+        pos.margin += qbtc
+        self._in += qbtc
+        self.events.append({"kind": "top_up", "pid": pid,
+                            "symbol": pos.symbol, "qbtc": qbtc})
+
+    def seed_insurance(self, asset_class, qbtc):
+        """Book insurance sub-fund inflow (fees, in a live system)."""
+        D._check_class(asset_class)
+        if qbtc <= 0:
+            raise PerpError("insurance seed must be positive")
+        self.insurance[asset_class] += qbtc
+        self._in += qbtc
+
+    def close(self, pid, btc_usd_cents, asset_usd_cents):
+        """Settle at the current price and release the margin.
+
+        Refused when the settled margin is negative: that position
+        belongs to liquidation (and possibly the insurance draw),
+        not to a voluntary exit that walks away from the gap.
+        Returns qBTC paid to the owner.
+        """
+        pos = self._open(pid)
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
+        if pos.margin < 0:
+            raise PerpError("negative margin: liquidate, do not close")
+        paid = pos.margin
+        pos.margin = Fraction(0)
+        pos.closed = True
+        self._out += paid
+        self.events.append({"kind": "close", "pid": pid,
+                            "symbol": pos.symbol, "paid_qbtc": paid})
+        return paid
+
+    # -- variation margin -----------------------------------------
+    def settle(self, symbol, btc_usd_cents, asset_usd_cents):
+        """Transfer PnL since each position's last settled price.
+
+        Only matched open interest settles: longs collectively
+        gain/lose on min(long, short) units, shorts the opposite,
+        each side pro rata by units. Net zero by construction.
+        Returns total cents transferred to longs (negative: longs
+        paid shorts).
+        """
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        book = self._book(symbol)
+        long_units = sum((p.units for p in book if p.side == "long"),
+                         Fraction(0))
+        short_units = sum((p.units for p in book if p.side == "short"),
+                          Fraction(0))
+        matched = min(long_units, short_units)
+        to_longs = Fraction(0)
+        for pos in book:
+            delta = asset_usd_cents - pos.last_asset_cents
+            side_units = long_units if pos.side == "long" else short_units
+            if matched and side_units:
+                pnl_cents = (pos.units * delta * matched / side_units)
+                if pos.side == "short":
+                    pnl_cents = -pnl_cents
+                pos.margin += pnl_cents / btc_usd_cents
+                if pos.side == "long":
+                    to_longs += pnl_cents
+            pos.last_asset_cents = asset_usd_cents
+        if book:
+            self.events.append({"kind": "settle", "symbol": symbol,
+                                "asset_cents": asset_usd_cents,
+                                "matched_units": matched,
+                                "to_longs_cents": to_longs})
+        return to_longs
+
+    # -- funding ----------------------------------------------------
+    def funding_due_hour(self, symbol):
+        last = self._last_funding_hour.get(symbol)
+        return None if last is None else last + FUNDING_INTERVAL_HOURS
+
+    def settle_funding(self, symbol, btc_usd_cents, oracle_cents,
+                       mark_cents, hour):
+        """Settle one 8-hour funding interval for a symbol.
+
+        Rate = clamp((mark - oracle) / oracle, +/-MAX_FUNDING_BPS),
+        charged on the matched notional at the oracle price.
+        Positive rate: longs pay shorts. Refused before 8 hours
+        have elapsed since the symbol's previous settlement.
+        Returns a result dict (rate as exact Fraction of notional).
+        """
+        self._check_prices(btc_usd_cents, oracle_cents, mark_cents)
+        last = self._last_funding_hour.get(symbol)
+        if last is not None and hour < last + FUNDING_INTERVAL_HOURS:
+            raise PerpError(
+                f"funding for {symbol} not due until hour "
+                f"{last + FUNDING_INTERVAL_HOURS}")
+        book = self._book(symbol)
+        long_units = sum((p.units for p in book if p.side == "long"),
+                         Fraction(0))
+        short_units = sum((p.units for p in book if p.side == "short"),
+                          Fraction(0))
+        matched = min(long_units, short_units)
+        raw_rate = Fraction(mark_cents - oracle_cents, oracle_cents)
+        cap = Fraction(MAX_FUNDING_BPS, D.BPS)
+        rate = max(-cap, min(cap, raw_rate))
+        # Total cents longs pay shorts (negative: shorts pay longs).
+        total_cents = rate * matched * oracle_cents
+        for pos in book:
+            side_units = long_units if pos.side == "long" else short_units
+            if not matched or not side_units:
+                continue
+            share = total_cents * pos.units / side_units
+            if pos.side == "long":
+                pos.margin -= share / btc_usd_cents
+            else:
+                pos.margin += share / btc_usd_cents
+        self._last_funding_hour[symbol] = hour
+        result = {"kind": "funding", "symbol": symbol, "hour": hour,
+                  "rate": rate, "raw_rate": raw_rate,
+                  "clamped": rate != raw_rate,
+                  "matched_units": matched,
+                  "longs_pay_cents": total_cents}
+        self.events.append(result)
+        return result
+
+    # -- liquidation ------------------------------------------------
+    def liquidate(self, pid, btc_usd_cents, asset_usd_cents):
+        """Permissionless liquidation at/below the decided level.
+
+        Settles variation margin first. Keeper bonus 1.00% of
+        entry notional, capped by the margin that exists; owner
+        keeps any remainder; a negative margin draws on the class
+        sub-fund only, residual recorded as that class's haircut.
+        """
+        pos = self._open(pid)
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
+        if not self.liquidatable(pos, btc_usd_cents):
+            raise PerpError("position is above its liquidation level")
+        equity_cents = self.margin_value_cents(pos, btc_usd_cents)
+        bonus_cents = (Fraction(pos.entry_notional_cents)
+                       * KEEPER_BONUS_BPS / D.BPS)
+        draw_cents = Fraction(0)
+        haircut_cents = Fraction(0)
+        if equity_cents >= 0:
+            keeper_cents = min(equity_cents, bonus_cents)
+            owner_cents = equity_cents - keeper_cents
+        else:
+            keeper_cents = Fraction(0)
+            owner_cents = Fraction(0)
+            shortfall = -equity_cents
+            fund_cents = self.insurance[pos.asset_class] * btc_usd_cents
+            draw_cents = min(fund_cents, shortfall)
+            haircut_cents = shortfall - draw_cents
+            self.insurance[pos.asset_class] -= draw_cents / btc_usd_cents
+            # The draw funds the book, cancelling the negative
+            # margin the winning side was already credited against;
+            # it is not paid out twice. The residual haircut is
+            # charged to that winning side pro rata by units, so
+            # the loss lands where the profit was booked -- this
+            # class's counterparties, never another class.
+            winners = [p for p in self._book(pos.symbol)
+                       if p.pid != pos.pid and p.side != pos.side]
+            winner_units = sum((p.units for p in winners), Fraction(0))
+            if haircut_cents and winner_units:
+                for w in winners:
+                    w.margin -= (haircut_cents * w.units / winner_units
+                                 / btc_usd_cents)
+            elif haircut_cents:
+                # No counterparty left to charge (e.g. winners
+                # closed first): the deficit stays on the book,
+                # named, instead of vanishing from conservation.
+                self.unallocated_haircut += haircut_cents / btc_usd_cents
+        self._out += (keeper_cents + owner_cents) / btc_usd_cents
+        pos.margin = Fraction(0)
+        pos.closed = True
+        result = {"kind": "liquidation", "pid": pid,
+                  "symbol": pos.symbol, "class": pos.asset_class,
+                  "side": pos.side,
+                  "equity_cents": equity_cents,
+                  "keeper_cents": keeper_cents,
+                  "owner_cents": owner_cents,
+                  "draw_cents": draw_cents,
+                  "haircut_cents": haircut_cents}
+        self.events.append(result)
+        return result
+
+    def liquidate_all(self, prices):
+        """Liquidate every position at/below its level.
+
+        ``prices`` maps symbol -> (btc_usd_cents, asset_usd_cents).
+        """
+        results = []
+        for pid in sorted(self.positions):
+            pos = self.positions[pid]
+            if pos.closed or pos.symbol not in prices:
+                continue
+            btc, asset = prices[pos.symbol]
+            self.settle(pos.symbol, btc, asset)
+            if not pos.closed and self.liquidatable(pos, btc):
+                results.append(self.liquidate(pid, btc, asset))
+        return results
+
+    # -- accounting -------------------------------------------------
+    def open_interest_units(self, symbol, side):
+        return sum((p.units for p in self._book(symbol)
+                    if p.side == side), Fraction(0))
+
+    def conservation_check(self):
+        """Inflow == held + outflow, exactly. Raises if not.
+
+        Held includes negative margins (a gapped position owes the
+        book until liquidation draws insurance against it).
+        """
+        held = (sum((p.margin for p in self.positions.values()),
+                    Fraction(0))
+                + sum(self.insurance.values(), Fraction(0))
+                - self.unallocated_haircut)
+        if self._in != held + self._out:
+            raise PerpError(
+                f"conservation broken: in={self._in} held={held} "
+                f"out={self._out}")
+        return True

@@ -686,6 +686,27 @@ history (§13). The design, decided now so it can be argued with:
   US$ 9,000.00 of margin (10,000 × 180% / 2) and liquidates when the
   margin value falls to US$ 7,500.00 (10,000 × 150% / 2). Class B at
   2x: US$ 10,500.00 margin, liquidation at US$ 8,500.00.
+Emulated 2026-12-16 (`prototype/perps.py`): the decided margin
+and liquidation levels on entry notional (class A 2x on
+US$ 10,000 posts US$ 9,000.00 and liquidates at US$ 7,500.00,
+inclusive, keeper bonus 1.00% of notional), variation margin
+transferred between long and short margins on matched open
+interest only — unmatched interest has no counterparty in the
+book and neither gains nor loses, so the engine never creates
+PnL from nothing — and 8-hour funding at the mark premium over
+the oracle, charged on matched notional, longs paying shorts
+above the oracle and the reverse below, clamped to ±1.00% per
+interval (a proposed emulation parameter, not a decided one, so
+one manipulated mark cannot drain a margin account at a single
+settlement; settling early is refused). A gap through zero
+margin draws on that class's insurance sub-fund only, with the
+residual haircut charged to the winning side where the profit
+was booked. Honest limits: no order book or market maker for
+unmatched interest, no decided opening/closing fee, caller
+prices, logical hours — and the launch gate stands: no
+perpetuals before spot has 6 clean months, whatever the
+emulation shows.
+
 - **Forwards and options** (Phase 4–5): DLC-based forwards for
   hedging a known future exposure (an exporter, a fund rebalance),
   and cash-settled options on the most liquid mASSETs. Both are

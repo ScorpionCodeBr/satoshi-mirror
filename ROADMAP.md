@@ -3706,6 +3706,35 @@
   attackable: perps/funding in the emulated engine
   (section 8: 8-hour funding, leverage caps per
   DECISIONS.md section 3).
+- Perps/funding in the emulated engine DONE 2026-12-16 (Mirror
+  loop): `prototype/perps.py` implements section 8 under the
+  DECISIONS.md section 3 caps (2x A/B, 1x C; above-cap refused)
+  -- margin = notional x CR_target / leverage and liquidation
+  at notional x CR_liquidation / leverage on entry notional
+  (class A 2x US$ 10,000: US$ 9,000.00 margin, US$ 7,500.00
+  level, inclusive; BTC -20% flat also triggers at US$ 7,200),
+  keeper bonus 1.00% of notional, owner keeps the remainder,
+  top-up rescues, negative margin cannot close voluntarily.
+  Variation margin settles PnL between long/short margins pro
+  rata on matched open interest only -- unmatched interest
+  neither gains nor loses, no PnL is created from nothing,
+  conservation exact in every test. Funding every 8 logical
+  hours at the mark premium over the oracle on matched
+  notional (mark +0.50%: longs pay shorts US$ 50.00 on
+  US$ 10,000; discount reverses; early settlement refused),
+  clamped to +/-1.00% per interval as a proposed emulation
+  parameter, not an owner decision. A -95% gap draws the class
+  sub-fund only (US$ 300 of a US$ 500 shortfall), residual
+  US$ 200 haircut charged to the winning side; other classes
+  untouched. Also fixed stale pre-decision caps: `simulate.py`
+  section (f) and the Phase 3 line below still showed the old
+  3x/2x draft. Honest limits: no order book/market maker for
+  unmatched interest, no decided perp fee, caller prices,
+  logical hours, launch gate unchanged (no perps before 6
+  clean spot months). 18 new Python tests (892 total). Next
+  attackable: forwards/options fully-collateralised emulation
+  (section 8, Phase 4-5 design) or wiring perps into a long
+  funding/liquidation run.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
@@ -3718,7 +3747,8 @@
   liquidation and payout formulas.
 - Supply cap US$ 100,000 equivalent per asset, in immutable code.
 - Real BTC, real users, limited. mSPY + mAAPL + mPETR4 first.
-- Perpetuals design frozen (funding every 8h, max 3x A/B, 2x C),
+- Perpetuals design frozen (funding every 8h, max 2x A/B, 1x C
+  per DECISIONS.md section 3; emulated in `prototype/perps.py`),
   but not launched.
 
 ## Phase 4 — Scale only on evidence
