@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Decision-council parameters (DECISIONS.md, 2026-12-15).
+
+Pure functions, integer cents/sats/basis points, no I/O, no network.
+Emulation/design only: nothing here moves real money or touches mainnet.
+"""
+
+BPS = 10_000
+CLASSES = ("A", "B", "C")
+CR_TARGET_BPS = {"A": 18_000, "B": 21_000, "C": 25_000}
+CR_LIQUIDATION_BPS = {"A": 15_000, "B": 17_000, "C": 20_000}
+
+# 1. Operator economics: treasury-half split, bond tiers, slash rules.
+TREASURY_SPLIT_BPS = {"operators": 7_000, "infrastructure": 2_000,
+                      "audit_reserve": 1_000}
+OPERATOR_BOND_TIERS = ((100_000_00, 5_000_00), (1_000_000_00, 12_500_00),
+                       (None, 25_000_00))  # (cap cents, bond cents)
+OPERATOR_TESTNET_BOND_SATS = 1_000_000  # nominal 0.01 BTC, emulation only
+PROVABLE_FAULTS = ("double_sign", "contradicts_own_source")
+
+# 2. Rollup.
+ROLLUP = {"dedicated": True, "proof_system": "hash-based STARK/FRI",
+          "block_seconds": 2, "l1_batch_minutes": 10,
+          "max_fee_cents": 1, "forced_exit_days": 7,
+          "holds_user_btc": False, "admin_key": False}
+
+# 3. Leverage cap (Phase 3 perpetuals only, after 6 clean spot months).
+LEVERAGE_CAP = {"A": 2, "B": 2, "C": 1}
+
+# 4. Launch order, gated wave by wave (30 clean days + sub-fund at target).
+LAUNCH_WAVES = (("mSPY",), ("mAAPL", "mPETR4"), ("mMXRF11", "mXAU"),
+                ("mMSFT", "mQQQ", "mBOVA11", "mVALE3", "mITUB4",
+                 "mEWZ", "mNVDA"))
+LAUNCH_GATE_CLEAN_DAYS = 30
+
+# 5. Insurance: per-asset sub-funds.
+INSURANCE_TARGET_BPS = 500       # 5% of that asset's supply
+INSURANCE_OVERFLOW_BPS = 750     # sweep above 7.5% to treasury
+
+# 6. qBTC emergency pause.
+PAUSE_TRIGGERS = ("ec_break_demonstrated", "unexplained_vault_spend",
+                  "pqc_forgery_demonstrated")
+PAUSE_HALTS = ("qbtc_mint", "masset_mint")
+PAUSE_NEVER_HALTS = ("redeem", "burn", "top_up", "liquidation",
+                     "forced_exit")
+PAUSE_HOURS = 72
+PAUSE_ATTEST_THRESHOLD = 7       # of 11, to trigger
+PAUSE_EXTEND_THRESHOLD = 9       # of 11, to extend or resume
+
+# 7. Listing bond: USD-denominated by class, paid in BTC at the TWAP.
+LISTING_BOND_CENTS = {"A": 500_00, "B": 1_000_00, "C": 2_500_00}
+LISTING_SLASH_BPS = {"fraud": 10_000, "spam_or_incomplete": 2_500,
+                     "good_faith_no_list": 0}
+CHALLENGE_BOND_BPS = 1_000       # 10% of the listing bond
+
+
+def _check_class(asset_class):
+    if asset_class not in CLASSES:
+        raise ValueError(f"unknown asset class: {asset_class!r}")
+
+
+def _cents_to_sats(cents, btc_usd_cents):
+    if cents < 0 or btc_usd_cents <= 0:
+        raise ValueError("cents must be >= 0 and BTC price > 0")
+    return -(-cents * 100_000_000 // btc_usd_cents)  # ceil: bond never short
+
+
+def operator_bond_cents(total_supply_cap_cents):
+    if total_supply_cap_cents < 0:
+        raise ValueError("cap must be >= 0")
+    for cap, bond in OPERATOR_BOND_TIERS:
+        if cap is None or total_supply_cap_cents <= cap:
+            return bond
+    raise AssertionError("unreachable")
+
+
+def operator_pay(treasury_cents, valid_rounds):
+    """Split treasury revenue; operators paid pro-rata to valid rounds.
+
+    Returns dict with infrastructure/audit shares and per-operator cents.
+    Rounding remainder goes to audit_reserve so cents are conserved.
+    """
+    if treasury_cents < 0 or any(v < 0 for v in valid_rounds.values()):
+        raise ValueError("amounts and rounds must be >= 0")
+    pool = treasury_cents * TREASURY_SPLIT_BPS["operators"] // BPS
+    infra = treasury_cents * TREASURY_SPLIT_BPS["infrastructure"] // BPS
+    total_rounds = sum(valid_rounds.values())
+    per_operator = {op: (pool * rounds // total_rounds if total_rounds else 0)
+                    for op, rounds in valid_rounds.items()}
+    audit = treasury_cents - infra - sum(per_operator.values())
+    return {"operators": per_operator, "infrastructure": infra,
+            "audit_reserve": audit}
+
+
+def operator_month_status(missed_rounds, total_rounds):
+    if total_rounds <= 0 or not 0 <= missed_rounds <= total_rounds:
+        raise ValueError("invalid round counts")
+    missed_bps = missed_rounds * BPS // total_rounds
+    if missed_bps > 2_500:
+        return "remove_by_reshare"
+    if missed_bps > 1_000:
+        return "forfeit_month_pay"
+    return "paid"
+
+
+def slash_bps(fault):
+    """Only provable faults slash; honest outliers lose the round's pay."""
+    return 10_000 if fault in PROVABLE_FAULTS else 0
+
+
+def leverage_cap(asset_class):
+    _check_class(asset_class)
+    return LEVERAGE_CAP[asset_class]
+
+
+def perp_margin_cents(notional_cents, asset_class, leverage):
+    _check_class(asset_class)
+    if notional_cents < 0 or not 1 <= leverage <= LEVERAGE_CAP[asset_class]:
+        raise ValueError("leverage above cap for class")
+    return -(-notional_cents * CR_TARGET_BPS[asset_class]
+             // (BPS * leverage))
+
+
+def perp_liquidation_level_cents(notional_cents, asset_class, leverage):
+    _check_class(asset_class)
+    if notional_cents < 0 or not 1 <= leverage <= LEVERAGE_CAP[asset_class]:
+        raise ValueError("leverage above cap for class")
+    return (notional_cents * CR_LIQUIDATION_BPS[asset_class]
+            // (BPS * leverage))
+
+
+def insurance_target_cents(asset_supply_cents):
+    if asset_supply_cents < 0:
+        raise ValueError("supply must be >= 0")
+    return -(-asset_supply_cents * INSURANCE_TARGET_BPS // BPS)
+
+
+def insurance_overflow_cents(subfund_cents, asset_supply_cents):
+    """Amount above 7.5% of supply that sweeps to the treasury split."""
+    if subfund_cents < 0 or asset_supply_cents < 0:
+        raise ValueError("amounts must be >= 0")
+    ceiling = asset_supply_cents * INSURANCE_OVERFLOW_BPS // BPS
+    return max(0, subfund_cents - ceiling)
+
+
+def insurance_draw(subfund_cents, shortfall_cents):
+    """Pay only this asset's shortfall from its own sub-fund.
+
+    Returns (paid, residual_haircut) in cents; the residual is shared
+    pro-rata by that asset's holders only.
+    """
+    if subfund_cents < 0 or shortfall_cents < 0:
+        raise ValueError("amounts must be >= 0")
+    paid = min(subfund_cents, shortfall_cents)
+    return paid, shortfall_cents - paid
+
+
+def pause_decision(trigger, attesting_operators):
+    """Whether a trigger halts minting; exits are never halted."""
+    if trigger not in PAUSE_TRIGGERS:
+        return {"paused": False, "halts": (), "never_halts": PAUSE_NEVER_HALTS}
+    if not 0 <= attesting_operators <= 11:
+        raise ValueError("attesting operators must be 0..11")
+    paused = attesting_operators >= PAUSE_ATTEST_THRESHOLD
+    return {"paused": paused,
+            "halts": PAUSE_HALTS if paused else (),
+            "never_halts": PAUSE_NEVER_HALTS,
+            "hours": PAUSE_HOURS if paused else 0,
+            "extend_or_resume_threshold": PAUSE_EXTEND_THRESHOLD}
+
+
+def listing_bond_sats(asset_class, btc_usd_cents):
+    _check_class(asset_class)
+    return _cents_to_sats(LISTING_BOND_CENTS[asset_class], btc_usd_cents)
+
+
+def listing_slash_cents(asset_class, outcome):
+    _check_class(asset_class)
+    if outcome not in LISTING_SLASH_BPS:
+        raise ValueError(f"unknown listing outcome: {outcome!r}")
+    return LISTING_BOND_CENTS[asset_class] * LISTING_SLASH_BPS[outcome] // BPS
+
+
+def challenge_bond_cents(asset_class):
+    _check_class(asset_class)
+    return LISTING_BOND_CENTS[asset_class] * CHALLENGE_BOND_BPS // BPS

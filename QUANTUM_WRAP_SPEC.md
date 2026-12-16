@@ -36,9 +36,9 @@ Satoshi Mirror — every mASSET is minted against it.
 - **The rollup holds accounting only.** It never holds user bitcoin.
   A censored user can force-exit to L1 within 7 days with a proof of
   ownership.
-- **Rollup choice (open):** Alpen Strata vs Citrea vs a custom BitVM2
-  rollup. The qBTC design does not depend on the choice — but any
-  candidate must satisfy the proof-system requirement in §4: a
+- **Rollup choice (decided, DECISIONS.md §2):** dedicated Mirror Chain.
+  The qBTC design does not depend on any external chain — and the chain
+  must satisfy the proof-system requirement in §4: a
   pairing-based proof (Groth16/BN254) as the lock/settlement proof
   would reintroduce, inside the rollup, the same Shor exposure §5.1
   names on L1 (research/sota-quantum-custody.md §2.8).
@@ -137,7 +137,7 @@ What would actually protect the backing:
 quantum-resistant. It does not mean the backing is. This section
 exists so the design is never quoted as claiming otherwise.
 
-## 6. Migration policy (open decision)
+## 6. Migration and emergency-pause policy (decided 2026-12-15)
 
 - Full migration to PQC L1 addresses happens only when Bitcoin itself
   adopts them. Until then, the hybrid design above is the defense.
@@ -156,10 +156,12 @@ exists so the design is never quoted as claiming otherwise.
   any other spend (§5.1). Pre-signed migration transactions help
   only if broadcast before an attacker acts; they are preparation,
   not protection.
-- The trigger criteria for the emergency pause — who attests that a
-  "credibly demonstrated" quantum computer exists, and what evidence
-  counts — need a written policy, not a vibe. That policy is an open
-  decision for Phase 1 (see WHITEPAPER.md §14).
+- The emergency-pause policy is decided (DECISIONS.md §6): defined
+  triggers (reproducible break of the vault signature scheme attested
+  7-of-11 with anchored evidence, unexplained vault spend, or a
+  demonstrated post-quantum forgery), 72-hour automatic duration,
+  9-of-11 to extend or resume, and redeem/burn/top-up/liquidation/
+  forced exit never halt.
 - On migration, existing locks are re-locked into PQC vaults in
   batches, with the old vaults closed only after the new locks are
   proven on L1. No user action is required beyond a single signature.

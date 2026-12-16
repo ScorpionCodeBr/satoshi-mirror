@@ -358,8 +358,8 @@ assets; its upgrade path, fee schedule and circuit breakers answer to
 the protocol, not to a general-purpose L2's governance. The cost is
 real — a new chain is a new thing to secure — which is why the chain
 holds no bitcoin and every exit is provable on L1. The rollup choice
-(Alpen Strata vs Citrea vs a custom BitVM2 rollup) is still open (§14);
-the qBTC design above does not depend on it.
+is decided (DECISIONS.md §2): a dedicated Mirror Chain with hash-based
+proofs only; the qBTC design above does not depend on any external chain.
 
 ## 5. Oracle and settlement fixes
 
@@ -521,8 +521,10 @@ show:
 5. No insider-only pricing: if the price is only knowable to
    insiders, the asset cannot be mirrored.
 
-The proposer posts a **0.01 BTC bond**, slashed on spam or fraud
-(a fake ticker, fabricated volume, a dead source). A **7-day
+The proposer posts a **class-tiered listing bond** (DECISIONS.md §7:
+US$ 500 / 1,000 / 2,500 for Classes A / B / C, paid in BTC at the TWAP,
+crowdfundable), slashed 100% on fraud (a fake ticker, fabricated volume,
+a dead source) and 25% on spam or incomplete proposals. A **7-day
 challenge period** follows, during which anyone can contest the
 proposal with evidence; then an oracle-diversity review confirms the
 sources are genuinely independent (not two front-ends for the same
@@ -635,16 +637,17 @@ history (§13). The design, decided now so it can be argued with:
 
 - **Funding every 8 hours**, paid between longs and shorts to keep
   the perp price at the oracle price. No funding, no perp.
-- **Maximum 3x leverage**, and only for Class A and B; Class C caps
-  at 2x. The same liquidation tiers, scaled by leverage: required
-  margin = notional × (CR_target / leverage), liquidation when the
-  margin value falls to notional × (CR_liquidation / leverage).
-- Worked example, verified in `simulate.py`: a US$ 10,000 notional
-  3x long in Class A needs US$ 6,000.00 of margin (10,000 × 180% / 3)
-  and liquidates when the margin value falls to US$ 5,000.00
-  (10,000 × 150% / 3). Class B at 3x: US$ 7,000.00 margin,
-  liquidation at US$ 5,666.67. Class C at 2x: US$ 12,500.00 margin,
-  liquidation at US$ 10,000.00.
+- **Maximum 2x leverage for Classes A and B; Class C is 1x** (no
+  leverage) — decided in DECISIONS.md §3. The same liquidation tiers,
+  scaled by leverage: required margin = notional × (CR_target /
+  leverage), liquidation when the margin value falls to notional ×
+  (CR_liquidation / leverage). Raising any cap above 2x needs a new
+  decision, a stress simulation against the §3.4 table, and 6 clean
+  months of perpetual operation.
+- Worked example: a US$ 10,000 notional 2x long in Class A needs
+  US$ 9,000.00 of margin (10,000 × 180% / 2) and liquidates when the
+  margin value falls to US$ 7,500.00 (10,000 × 150% / 2). Class B at
+  2x: US$ 10,500.00 margin, liquidation at US$ 8,500.00.
 - **Forwards and options** (Phase 4–5): DLC-based forwards for
   hedging a known future exposure (an exporter, a fund rebalance),
   and cash-settled options on the most liquid mASSETs. Both are
@@ -661,7 +664,7 @@ history (§13). The design, decided now so it can be argued with:
 | Redeem | 0.10% | 50% insurance fund, 50% protocol treasury / LPs |
 | AMM swap | 0.05% | 80% LPs, 20% insurance fund |
 | Liquidation keeper bonus | 1.00% of liquidated notional | Keeper who performs the liquidation |
-| Listing bond (proposal) | 0.01 BTC, refundable | Slashed on spam/fraud, else returned on listing |
+| Listing bond (proposal) | US$ 500 / 1,000 / 2,500 by class (A/B/C), paid in BTC | 50% refunded on listing, 50% after 90 clean days; slashed on fraud/spam (DECISIONS.md §7) |
 
 There is no stability fee and no hedge-provider fee, because there is
 no hedge provider: the minter posts their own collateral. The cost of
@@ -726,9 +729,12 @@ does not itself levy, and check your own obligations.
 
 ### 10.2 Insurance fund
 
-- **Target: 5% of total synthetic supply**, held in qBTC in a
-  separate vault with the same oracle set. Funded by 50% of
-  mint/redeem fees and 20% of AMM swap fees.
+- **Per-asset sub-funds, target 5% of that asset's supply** (decided
+  in DECISIONS.md §5), held in qBTC in a separate vault with the same
+  oracle set. Each sub-fund is funded by that asset's fee share: 50% of
+  its mint/redeem fees and 20% of its AMM swap fees, and pays only that
+  asset's shortfall. Overflow above 7.5% of supply sweeps to the
+  treasury split that pays operators (DECISIONS.md §1).
 - The fund pays only the gap the collateral cannot: when a position
   is liquidated below 100% collateral (the §3.4 simultaneous shock),
   the fund covers the shortfall so redeemers are still made whole.
@@ -810,7 +816,7 @@ contact with a real market yet.
 | qBTC / Mirror Chain bug, sequencer censorship | Medium | Rollup holds no BTC; forced exit to L1 in 7 days; 2 audits before real BTC |
 | PQC migration risk (ML-DSA-65 key compromise, Bitcoin never adopts PQC) | Low–medium | Hybrid signatures, key rotation, emergency pause; honest scope in §4.3 |
 | Thin AMM pool for a new asset | Medium at launch | Mint/redeem backstop always available; pools launch in liquidity order |
-| Listing spam / fraudulent proposals | Medium | 0.01 BTC bond slashed on fraud, 7-day challenge, oracle-diversity review |
+| Listing spam / fraudulent proposals | Medium | class-tiered listing bond slashed on fraud (DECISIONS.md §7), 7-day challenge, oracle-diversity review |
 | Regulatory / tax, varies by jurisdiction | Uncertain | No fiat, no custodied underlying, no issuer holding funds; **holding or swapping mASSET does not remove tax or reporting duties where you live.** Legal review per jurisdiction before any public launch. Not legal or tax advice. |
 | A jurisdiction restricts trading of a mirrored asset | Medium for some assets | Protocol cannot be switched off per asset by a government, but local off-ramps can be. Users face local law; the protocol promises no access to the underlying. |
 
@@ -831,31 +837,28 @@ launches without its own oracle-diversity review. No perpetuals before
 spot has 6 clean months. Any insurance-fund draw stops scaling until a
 public post-mortem.
 
-## 14. Open decisions
+## 14. Decisions
 
-1. **Rollup:** Alpen Strata vs Citrea vs a custom BitVM2 rollup
-   (decides the bridge proof, not the vault, oracle or collateral
-   math). Inherited from Satoshi Dollar / Satoshi Forex DEX, still
-   open.
-2. **Perpetual leverage cap:** 3x proposed for Classes A/B, 2x for
-   Class C (§8). Whether 3x is the right ceiling — or 2x everywhere
-   at launch — needs a stress simulation against the §3.4 table
-   before Phase 3.
-3. **Launch asset order:** mSPY + mAAPL + mPETR4 proposed first (one
-   US index, one US mega-cap, one B3 mega-cap — the three audiences
-   in one launch). mMXRF11 second, as the FII proof. Order can change
-   if a community arrives first for another asset.
-4. **Insurance fund: pooled vs per-class.** v0.1 pools the fund
-   across assets (simpler, deeper). A per-class fund would isolate a
-   Class C blow-up from Class A holders, at the cost of thinner funds.
-   Needs modelling before Phase 3.
-5. **qBTC PQC migration timing:** rotate to full PQC L1 addresses
-   only when Bitcoin itself adopts them (§4.3). The trigger criteria
-   for the emergency pause — who attests a "credibly demonstrated"
-   quantum computer — need a written policy, not a vibe.
-6. **Listing bond size:** 0.01 BTC proposed. Too high and small
-   communities cannot propose; too low and spam is cheap. Revisit
-   with real proposal volume in Phase 2.
+Items 1–6 were decided by the decision council of 2026-12-15; the full
+proponent/adversary/consensus record and concrete parameters are in
+[DECISIONS.md](DECISIONS.md), implemented in `prototype/decisions.py`.
+
+1. **Operator economics:** no native token; treasury-half fee split
+   70/20/10 (operators / infrastructure / audit reserve), pay pro-rata
+   to valid rounds, USD-tiered bond, slashing only for provable faults.
+2. **Rollup:** dedicated Mirror Chain, hash-based proofs only, 2 s
+   blocks, 10 min L1 batches, 7-day forced exit, holds no user BTC.
+3. **Perpetual leverage cap:** 2x for Classes A/B, 1x for Class C;
+   above 2x requires a new decision and stress evidence.
+4. **Launch asset order:** mSPY, then mAAPL, then mPETR4, then mMXRF11
+   and mXAU, then the rest of the first twelve with mNVDA last — each
+   gated on 30 clean days and its insurance sub-fund at target.
+5. **Insurance fund:** per-asset sub-funds at 5% of that asset's
+   supply; no pooling across assets or classes.
+6. **qBTC emergency pause:** narrow, 72-hour, exit-preserving pause on
+   defined triggers (DECISIONS.md §6); redeem/burn/forced exit never
+   halt. **Listing bond:** US$ 500 / 1,000 / 2,500 by class (A/B/C),
+   paid in BTC, crowdfundable, tiered slashing.
 7. **Build or publish as a proposal first?** The Satoshi Dollar /
    Satoshi Forex DEX pattern was: whitepaper + simulation in public,
    invite contributors. The same pattern fits here, with phased caps

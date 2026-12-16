@@ -42,7 +42,7 @@ a real market yet.
 | Mirror Chain sequencer censorship | Medium | Medium | Forced exit to L1 in 7 days; rollup holds no BTC |
 | PQC migration risk (ML-DSA-65 key compromise; Bitcoin never adopts PQC) | Low–medium | Medium | Hybrid signatures; key rotation; emergency pause; honest scope in QUANTUM_WRAP_SPEC.md §5 |
 | ZK proof / BitVM2 bridge bug | Medium | High | Proof only, no custody; L1 vault conditions still apply; audit |
-| Listing spam / fraudulent proposals | Medium | Low | 0.01 BTC bond slashed on fraud; 7-day challenge; oracle-diversity review |
+| Listing spam / fraudulent proposals | Medium | Low | class-tiered listing bond (DECISIONS.md §7) slashed on fraud; 7-day challenge; oracle-diversity review |
 
 ## 5. Regulatory and legal risks
 

@@ -4,7 +4,7 @@ Proposed assets only. Nothing here is listed, tradable, or live.
 Listing requires the proposal process in WHITEPAPER.md §6.1: public
 ticker/ISIN, 2+ independent price sources, public corporate-action
 data, 90-day average daily volume above threshold (US$ 1M/day for
-equities/ETFs, R$ 500k/day for B3/FII), a 0.01 BTC bond, a 7-day
+equities/ETFs, R$ 500k/day for B3/FII), a class-tiered listing bond (DECISIONS.md §7), a 7-day
 challenge period, and an oracle-diversity review.
 
 ## 1. The first twelve (proposed)
@@ -116,7 +116,7 @@ Notes:
 
 ## 3. Proposal template
 
-A proposal is a public document posted with the 0.01 BTC bond
+A proposal is a public document posted with the class-tiered listing bond (DECISIONS.md §7)
 transaction. Copy this template:
 
 ```markdown

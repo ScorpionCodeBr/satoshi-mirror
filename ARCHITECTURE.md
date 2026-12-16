@@ -106,7 +106,7 @@ the quote and the path before confirming; it never silently switches
 to a worse path.
 
 **c) Perpetuals (Phase 3).**
-Funding every 8h, max 3x (Classes A/B) / 2x (Class C), margin =
+Funding every 8h, max 2x (Classes A/B) / 1x (Class C), margin =
 notional x (CR_target / leverage), liquidation at notional x
 (CR_liquidation / leverage). See WHITEPAPER.md §8.
 
@@ -141,8 +141,10 @@ User: 0.421053 BTC in qBTC
 - This architecture has **not** been audited. Treat it as a design to
   be broken, not as a system to trust with funds.
 
-## Open decisions
+## Decisions (2026-12-15, see DECISIONS.md)
 
-- Rollup: Alpen Strata vs Citrea vs custom BitVM2 rollup.
-- Insurance fund: pooled across assets (v0.1) vs per-class.
-- Perpetual leverage cap: 3x for A/B, 2x for C — or 2x everywhere.
+- Rollup: dedicated Mirror Chain, hash-based proofs only.
+- Insurance fund: per-asset sub-funds (5% of that asset's supply).
+- Perpetual leverage cap: 2x for Classes A/B, 1x for Class C.
+- Operator economics, launch order, qBTC pause and listing bond:
+  decided in DECISIONS.md, implemented in `prototype/decisions.py`.

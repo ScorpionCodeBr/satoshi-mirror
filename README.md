@@ -167,14 +167,15 @@ covering a gap to CR 95% exactly on a US$ 1M supply, and the AMM swap
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [SECURITY.md](SECURITY.md) | How to report vulnerabilities |
 
-## Open decisions
+## Decisions (2026-12-15)
 
-- **Rollup:** Alpen Strata vs Citrea vs a custom BitVM2 rollup.
-- **Perpetual leverage cap:** 3x proposed for Classes A/B, 2x for Class C — or 2x everywhere at launch?
-- **Launch asset order:** mSPY + mAAPL + mPETR4 proposed first, mMXRF11 second.
-- **Insurance fund:** pooled across assets (v0.1) vs per-class.
-- **qBTC PQC migration timing:** full PQC L1 addresses only when Bitcoin adopts them; the emergency-pause trigger policy still needs writing.
-- **Listing bond size:** 0.01 BTC proposed — revisit with real proposal volume in Phase 2.
+Operator economics, rollup, leverage cap, launch order, insurance fund,
+qBTC emergency pause and listing bond are decided in
+[DECISIONS.md](DECISIONS.md) (proponent/adversary/consensus, concrete
+parameters in `prototype/decisions.py`): dedicated hash-based-proof
+Mirror Chain; 2x leverage cap for Classes A/B and 1x for Class C;
+per-asset insurance sub-funds; gated launch mSPY -> mAAPL -> mPETR4 ->
+mMXRF11; class-tiered listing bond.
 
 ## Disclaimer
 

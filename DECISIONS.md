@@ -1,0 +1,161 @@
+# Satoshi Mirror — Decision council record (2026-12-15)
+
+Design only. No mainnet, no real money, no custodied underlying, price-only
+(no dividends, rents, coupons or interest), settlement in BTC/qBTC.
+Each item below records a proponent, an adversary, and the consensus that
+now governs the design. Parameters are implemented as pure, testable
+functions in `prototype/decisions.py` and pinned by
+`tests/test_decisions.py`. Emulation only: nothing here depends on physical
+hardware, a supplier, a regulator, or any external actor.
+
+## 1. Operator economics
+
+- **Proponent:** Pay the 11 oracle operators from protocol fees, require a
+  BTC bond, slash provable faults. No native token, no inflation: the
+  collateral and the fee asset are BTC, so a governance token would add a
+  second, endogenous risk asset (the exact failure the whitepaper rejects
+  for collateral).
+- **Adversary:** At guarded-launch volume the treasury half of the 0.10%
+  mint/redeem fee (0.05% of volume) cannot pay 11 independent operators;
+  a large bond centralizes the set to the wealthy; slashing for "bad
+  prices" punishes honest disagreement and is not provable.
+- **Consensus:** (a) Revenue split of the treasury half of mint/redeem
+  fees: 70% oracle operators, 20% sequencer/keeper infrastructure, 10%
+  audit/reserve. AMM fees keep their split (80% LPs, 20% insurance);
+  keeper liquidation bonus stays 1.00% of liquidated notional.
+  (b) Operator pay is pro-rata to *valid* rounds only: a round counts if
+  the operator's report was inside the 1% median band and part of an
+  accepted threshold attestation. Missing more than 10% of rounds in a
+  month forfeits that month's pay; missing more than 25% triggers
+  removal by resharing. (c) Bond is USD-denominated, paid in BTC at the
+  TWAP, tiered by the total supply cap it secures: US$ 5,000 up to a
+  US$ 100,000 cap, US$ 12,500 up to US$ 1,000,000, US$ 25,000 above.
+  Testnet/emulation bond is a nominal 0.01 BTC. (d) Slashing only for
+  provable faults — double-signing conflicting attestations for the same
+  round, or signing an attestation that contradicts the operator's own
+  published source data — 100% of bond, paid to the affected asset's
+  insurance sub-fund. Honest outliers lose pay for the round, never bond.
+  (e) Honest limit, stated not hidden: until fee volume covers operator
+  costs, caps stay at the guarded level; the formula distributes revenue,
+  it does not promise an income. No subsidy is invented.
+
+## 2. Rollup
+
+- **Proponent:** Build the dedicated Mirror Chain: 2-second blocks,
+  batch settlement to L1 every 10 minutes, hybrid post-quantum accounts
+  from genesis, hash-based (STARK/FRI) proofs only, forced exit to L1
+  within 7 days, and the rollup holds accounting only — never user BTC.
+- **Adversary:** A new chain is a new thing to secure; adopting an
+  existing general-purpose rollup would be faster, and a dispute-based
+  bridge design would avoid building a prover.
+- **Consensus:** Dedicated Mirror Chain with hash-based proofs. Existing
+  general-purpose rollups are rejected for this design because their
+  proof systems and account layers are pairing/elliptic-curve based
+  (Shor-exposed, QUANTUM_WRAP_SPEC.md §5.1) and their governance, fee
+  market and upgrade path answer to someone else; retrofitting 3.3 kB
+  post-quantum signatures is the hard part, not the easy part. A
+  dispute-based bridge is rejected as the primary path because, as built
+  today, that family verifies pairing-based proofs and cannot verify a
+  post-quantum signature. Parameters: 2 s blocks, 10 min L1 batches,
+  fees under US$ 0.01, forced-exit window 7 days, no admin key, no
+  upgrade proxy. Sequencer rotates among bonded operators (§1); a
+  censoring sequencer is bypassed by the forced exit, not trusted.
+  Emulated sequencer/prover behaviour counts toward v1.0; a production
+  prover, independent audit and any mainnet step are post-v1.0 limits
+  requiring a separate express decision.
+
+## 3. Leverage cap
+
+- **Proponent:** 3x for Classes A/B and 2x for Class C (whitepaper §8
+  draft): capital efficiency attracts volume, and the tiered CRs already
+  scale margin by leverage.
+- **Adversary:** The survival table (§3.4) shows even 1x Class A
+  liquidates on a BTC −25% move; leverage divides the buffer, draws the
+  insurance fund sooner, and gives the oracle less time to be right.
+  Class C assets are volatile by definition.
+- **Consensus:** Hard cap **2x for Classes A and B, 1x (no leverage) for
+  Class C**, perpetuals only in Phase 3 after spot has 6 clean months.
+  Required margin = notional × CR_target / leverage; liquidation when
+  margin value reaches notional × CR_liquidation / leverage (Class A 2x:
+  90% margin, 75% liquidation level; Class B 2x: 105% / 85%). Funding
+  every 8 hours, longs and shorts. Raising any cap above 2x requires a
+  new decision backed by a stress simulation against the §3.4 table and
+  6 clean months of perpetual operation with the insurance sub-funds at
+  target — it is not a parameter tweak.
+
+## 4. Launch order of assets
+
+- **Proponent:** Launch the three audiences at once: one US index, one
+  US mega-cap, one B3 mega-cap (mSPY + mAAPL + mPETR4), then the FII
+  proof (mMXRF11).
+- **Adversary:** Three assets triple the oracle, fix and corporate-action
+  surface on day one; the B3 leg adds market-hours, FX and a volatility
+  watch flag (ASSET_REGISTRY.md §8) before the US leg is proven.
+- **Consensus:** Same assets, sequenced by gate, not simultaneous.
+  Wave 0 (Phase 1): mSPY alone. Wave 1: mAAPL, then mPETR4 — each only
+  after the previous asset has 30 clean days (no insurance draw, no
+  circuit-breaker halt beyond one session, sub-fund at its 5% target).
+  Wave 2: mMXRF11 (price-only FII proof, Class B), then mXAU.
+  Wave 3: mMSFT, mQQQ, mBOVA11, mVALE3, mITUB4, mEWZ, and mNVDA last of
+  the first twelve (Class B on measured volatility). Every asset still
+  needs its own oracle-diversity review and listing process (§7); the
+  order is a risk sequence, not a promise of dates.
+
+## 5. Insurance fund
+
+- **Proponent:** One pooled fund (whitepaper v0.1 draft): deeper, simpler,
+  and a shock in one asset is covered by fees from all.
+- **Adversary:** Pooling socializes a Class C blow-up onto Class A
+  holders and breaks the per-asset vault independence the architecture
+  promises; per-class funds isolate classes but still mix assets.
+- **Consensus:** **Per-asset sub-funds.** Each asset's sub-fund targets
+  5% of that asset's supply, is funded by that asset's fee share (50% of
+  its mint/redeem fees, 20% of its AMM swap fees), and pays only that
+  asset's shortfall. Supply caps for an asset do not rise until its
+  sub-fund holds 5% of the new cap (seeding gate, per asset). Overflow
+  above 7.5% of supply sweeps to the treasury split (§1) so the fund
+  does not hoard. If a sub-fund is exhausted, the residual haircut is
+  pro-rata among that asset's holders only — transparent, pre-stated,
+  never printed away. Any draw pauses scaling for that asset until a
+  public post-mortem. Coverage math is unchanged: at 95% system ratio
+  the 5% fund covers exactly; at 90% the residual haircut is 5%.
+
+## 6. qBTC emergency pause
+
+- **Proponent:** Give the operator set a pause switch for a quantum
+  emergency: stop new qBTC minting before backing can be stolen.
+- **Adversary:** A pause switch is a censorship switch; a false or
+  manufactured trigger could trap users, and a pause cannot un-steal
+  bitcoin already locked (the L1 backing gap is real).
+- **Consensus:** A narrow, time-boxed, exit-preserving pause.
+  Triggers (any one): (a) a reproducible public demonstration breaking
+  the elliptic-curve signature scheme used by the L1 vaults, attested
+  by 7-of-11 operators with the evidence hash anchored on L1; (b) an
+  unexplained spend from a vault; (c) a demonstrated forgery against
+  the post-quantum signature parameters in use. Effect: new qBTC mint
+  and new mASSET mint halt; **redeem, burn, top-up, liquidation and
+  forced exit never halt** for a pause. Duration: 72 hours automatic;
+  extension requires 9-of-11 plus renewed anchored evidence, in 72-hour
+  increments. Resume requires 9-of-11. No single operator, and no
+  company, can pause or extend alone. The pause buys migration time; it
+  does not claim to protect already-exposed backing, and migration
+  policy stays as in QUANTUM_WRAP_SPEC.md §6.
+
+## 7. Listing bond
+
+- **Proponent:** Flat 0.01 BTC bond (whitepaper draft): simple, and
+  slashing deters spam and fraudulent proposals.
+- **Adversary:** A BTC-denominated bond doubles in cost when BTC doubles;
+  flat size over-charges a liquid Class A proposal and under-charges a
+  risky Class C one; a full slash for an incomplete proposal punishes
+  small communities, not fraudsters.
+- **Consensus:** USD-denominated, class-tiered, paid in BTC at the TWAP:
+  Class A US$ 500, Class B US$ 1,000, Class C US$ 2,500. The bond may be
+  crowdfunded by multiple contributors, refunded pro-rata: 50% on
+  listing, 50% after 90 clean days. Slash: 100% for fraud (fake ticker,
+  fabricated volume or sources), 25% for spam/incomplete proposals that
+  fail the challenge period, 0% for a good-faith proposal that simply
+  does not list. A challenger posts 10% of the listing bond, returned if
+  the challenge succeeds and paid to the proposer if it fails, so
+  griefing is not free. The 7-day challenge period and oracle-diversity
+  review are unchanged.
