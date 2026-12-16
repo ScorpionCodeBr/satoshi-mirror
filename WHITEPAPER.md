@@ -756,6 +756,25 @@ arriving with full margin is its named optimism.
   real prices; rolls always finding a counterparty is its named
   optimism.
 
+The three books are also judged together
+(`prototype/criterion_run.py`, 2026-12-16): spot, perps and
+forwards/options over the same 90-day / 2,160-hour window
+shape, one extended verdict. It passes only if the Phase 2
+spot criterion passes, the perp book draws no insurance and
+charges no haircut over the full window, and the derivative
+book accounts for every contract (settled or still open),
+with all three conservation checks exact; any draw or
+haircut fails with a named reason per book, a clean short
+window is incomplete, and a coverage mismatch between books
+is refused. Derivative cap hits do not fail it: the cap is
+an agreed term and that book has no insurance fund to draw.
+Honest limits: the books run on separate seeded streams with
+the same schedule shape, not one shared price path, and
+spot/perp insurance sub-funds are separate emulations --
+whether they share sub-funds in production is an open design
+question, not decided here. The default composed run passes
+with no draw in any book; launch gates are unchanged.
+
 ## 9. Fees and the cost proof
 
 ### 9.1 Fees (v0.1)

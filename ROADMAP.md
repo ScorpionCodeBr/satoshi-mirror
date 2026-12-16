@@ -3820,6 +3820,48 @@
   7 new Python tests (922 total). Next attackable: the
   Phase 2 success-criterion run extended with derivatives
   books.
+- Phase 2 success-criterion run extended with derivatives
+  books DONE 2026-12-16 (Mirror loop):
+  `prototype/criterion_run.py` composes the spot
+  (`phase2_run.py`), perp (`perp_run.py`) and forward/option
+  (`derivative_run.py`) books over the same 90-day /
+  2,160-hour window shape and returns one extended verdict.
+  Pass requires all of: the Phase 2 verdict itself passes
+  (contiguous coverage, no depeg stretch, no spot draw) with
+  chain conservation; the perp book ran the full window with
+  zero insurance draw and zero haircut; the derivative book
+  ran the full window (days x 24 = hours), conserves, and
+  every opened contract is settled or still open (accounted).
+  Any draw, haircut, accounting break or conservation
+  failure fails with a named reason per book, even in a short
+  window; a clean short window is incomplete, never a pass;
+  a coverage mismatch between books is refused before
+  anything runs. Derivative cap hits and wipeouts are
+  reported but do not fail: that book is fully collateralised
+  with no insurance fund by design, the cap is an agreed
+  contract term, and a wipeout loses only the poster's own
+  pot share. Default run passes: spot 15,117 swaps (3
+  refused, 3 halts, 7 liquidations, worst deviation under
+  11 bps, no draw), perps 1,883 funding settlements (2
+  clamped, 17 liquidations/reopenings, no draw, no haircut),
+  derivatives 161 contracts opened, 154 settled, 7 open,
+  126 rolls, no cap bound; 24 liquidations in total, all
+  three conservation checks exact. Fault injections prove
+  each leg: spot shortfall and spot BTC gap fail, an mSPY
+  +150% perp gap fails on draw plus haircut, and an mSPY
+  +150% derivative gap binds the cap 4 times and wipes 4
+  posters yet the full-window verdict still passes, cap hits
+  named in the reasons. Honest limits: the books run on
+  their own seeded streams with the same schedule shape, NOT
+  one shared price path, and spot/perp sub-funds are separate
+  emulations -- whether they share sub-funds in production
+  is an open design question this run does not decide; perp
+  and Phase 4-5 launch gates unchanged, nothing launches.
+  9 new Python tests (933 total by test-loader count; the
+  previous bullet's 922 understated the loader count by 2).
+  Next attackable: one shared seeded price path feeding all
+  three books, so cross-book loss correlation is modelled by
+  the path and not only by the shared schedule.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

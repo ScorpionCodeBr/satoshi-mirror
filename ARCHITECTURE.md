@@ -121,7 +121,15 @@ the agreed premium up front. The locked qBTC pot splits in the
 exact USD payout fractions at expiry, so no BTC path creates a
 shortfall. Emulated in `prototype/derivatives.py`, run as a
 90-day rolling book in `prototype/derivative_run.py`; see
-WHITEPAPER.md §8.
+WHITEPAPER.md §8. All three books (spot, perps,
+forwards/options) are judged together over the same
+90-day window by `prototype/criterion_run.py`: pass only
+with no insurance draw or haircut in any book, every
+derivative contract accounted, and all conservation checks
+exact -- on separate seeded streams with the same schedule
+shape, not one shared price path, and with spot/perp
+sub-funds emulated separately (sharing them in production
+is an open design question).
 
 ## Data flow — buying mPETR4 (AMM path)
 

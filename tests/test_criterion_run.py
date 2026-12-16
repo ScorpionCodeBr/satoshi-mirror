@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Tests for prototype/criterion_run.py (extended criterion)."""
+
+import os
+import sys
+import unittest
+from fractions import Fraction
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+from criterion_run import (  # noqa: E402
+    CriterionRunError, run_extended_criterion)
+
+
+class TestExtendedVerdict(unittest.TestCase):
+    def test_default_full_window_passes_with_measured_numbers(self):
+        result = run_extended_criterion()
+        verdict = result["verdict"]
+        self.assertEqual(verdict["status"], "pass")
+        self.assertTrue(verdict["passed"])
+        self.assertEqual((result["hours"], result["days"]),
+                         (2160, 90))
+        spot = result["spot"]
+        self.assertEqual(spot["status"], "pass")
+        self.assertEqual(spot["observed_hours"], 2160)
+        self.assertEqual(spot["swaps_executed"], 15_117)
+        self.assertEqual(spot["swaps_refused"], 3)
+        self.assertEqual(spot["halts"], 3)
+        self.assertEqual(spot["liquidations"], 7)
+        self.assertEqual(spot["insurance_draw_count"], 0)
+        self.assertGreater(spot["max_deviation_bps"], 10)
+        self.assertLess(spot["max_deviation_bps"], 11)
+        perp = result["perp"]
+        self.assertEqual(perp["hours"], 2160)
+        self.assertEqual(perp["funding_settlements"], 1_883)
+        self.assertEqual(perp["funding_clamped"], 2)
+        self.assertEqual(perp["liquidations"], 17)
+        self.assertEqual(perp["reopenings"], 17)
+        self.assertEqual(perp["positions_open"], 14)
+        self.assertEqual(perp["insurance_draw_count"], 0)
+        self.assertEqual(perp["haircut_total_cents"], 0)
+        derivative = result["derivative"]
+        self.assertEqual(derivative["days"], 90)
+        self.assertEqual(derivative["opened_total"], 161)
+        self.assertEqual(derivative["settled_total"], 154)
+        self.assertEqual(derivative["contracts_open"], 7)
+        self.assertTrue(derivative["accounted"])
+        self.assertEqual(derivative["rolls"], 126)
+        self.assertEqual(derivative["cap_hits"], 0)
+        self.assertEqual(derivative["wipeouts"], 0)
+        self.assertEqual(derivative["premiums_cents"],
+                         Fraction(8_400_000))
+        totals = result["totals"]
+        self.assertEqual(totals["insurance_draw_count"], 0)
+        self.assertEqual(totals["haircut_total_cents"], 0)
+        self.assertEqual(totals["liquidations"], 24)
+        self.assertTrue(totals["conservation_ok"])
+
+    def test_short_clean_window_is_incomplete_not_pass_or_fail(self):
+        result = run_extended_criterion(hours=720)
+        self.assertEqual(result["verdict"]["status"], "incomplete")
+        self.assertFalse(result["verdict"]["passed"])
+        self.assertEqual(result["days"], 30)
+        self.assertEqual(result["totals"]["insurance_draw_count"], 0)
+        self.assertTrue(result["derivative"]["accounted"])
+        self.assertTrue(result["totals"]["conservation_ok"])
+        self.assertTrue(any("short of" in reason
+                            for reason in result["verdict"]["reasons"]))
+
+    def test_deterministic_same_seed_same_result(self):
+        first = run_extended_criterion(hours=240)
+        second = run_extended_criterion(hours=240)
+        self.assertEqual(first, second)
+        self.assertEqual(first["verdict"]["status"], "incomplete")
+
+
+class TestFaultInjection(unittest.TestCase):
+    def test_spot_shortfall_fails_even_in_short_window(self):
+        # A recorded draw is a fail immediately; the short
+        # window cannot soften it to incomplete.
+        result = run_extended_criterion(
+            hours=48, spot_shortfall=(10, "mSPY", 5_000))
+        self.assertEqual(result["verdict"]["status"], "fail")
+        self.assertEqual(result["spot"]["insurance_draw_count"], 1)
+        self.assertTrue(any(reason.startswith("spot book:")
+                            and "insurance fund" in reason
+                            for reason in result["verdict"]["reasons"]))
+
+    def test_spot_btc_gap_modelled_draws_fail(self):
+        result = run_extended_criterion(
+            hours=48, spot_btc_shock=(30, -6_000))
+        self.assertEqual(result["verdict"]["status"], "fail")
+        self.assertGreater(result["spot"]["modelled_draw_count"], 0)
+        self.assertGreater(result["totals"]["haircut_total_cents"], 0)
+        self.assertTrue(result["totals"]["conservation_ok"])
+
+    def test_perp_asset_gap_draw_and_haircut_fail(self):
+        # mSPY +150% in one bucket gaps the short through its
+        # margin, exhausts the class A sub-fund and haircuts
+        # the winning long (perp_run's known injection).
+        result = run_extended_criterion(
+            hours=48, perp_asset_shock=(10, "mSPY", 15_000))
+        self.assertEqual(result["verdict"]["status"], "fail")
+        self.assertEqual(result["perp"]["insurance_draw_count"], 1)
+        self.assertGreater(
+            result["perp"]["insurance_draw_total_cents"], 0)
+        self.assertGreater(result["perp"]["haircut_total_cents"], 0)
+        reasons = result["verdict"]["reasons"]
+        self.assertTrue(any(reason.startswith("perp book:")
+                            and "insurance draw" in reason
+                            for reason in reasons))
+        self.assertTrue(any(reason.startswith("perp book:")
+                            and "haircut" in reason
+                            for reason in reasons))
+        # The spot leg was clean; the failure is named per book.
+        self.assertEqual(result["spot"]["insurance_draw_count"], 0)
+
+    def test_derivative_cap_hits_reported_but_do_not_fail(self):
+        # mSPY +150% on day 7: the 7/30/90-day forwards and the
+        # 30-day call settle at their agreed 2x cap, wiping the
+        # shorts'/writer's own collateral. No insurance exists
+        # in this book, so the full-window verdict still passes
+        # -- with the cap hits named in the reasons.
+        result = run_extended_criterion(
+            derivative_asset_shock=(7, "mSPY", 15_000))
+        self.assertEqual(result["derivative"]["cap_hits"], 4)
+        self.assertEqual(result["derivative"]["wipeouts"], 4)
+        self.assertEqual(result["totals"]["insurance_draw_count"], 0)
+        self.assertTrue(result["derivative"]["accounted"])
+        self.assertTrue(result["totals"]["conservation_ok"])
+        self.assertEqual(result["verdict"]["status"], "pass")
+        self.assertTrue(any("agreed contract terms" in reason
+                            for reason in result["verdict"]["reasons"]))
+
+
+class TestInputRefusal(unittest.TestCase):
+    def test_coverage_mismatch_refused(self):
+        for kwargs in ({"hours": 2160, "derivative_days": 89},
+                       {"hours": 2160, "derivative_days": 91},
+                       {"hours": 720, "derivative_days": 90},
+                       {"hours": 100},          # not whole days
+                       {"hours": 2161}):
+            with self.assertRaises(CriterionRunError,
+                                   msg=str(kwargs)):
+                run_extended_criterion(**kwargs)
+        # A matching explicit derivative_days is accepted.
+        result = run_extended_criterion(hours=48, derivative_days=2)
+        self.assertEqual(result["verdict"]["status"], "incomplete")
+
+    def test_bad_inputs_refused(self):
+        for kwargs in ({"hours": 0}, {"hours": True},
+                       {"hours": 2160.0}, {"seed": "x"},
+                       {"seed": False},
+                       {"derivative_days": 90.0},
+                       {"spot_shortfall": (48, "mSPY", 1),
+                        "hours": 48},
+                       {"spot_shortfall": (1, "mNOPE", 1)},
+                       {"spot_shortfall": (1, "mSPY", 0)},
+                       {"spot_shortfall": (1, "mSPY", 1.5)},
+                       {"spot_btc_shock": (48, -100), "hours": 48},
+                       {"spot_btc_shock": (1, -9_999)},
+                       {"perp_btc_shock": "soon"},
+                       {"perp_asset_shock": (1, "mNOPE", 100)},
+                       {"perp_asset_shock": (1, "mSPY", True)},
+                       {"derivative_btc_shock": (91, -100)},
+                       {"derivative_asset_shock": (-1, "mSPY", 100)},
+                       {"derivative_asset_shock": (1, "mSPY")}):
+            with self.assertRaises(CriterionRunError,
+                                   msg=str(kwargs)):
+                run_extended_criterion(**kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()
