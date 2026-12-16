@@ -33,6 +33,22 @@ resharing transcripts:
   aborts, because there is no public transcript to fix on the
   board; that is a ceremony fault, not a disqualification.
 
+Commit-then-reveal rounds (run_commit_reveal_dkg) close the
+rushing window the plain board ceremony leaves open: posting
+transcripts one after another lets a late dealer choose its
+polynomial after seeing earlier dealers' Feldman commitments.
+So first every dealer posts a salted hash commitment to its
+transcript (the salt keeps the commitment hiding -- the
+transcript itself is not guessable from the digest), and the
+reveal phase opens only when ALL dealers have committed: no
+transcript may appear on the board before that barrier, a
+commitment posted after reveals begin is refused, and a
+reveal whose transcript and salt do not open the dealer's
+commitment is refused before anything is posted. A dealer
+therefore cannot adapt its contribution to anyone else's
+commitments, because by the time any commitment is visible
+every contribution is already fixed by its hash.
+
 Honest limits -- emulation, not deployment:
 
 - In-process board and channels (bulletin_board.py and
@@ -41,19 +57,32 @@ Honest limits -- emulation, not deployment:
   withhold (fail-closed stall) or fork views, and a fork is
   detectable only when participants gossip and compare
   snapshots (bulletin_board.check_common_view).
-- Posting fixes the transcript before delivery, but in this
-  emulation contributions are generated in one process before
-  posting, so generation order is not enforced: rushing / abort
-  bias (a dealer choosing its polynomial after seeing others'
-  commitments, or aborting to bias the key) is NOT prevented
-  beyond the proof of possession. A real ceremony needs a
-  commit-then-reveal round with deadlines for that.
+- The commit-then-reveal barrier is a logical phase barrier,
+  not a clock: there are no deadlines, so a dealer that never
+  commits or never reveals stalls the ceremony fail-closed
+  (named, with no output) instead of being timed out and
+  excluded. Abort bias is therefore NOT prevented: a dealer
+  can still refuse to reveal and force a restart, and repeated
+  aborts can bias which key a restarted ceremony lands on. A
+  real ceremony needs deadlines plus an identifiable-abort /
+  penalty rule (or a robust DKG that completes without the
+  aborting dealer) for that; the plain run_board_dkg path
+  additionally leaves the rushing window open and exists only
+  as the simpler board-transcript slice.
+- In this emulation contributions are generated in one
+  process; the board enforces the VISIBLE order (all
+  commitments before any transcript), which is the order a
+  real deployment's participants would each enforce locally
+  before revealing. It cannot prove a dealer generated its
+  polynomial when it claims to have.
 - Roster trust is the operational layer; Python curve math is
   not constant-time; throwaway keys only.
 """
 
+import hashlib
 import hmac
 import os
+import secrets
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -63,6 +92,9 @@ import chilldkg as D  # noqa: E402
 import frost_oracle as F  # noqa: E402
 
 _TRANSCRIPT_MAGIC = b"SMDKGT01"
+_COMMIT_MAGIC = b"SMDKGC01"
+_OPENING_MAGIC = b"SMDKGO01"
+_SALT_LEN = 32
 
 
 def transcript_slot(dealer_index):
@@ -203,25 +235,220 @@ def board_public_hash(board, *, dealer_index, threshold,
                           transcript["pop_response"])
 
 
-def run_board_dkg(roster, identities, session_id, board,
-                  threshold=F.DEFAULT_THRESHOLD,
-                  num_signers=F.DEFAULT_NUM_SIGNERS, *,
-                  contributions=None):
-    """Full ChillDKG ceremony with board-fixed transcripts and
-    authenticated share delivery.
+def commitment_slot(dealer_index):
+    """Write-once board slot for one dealer's hash commitment
+    to its (still hidden) transcript."""
+    return b"dkg-commitment/" + str(dealer_index).encode()
 
-    ``board`` is a bulletin_board.BulletinBoard over the same
-    roster (whose context must be
-    ``auth_transport.dkg_roster_context(session_id)``). Every
-    dealer's public transcript is posted write-once before any
-    share crosses a channel, and recipients check shares
-    against the board-derived hash, so dealer equivocation
-    between board and delivery -- or a conflicting pre-posted
-    transcript -- aborts the ceremony with no output. Dealer
-    value faults (bad proof of possession, shares not matching
-    the posted commitments) still disqualify by name in
-    finalisation, exactly as in chilldkg.run_dkg.
-    """
+
+def opening_slot(dealer_index):
+    """Write-once board slot for the salt that opens one
+    dealer's commitment, posted with the reveal."""
+    return b"dkg-opening/" + str(dealer_index).encode()
+
+
+def _check_salt(salt):
+    if not isinstance(salt, (bytes, bytearray)) \
+            or len(salt) != _SALT_LEN:
+        raise A.TransportError(
+            f"commitment salt must be {_SALT_LEN} bytes")
+    return bytes(salt)
+
+
+def _commitment_digest(roster, transcript_payload, salt):
+    """Salted hash binding one transcript to this ceremony.
+
+    The roster hash binds the session context and every pinned
+    identity, so a commitment cannot be replayed into another
+    ceremony; the salt keeps it hiding until the reveal."""
+    return hashlib.sha256(
+        b"SMDKG-COMMIT-v1" + A._lp(roster.hash)
+        + A._lp(salt) + A._lp(transcript_payload)).digest()
+
+
+def encode_commitment(roster, contribution, threshold,
+                      num_signers, salt):
+    """Canonical commitment payload: parameters, dealer and
+    the salted digest of the transcript -- nothing that lets a
+    reader recover or test-guess the commitments inside."""
+    salt = _check_salt(salt)
+    payload = encode_transcript(contribution, threshold,
+                                num_signers)
+    out = [_COMMIT_MAGIC]
+    for value in (threshold, num_signers,
+                  contribution.dealer_index):
+        out.append(A._u32(value))
+    out.append(_commitment_digest(roster, payload, salt))
+    return b"".join(out)
+
+
+def decode_commitment(payload):
+    """Strict inverse of encode_commitment."""
+    fixed = len(_COMMIT_MAGIC) + 4 * 3 + 32
+    if not isinstance(payload, (bytes, bytearray)) \
+            or len(payload) != fixed \
+            or payload[:len(_COMMIT_MAGIC)] != _COMMIT_MAGIC:
+        raise A.TransportError("malformed board commitment")
+    offset = len(_COMMIT_MAGIC)
+    values = []
+    for _ in range(3):
+        values.append(int.from_bytes(payload[offset:offset + 4],
+                                     "big"))
+        offset += 4
+    threshold, num_signers, dealer_index = values
+    if threshold < 2 or num_signers < threshold \
+            or not 1 <= dealer_index <= num_signers:
+        raise A.TransportError(
+            "board commitment parameters are inconsistent")
+    return {"threshold": threshold,
+            "num_signers": num_signers,
+            "dealer_index": dealer_index,
+            "digest": bytes(payload[offset:offset + 32])}
+
+
+def encode_opening(dealer_index, salt):
+    """Canonical opening payload: the dealer and its salt."""
+    salt = _check_salt(salt)
+    return _OPENING_MAGIC + A._u32(dealer_index) + salt
+
+
+def decode_opening(payload):
+    """Strict inverse of encode_opening."""
+    fixed = len(_OPENING_MAGIC) + 4 + _SALT_LEN
+    if not isinstance(payload, (bytes, bytearray)) \
+            or len(payload) != fixed \
+            or payload[:len(_OPENING_MAGIC)] != _OPENING_MAGIC:
+        raise A.TransportError("malformed board opening")
+    offset = len(_OPENING_MAGIC)
+    dealer_index = int.from_bytes(payload[offset:offset + 4],
+                                  "big")
+    if dealer_index < 1:
+        raise A.TransportError(
+            "board opening names no dealer")
+    return {"dealer_index": dealer_index,
+            "salt": bytes(payload[offset + 4:])}
+
+
+def _reveal_started(board, num_signers):
+    """True once any transcript or opening is on the board:
+    from that moment the commitment phase is closed."""
+    for dealer in range(1, num_signers + 1):
+        if board.get(dealer, transcript_slot(dealer)) is not None \
+                or board.get(dealer,
+                             opening_slot(dealer)) is not None:
+            return True
+    return False
+
+
+def post_commitment(board, identity, contribution, threshold,
+                    num_signers, salt):
+    """Post one dealer's commitment. Refused once any reveal
+    is on the board -- a commitment made after seeing another
+    dealer's transcript is exactly the rushing this round
+    exists to prevent."""
+    if _reveal_started(board, num_signers):
+        raise A.TransportError(
+            "commitment phase is closed: a reveal is already "
+            "on the board")
+    return board.post(
+        identity, commitment_slot(contribution.dealer_index),
+        encode_commitment(board.roster, contribution, threshold,
+                          num_signers, salt))
+
+
+def missing_commitments(board, threshold, num_signers):
+    """Dealers whose commitment is not (validly) on the board.
+    A commitment naming other parameters counts as missing:
+    it does not commit this ceremony to anything."""
+    missing = []
+    for dealer in range(1, num_signers + 1):
+        entry = board.get(dealer, commitment_slot(dealer))
+        if entry is None:
+            missing.append(dealer)
+            continue
+        commitment = decode_commitment(entry.payload)
+        if commitment["threshold"] != threshold \
+                or commitment["num_signers"] != num_signers \
+                or commitment["dealer_index"] != dealer:
+            missing.append(dealer)
+    return tuple(missing)
+
+
+def post_reveal(board, identity, contribution, threshold,
+                num_signers, salt):
+    """Reveal one dealer's transcript and opening salt.
+
+    Refused until every dealer has committed (the phase
+    barrier), and refused -- before anything is posted -- if
+    the transcript and salt do not open the commitment on the
+    board: what was committed is what must be revealed."""
+    missing = missing_commitments(board, threshold, num_signers)
+    if missing:
+        raise A.TransportError(
+            f"reveal phase is closed: dealers {missing} have "
+            f"not committed yet")
+    dealer = contribution.dealer_index
+    entry = board.get(dealer, commitment_slot(dealer))
+    commitment = decode_commitment(entry.payload)
+    payload = encode_transcript(contribution, threshold,
+                                num_signers)
+    digest = _commitment_digest(board.roster, payload,
+                                _check_salt(salt))
+    if not hmac.compare_digest(digest, commitment["digest"]):
+        raise A.TransportError(
+            f"dealer {dealer} reveal does not open its "
+            f"commitment; nothing posted")
+    board.post(identity, transcript_slot(dealer), payload)
+    return board.post(identity, opening_slot(dealer),
+                      encode_opening(dealer, salt))
+
+
+def verify_commit_reveal(board, threshold, num_signers):
+    """Check the whole board: every commitment present, every
+    transcript and opening present, and every opening actually
+    opens its commitment. Any gap or mismatch aborts naming
+    the dealer; returns True only for a complete, consistent
+    commit-then-reveal transcript."""
+    BB.verify_snapshot(board.roster, board.snapshot())
+    missing = missing_commitments(board, threshold, num_signers)
+    if missing:
+        raise A.TransportError(
+            f"dealers {missing} never committed")
+    for dealer in range(1, num_signers + 1):
+        transcript_entry = board.get(dealer,
+                                     transcript_slot(dealer))
+        opening_entry = board.get(dealer, opening_slot(dealer))
+        if transcript_entry is None or opening_entry is None:
+            raise A.TransportError(
+                f"dealer {dealer} committed but never revealed")
+        transcript = decode_transcript(transcript_entry.payload)
+        if transcript["threshold"] != threshold \
+                or transcript["num_signers"] != num_signers \
+                or transcript["dealer_index"] != dealer:
+            raise A.TransportError(
+                f"dealer {dealer} revealed transcript does not "
+                f"name this ceremony")
+        opening = decode_opening(opening_entry.payload)
+        if opening["dealer_index"] != dealer:
+            raise A.TransportError(
+                f"dealer {dealer} opening names dealer "
+                f"{opening['dealer_index']}")
+        commitment = decode_commitment(
+            board.get(dealer, commitment_slot(dealer)).payload)
+        digest = _commitment_digest(
+            board.roster, bytes(transcript_entry.payload),
+            opening["salt"])
+        if not hmac.compare_digest(digest, commitment["digest"]):
+            raise A.TransportError(
+                f"dealer {dealer} reveal does not open its "
+                f"commitment")
+    return True
+
+
+def _validate_ceremony(roster, identities, session_id, board,
+                       num_signers):
+    """Shared ceremony preconditions; returns (session_id,
+    expected_ids). Nothing is posted before this passes."""
     if board.roster.hash != roster.hash:
         raise A.TransportError(
             "bulletin board roster does not match the ceremony "
@@ -248,6 +475,15 @@ def run_board_dkg(roster, identities, session_id, board,
             raise A.TransportError(
                 f"identity for participant {participant_id} "
                 f"does not match its roster pin")
+    return session_id, expected_ids
+
+
+def _prepare_contributions(contributions, threshold, num_signers,
+                           expected_ids):
+    """Generate or validate contributions and shape-check every
+    transcript before anything is posted, so a malformed
+    contribution cannot half-post the ceremony. Returns
+    (contributions, by_dealer, payloads)."""
     if contributions is None:
         contributions = [D.generate_contribution(
             dealer, threshold, num_signers)
@@ -260,14 +496,16 @@ def run_board_dkg(roster, identities, session_id, board,
                 "contributions must cover each dealer exactly "
                 "once")
     by_dealer = {c.dealer_index: c for c in contributions}
-    # Shape-check every transcript before posting any, so a
-    # malformed contribution cannot half-post the ceremony.
     payloads = {dealer: encode_transcript(by_dealer[dealer],
                                           threshold, num_signers)
                 for dealer in expected_ids}
-    for dealer in expected_ids:
-        board.post(identities[dealer], transcript_slot(dealer),
-                   payloads[dealer])
+    return contributions, by_dealer, payloads
+
+
+def _deliver(roster, identities, session_id, board, threshold,
+             num_signers, contributions, by_dealer, expected_ids):
+    """Authenticated share delivery checked against the
+    board-derived public hashes."""
     expected_hashes = {}
     for dealer in expected_ids:
         board_hash = board_public_hash(
@@ -284,3 +522,101 @@ def run_board_dkg(roster, identities, session_id, board,
         roster, identities, session_id, threshold, num_signers,
         contributions=contributions,
         expected_public_hashes=expected_hashes)
+
+
+def run_board_dkg(roster, identities, session_id, board,
+                  threshold=F.DEFAULT_THRESHOLD,
+                  num_signers=F.DEFAULT_NUM_SIGNERS, *,
+                  contributions=None):
+    """Full ChillDKG ceremony with board-fixed transcripts and
+    authenticated share delivery.
+
+    ``board`` is a bulletin_board.BulletinBoard over the same
+    roster (whose context must be
+    ``auth_transport.dkg_roster_context(session_id)``). Every
+    dealer's public transcript is posted write-once before any
+    share crosses a channel, and recipients check shares
+    against the board-derived hash, so dealer equivocation
+    between board and delivery -- or a conflicting pre-posted
+    transcript -- aborts the ceremony with no output. Dealer
+    value faults (bad proof of possession, shares not matching
+    the posted commitments) still disqualify by name in
+    finalisation, exactly as in chilldkg.run_dkg.
+
+    This is the simpler slice: transcripts appear one after
+    another, so the rushing window stays open. Prefer
+    run_commit_reveal_dkg, which closes it.
+    """
+    session_id, expected_ids = _validate_ceremony(
+        roster, identities, session_id, board, num_signers)
+    contributions, by_dealer, payloads = _prepare_contributions(
+        contributions, threshold, num_signers, expected_ids)
+    for dealer in expected_ids:
+        board.post(identities[dealer], transcript_slot(dealer),
+                   payloads[dealer])
+    return _deliver(roster, identities, session_id, board,
+                    threshold, num_signers, contributions,
+                    by_dealer, expected_ids)
+
+
+def run_commit_reveal_dkg(roster, identities, session_id, board,
+                          threshold=F.DEFAULT_THRESHOLD,
+                          num_signers=F.DEFAULT_NUM_SIGNERS, *,
+                          contributions=None, salts=None):
+    """Full ChillDKG ceremony with commit-then-reveal rounds on
+    the board, then authenticated share delivery.
+
+    Phase 1: every dealer posts a salted hash commitment to
+    its transcript. Phase 2 opens only once all commitments
+    are on the board: each dealer reveals its transcript and
+    salt, and a reveal that does not open its commitment is
+    refused before anything is posted. No dealer can adapt
+    its polynomial to another's commitments, because every
+    contribution is hash-fixed before any transcript is
+    visible. A transcript or opening already on the board
+    before phase 1 aborts the ceremony (the rushing window
+    was already opened); an identical pre-posted commitment
+    is an idempotent retry, a conflicting one is equivocation
+    evidence. Dealer value faults keep chilldkg semantics and
+    disqualify by name in finalisation.
+
+    ``salts`` maps dealer index to its 32-byte salt; generated
+    fresh when omitted. Abort bias is not prevented (see the
+    module limits): a dealer that never reveals stalls the
+    ceremony fail-closed rather than being timed out.
+    """
+    session_id, expected_ids = _validate_ceremony(
+        roster, identities, session_id, board, num_signers)
+    contributions, by_dealer, _payloads = _prepare_contributions(
+        contributions, threshold, num_signers, expected_ids)
+    if salts is None:
+        salts = {dealer: secrets.token_bytes(_SALT_LEN)
+                 for dealer in expected_ids}
+    else:
+        salts = {dealer: _check_salt(salts[dealer])
+                 for dealer in expected_ids} \
+            if sorted(salts) == list(expected_ids) else None
+        if salts is None:
+            raise A.TransportError(
+                "salts must cover each dealer exactly once")
+    if _reveal_started(board, num_signers):
+        raise A.TransportError(
+            "a transcript or opening is already on the board "
+            "before the commitment phase; the rushing window "
+            "was already opened, ceremony aborted")
+    for dealer in expected_ids:
+        post_commitment(board, identities[dealer],
+                        by_dealer[dealer], threshold, num_signers,
+                        salts[dealer])
+    missing = missing_commitments(board, threshold, num_signers)
+    if missing:
+        raise A.TransportError(
+            f"dealers {missing} never committed; reveal phase "
+            f"stays closed")
+    for dealer in expected_ids:
+        post_reveal(board, identities[dealer], by_dealer[dealer],
+                    threshold, num_signers, salts[dealer])
+    verify_commit_reveal(board, threshold, num_signers)
+    return _deliver(roster, identities, session_id, board,
+                    threshold, num_signers, contributions,
+                    by_dealer, expected_ids)

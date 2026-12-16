@@ -3350,8 +3350,36 @@
   rushing/abort bias is not prevented beyond the PoP (a real
   ceremony needs commit-then-reveal with deadlines), forked
   board views detectable only via compared snapshots,
-  throwaway keys. 14 new Python tests. Next attackable:
-  per-LP AMM ranges, or commit-then-reveal DKG rounds.
+  throwaway keys. 14 new Python tests. Next attackable was
+  per-LP AMM ranges, or commit-then-reveal DKG rounds (done
+  below).
+- Emulated commit-then-reveal DKG rounds DONE 2026-12-16
+  (Mirror loop): `run_commit_reveal_dkg` in
+  `prototype/dkg_board.py` closes the rushing window the
+  plain board ceremony left open -- every dealer first posts
+  a salted hash commitment to its transcript (roster-bound,
+  hiding: no commitment point leaks, another salt is
+  unlinkable), and the reveal phase opens only when ALL
+  dealers have committed, so no transcript is visible while
+  anyone can still choose a polynomial. A reveal whose
+  transcript and salt do not open the commitment is refused
+  before anything is posted (an adapted polynomial cannot
+  be swapped in after the barrier), a commitment posted
+  after reveals begin is refused, a transcript already on
+  the board before phase 1 aborts the ceremony, an identical
+  pre-posted commitment is an idempotent retry and a
+  conflicting one is roster-verifiable equivocation, and
+  `verify_commit_reveal` re-checks the whole board naming
+  any dealer that committed but never revealed. Dealer value
+  faults keep chilldkg semantics (bad PoP disqualifies by
+  name, auditable on the board). Honest limits in the
+  module: the barrier is logical, not a clock -- no
+  deadlines, so a non-revealer stalls fail-closed and abort
+  bias is not prevented (a real ceremony needs deadlines
+  plus identifiable-abort/penalty or a robust DKG);
+  in-process board/channels, throwaway keys. 11 new Python
+  tests. Next attackable: per-LP AMM ranges, or DKG
+  deadlines with identifiable abort.
 - First AMM pools live: mSPY/qBTC, mAAPL/qBTC, mPETR4/qBTC.
   Public testnet, bug bounty.
 - First six assets live on testnet (mSPY, mAAPL, mPETR4, mVALE3,

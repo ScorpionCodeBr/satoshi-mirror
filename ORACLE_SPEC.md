@@ -91,12 +91,19 @@ Design only. No oracle is deployed, no mainnet, no audit yet.
   write-once before any share is delivered, recipients check
   shares against the board-derived hash, and bad-PoP or
   bad-share dealers are disqualified by name with their
-  faulty transcript auditable on the board. Still emulation:
-  in-process channels
-  and board, no consensus or deadlines, a board can withhold
-  or fork (fork detectable only via compared snapshots), and
-  DKG generation order is not enforced, so rushing/abort bias
-  is not prevented beyond the proof of possession.
+  faulty transcript auditable on the board. Commit-then-reveal
+  rounds (`run_commit_reveal_dkg`, 2026-12-16) close the
+  rushing window: every dealer posts a salted, roster-bound
+  hash commitment to its transcript first, reveals open only
+  once all dealers have committed, and a reveal that does not
+  open its commitment is refused before posting -- no dealer
+  can adapt its polynomial to another's commitments. Still
+  emulation: in-process channels and board, no consensus or
+  deadlines (the phase barrier is logical, so a non-revealer
+  stalls fail-closed and abort bias is not prevented; a real
+  ceremony needs deadlines plus identifiable-abort/penalty or
+  a robust DKG), and a board can withhold or fork (fork
+  detectable only via compared snapshots).
   The operator set
   itself -- identities, bonds, removal votes, rotation
   schedule -- is not built.

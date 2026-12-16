@@ -241,5 +241,201 @@ class TestTranscriptCodec(unittest.TestCase):
                                  threshold=T, num_signers=N)
 
 
+SALTS = {d: bytes([d]) * 32 for d in range(1, N + 1)}
+
+
+def run_cr(board, identities, roster, contributions, salts=SALTS):
+    return DB.run_commit_reveal_dkg(
+        roster, identities, SESSION, board, T, N,
+        contributions=contributions, salts=salts)
+
+
+class TestCommitReveal(unittest.TestCase):
+    def test_ceremony_commits_before_any_reveal(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        out = run_cr(board, identities, roster, contributions)
+        self.assertEqual(out.qualified_dealers,
+                         tuple(range(1, N + 1)))
+        self.assertEqual(out.disqualified, ())
+        # Commitment + transcript + opening per dealer, and
+        # every commitment precedes every reveal on the board:
+        # no transcript was visible while anyone could still
+        # choose a polynomial.
+        self.assertEqual(len(board), 3 * N)
+        BB.verify_snapshot(roster, board.snapshot())
+        self.assertTrue(DB.verify_commit_reveal(board, T, N))
+        commit_seqs = [board.get(d, DB.commitment_slot(d)).seq
+                       for d in range(1, N + 1)]
+        reveal_seqs = [board.get(d, DB.transcript_slot(d)).seq
+                       for d in range(1, N + 1)]
+        self.assertLess(max(commit_seqs), min(reveal_seqs))
+        signed = F.sign_attestation(
+            out.public, [out.key_package(i) for i in (2, 3, 4)],
+            {"asset": "mSPY", "price_usd_cents": 72_436,
+             "confidence_bps": 5, "kind": "official_close",
+             "window_secs": 0, "source": "test-source",
+             "observed_at_unix": NOW - 60,
+             "expires_at_unix": NOW + 3600})
+        verified = L.verify_attestation(
+            signed, out.public.group_xonly.hex(), NOW)
+        self.assertEqual(verified["asset"], "mSPY")
+
+    def test_commitment_hides_transcript(self):
+        _, roster, contributions = make_ceremony()
+        payload = DB.encode_commitment(
+            roster, contributions[0], T, N, SALTS[1])
+        transcript = DB.encode_transcript(contributions[0], T, N)
+        # No commitment point bytes leak, and the same
+        # transcript under another salt is unlinkable.
+        self.assertNotIn(transcript[24:57], payload)
+        other = DB.encode_commitment(
+            roster, contributions[0], T, N, bytes([9]) * 32)
+        self.assertNotEqual(
+            DB.decode_commitment(payload)["digest"],
+            DB.decode_commitment(other)["digest"])
+        decoded = DB.decode_commitment(payload)
+        self.assertEqual(decoded["dealer_index"], 1)
+        for bad in (b"", payload[:-1], payload + b"\x00",
+                    b"XXXXXXXX" + payload[8:]):
+            with self.assertRaises(A.TransportError):
+                DB.decode_commitment(bad)
+        with self.assertRaises(A.TransportError):
+            DB.encode_commitment(roster, contributions[0], T, N,
+                                 b"short salt")
+        opening = DB.encode_opening(1, SALTS[1])
+        self.assertEqual(DB.decode_opening(opening),
+                         {"dealer_index": 1, "salt": SALTS[1]})
+        with self.assertRaises(A.TransportError):
+            DB.decode_opening(opening + b"\x00")
+
+    def test_reveal_refused_until_everyone_committed(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        for dealer in range(1, N):
+            DB.post_commitment(board, identities[dealer],
+                               contributions[dealer - 1], T, N,
+                               SALTS[dealer])
+        self.assertEqual(DB.missing_commitments(board, T, N),
+                         (N,))
+        with self.assertRaises(A.TransportError):
+            DB.post_reveal(board, identities[1], contributions[0],
+                           T, N, SALTS[1])
+        # Nothing was revealed early.
+        self.assertEqual(len(board), N - 1)
+        self.assertIsNone(
+            board.get(1, DB.transcript_slot(1)))
+
+    def test_adapted_reveal_does_not_open_commitment(self):
+        # Dealer 1 commits, sees the phase barrier close, then
+        # tries to reveal a DIFFERENT polynomial chosen after
+        # the fact: refused before anything is posted.
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        for dealer in range(1, N + 1):
+            DB.post_commitment(board, identities[dealer],
+                               contributions[dealer - 1], T, N,
+                               SALTS[dealer])
+        adapted = D.generate_contribution(
+            1, T, N, polynomial=[88_001, 88_101, 88_201])
+        with self.assertRaises(A.TransportError):
+            DB.post_reveal(board, identities[1], adapted, T, N,
+                           SALTS[1])
+        with self.assertRaises(A.TransportError):
+            DB.post_reveal(board, identities[1], contributions[0],
+                           T, N, bytes([7]) * 32)
+        self.assertEqual(len(board), N)
+        # The honest reveal still works afterwards.
+        DB.post_reveal(board, identities[1], contributions[0],
+                       T, N, SALTS[1])
+        self.assertIsNotNone(board.get(1, DB.transcript_slot(1)))
+
+    def test_commitment_after_reveal_refused(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        for dealer in range(1, N + 1):
+            DB.post_commitment(board, identities[dealer],
+                               contributions[dealer - 1], T, N,
+                               SALTS[dealer])
+        DB.post_reveal(board, identities[1], contributions[0],
+                       T, N, SALTS[1])
+        late = D.generate_contribution(
+            2, T, N, polynomial=[99_001, 99_101, 99_201])
+        with self.assertRaises(A.TransportError):
+            DB.post_commitment(board, identities[2], late, T, N,
+                               bytes([8]) * 32)
+
+    def test_early_transcript_aborts_ceremony(self):
+        # A transcript already on the board before phase 1
+        # means the rushing window was opened; abort before
+        # posting any commitment.
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        board.post(identities[3], DB.transcript_slot(3),
+                   DB.encode_transcript(contributions[2], T, N))
+        with self.assertRaises(A.TransportError):
+            run_cr(board, identities, roster, contributions)
+        self.assertEqual(len(board), 1)
+
+    def test_conflicting_preposted_commitment_is_equivocation(
+            self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        other = D.generate_contribution(
+            1, T, N, polynomial=[66_001, 66_101, 66_201])
+        DB.post_commitment(board, identities[1], other, T, N,
+                           SALTS[1])
+        with self.assertRaises(BB.EquivocationError) as caught:
+            run_cr(board, identities, roster, contributions)
+        self.assertTrue(BB.verify_equivocation(
+            roster, caught.exception.existing,
+            caught.exception.attempted))
+
+    def test_identical_preposted_commitment_is_retry(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        DB.post_commitment(board, identities[2], contributions[1],
+                           T, N, SALTS[2])
+        out = run_cr(board, identities, roster, contributions)
+        self.assertEqual(out.qualified_dealers,
+                         tuple(range(1, N + 1)))
+        self.assertEqual(len(board), 3 * N)
+
+    def test_bad_pop_still_disqualified_not_aborted(self):
+        identities, roster, contributions = make_ceremony()
+        contributions[0] = replace(
+            contributions[0],
+            pop_response=(contributions[0].pop_response + 1)
+            % F._N)
+        board = BB.BulletinBoard(roster)
+        out = run_cr(board, identities, roster, contributions)
+        self.assertEqual(out.qualified_dealers, (2, 3, 4, 5))
+        self.assertEqual(out.disqualified[0][0], 1)
+        self.assertTrue(DB.verify_commit_reveal(board, T, N))
+
+    def test_verify_names_unrevealed_dealer(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        for dealer in range(1, N + 1):
+            DB.post_commitment(board, identities[dealer],
+                               contributions[dealer - 1], T, N,
+                               SALTS[dealer])
+        for dealer in range(1, N):
+            DB.post_reveal(board, identities[dealer],
+                           contributions[dealer - 1], T, N,
+                           SALTS[dealer])
+        with self.assertRaises(A.TransportError) as caught:
+            DB.verify_commit_reveal(board, T, N)
+        self.assertIn(str(N), str(caught.exception))
+
+    def test_salts_must_cover_each_dealer(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        with self.assertRaises(A.TransportError):
+            run_cr(board, identities, roster, contributions,
+                   salts={1: SALTS[1]})
+        self.assertEqual(len(board), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
