@@ -316,19 +316,28 @@ class TestFactorModel(unittest.TestCase):
 
     def test_scheduled_btc_shock_propagates_through_crypto_beta(self):
         # Exact propagation arithmetic, halves away from zero.
-        self.assertEqual(_propagated_bps(20, -2_000), -400)
-        self.assertEqual(_propagated_bps(10, -2_000), -200)
-        self.assertEqual(_propagated_bps(3, -2_500), -75)
+        # A scheduled crash (<= -10%) amplifies the crypto
+        # beta x2 (capped at |beta| 1.00): crash correlation.
+        self.assertEqual(_propagated_bps(20, -2_000), -800)
+        self.assertEqual(_propagated_bps(10, -2_000), -400)
+        self.assertEqual(_propagated_bps(3, -2_500), -150)
+        self.assertEqual(_propagated_bps(80, -2_000), -2_000)
+        self.assertEqual(_propagated_bps(-80, -2_000), 2_000)
+        self.assertEqual(_propagated_bps(20, -1_000), -400)
+        # Recoveries and sub-crash moves use the calm beta:
+        # the regime is asymmetric.
         self.assertEqual(_propagated_bps(15, 1_200), 180)
+        self.assertEqual(_propagated_bps(20, -999), -200)
         self.assertEqual(_propagated_bps(0, -2_000), 0)
-        self.assertEqual(_propagated_bps(-10, -2_000), 200)
+        self.assertEqual(_propagated_bps(-10, -2_000), 400)
         self.assertEqual(_propagated_bps(15, 10), 2)
         self.assertEqual(_propagated_bps(15, -10), -2)
         # With factors and noise off, the only asset move at a
         # scheduled BTC hour is the propagated shock: BTC
-        # lands exactly, mQQQ (0.20) falls 4%, mSPY (0.10)
-        # 2%, mMXRF11 (0.03) 0.6%, and the +12% recovery at
-        # hour 1100 propagates back up (+2.4% / +1.2%).
+        # lands exactly, mQQQ (calm 0.20, crash 0.40) falls
+        # 8%, mSPY (0.10 -> 0.20) 4%, mMXRF11 (0.03 -> 0.06)
+        # 1.2%, and the +12% recovery at hour 1100 propagates
+        # back up at the calm beta (+2.4% / +1.2%).
         path = generate_price_path(2160, SEED,
                                    crypto_factor_bps=0,
                                    equity_factor_bps=0,
@@ -336,9 +345,9 @@ class TestFactorModel(unittest.TestCase):
         def ratio(symbol, hour):
             return Fraction(path.asset_at(symbol, hour + 1),
                             path.asset_at(symbol, hour))
-        for symbol, expected in (("mQQQ", Fraction(96, 100)),
-                                 ("mSPY", Fraction(98, 100)),
-                                 ("mMXRF11", Fraction(994, 1000))):
+        for symbol, expected in (("mQQQ", Fraction(92, 100)),
+                                 ("mSPY", Fraction(96, 100)),
+                                 ("mMXRF11", Fraction(988, 1000))):
             self.assertLess(abs(ratio(symbol, 1000) - expected),
                             Fraction(1, 1000), symbol)
         self.assertLess(ratio("mQQQ", 1000), ratio("mSPY", 1000))
@@ -381,7 +390,8 @@ class TestFactorModel(unittest.TestCase):
                            mean_abs_bps(1049, 1097))
         # Scheduled moves are never scaled: BTC still lands
         # exactly on -20% at hour 1000 with factors off, and
-        # propagation that hour is the unscaled -400 bps.
+        # propagation that hour is the unscaled, crash-
+        # amplified -800 bps (pinned in the propagation test).
         quiet = generate_price_path(2160, SEED,
                                     crypto_factor_bps=0,
                                     equity_factor_bps=0,

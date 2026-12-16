@@ -4061,6 +4061,36 @@
   betas themselves; spot/perp sub-fund sharing remains
   an open design question, launch gates unchanged. 1 new
   Python test (953 total).
+- Crash-correlation amplification on the shared path
+  DONE 2026-12-16 (Mirror loop): a scheduled BTC crash
+  (move <= -10%) now propagates through an amplified
+  crypto loading -- effective beta doubled, capped at
+  |beta| 1.00 -- because correlations spike in a crash:
+  mQQQ (calm 0.20, crash 0.40) takes -800 bps in the
+  -20% crash (was -400 at the calm beta), mSPY
+  (0.10 -> 0.20) -400, mMXRF11 (0.03 -> 0.06) -120, and
+  the -25% crash passes -150 bps to mMXRF11. Recoveries
+  and sub-crash scheduled moves propagate at the calm
+  beta (+12% recovery still +240 bps to mQQQ): the
+  regime is asymmetric, as crash correlation is, and a
+  zero loading stays immune. Default composed criterion
+  run still passes, counts moved with the path: spot
+  15,117 swaps (3 refused, 3 halts, 8 liquidations,
+  worst deviation about 10.03 bps, no draw), perps
+  1,883 funding settlements (2 clamped, 16
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 154 settled / 7 open; 24 liquidations in
+  total (was 29 with clustering alone -- the deeper
+  crash-hour asset fall helps shorts and hurts longs,
+  a path effect, not a safety proof), final BTC
+  US$ 73,730 in every book, all conservation exact.
+  Honest limits: one assumed amplification step (x2,
+  cap 1.00), not an estimated regime-switching fit; the
+  equity loading and ordinary-hour factor loadings are
+  not amplified; spot/perp sub-fund sharing remains an
+  open design question, launch gates unchanged. No new
+  Python test (953 total; propagation and criterion
+  pins updated).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

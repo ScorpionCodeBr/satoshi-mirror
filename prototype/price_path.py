@@ -69,9 +69,15 @@ Conventions, stated plainly:
   it propagates to every asset that hour as an additive
   ``round_half_away(crypto_beta * scheduled_bps)`` on top
   of that asset's ordinary two-factor plus idiosyncratic
-  move (mQQQ, crypto beta 0.20, takes an extra -400 bps in
-  the -20% crash; mMXRF11, 0.03, only -60 bps; the +12%
-  recovery propagates back up the same way), while BTC
+  move -- with crash-regime amplification: a scheduled
+  crash (move <= -10%) doubles the effective crypto beta
+  (capped at |beta| 1.00), because correlations spike in a
+  crash, so mQQQ (calm beta 0.20, crash beta 0.40) takes
+  an extra -800 bps in the -20% crash and mMXRF11 (0.03,
+  crash beta 0.06) -120 bps, while the +12% recovery
+  propagates back up at the calm beta (+240 bps to mQQQ):
+  the regime is asymmetric, as crash correlation is --
+  while BTC
   itself still lands exactly on the scheduled move. A
   scheduled asset jump is asset-specific and does not
   propagate. Volatility clusters after a scheduled crash
@@ -118,11 +124,12 @@ independent across hours apart from the stated
 post-crash volatility cluster (x2 for 24h, x3/2 for the
 next 24h after a scheduled BTC crash of 10% or more --
 a two-step assumed regime, not an estimated GARCH fit),
-and there is no correlation regime change in a crash --
-scheduled crypto shocks propagate through the small
-crypto loadings linearly at the constant assumed betas,
-with no crash-regime amplification of the loadings
-themselves);
+and the crash correlation regime is one assumed step --
+a scheduled crash doubles the crypto loading it
+propagates through (capped at |beta| 1.00) while
+recoveries use the calm beta, with no estimated
+regime-switching fit and no amplification of the equity
+loading or of ordinary-hour factor loadings);
 the funding mark premium in the perp book and the spot
 book's uncorroborated-print halts are feed/book events, not
 prices, and stay in their drivers. Exact int/Fraction
@@ -177,6 +184,9 @@ _BTC_GRID_CENTS = 1_000                 # US$ 10 quantisation grid
 CRASH_CLUSTER_THRESHOLD_BPS = -1_000    # scheduled BTC move at or
                                         # below this opens a vol cluster
 CRASH_CLUSTER_WINDOW_HOURS = 24         # hours at each cluster step
+CRASH_BETA_AMPLIFICATION = 2            # crypto beta multiplier when a
+                                        # scheduled crash propagates
+CRASH_BETA_CAP_HUNDREDTHS = 100         # amplified |beta| cap (1.00)
 
 
 class PricePathError(ValueError):
@@ -243,12 +253,23 @@ def _propagated_bps(crypto_beta_hundredths, scheduled_bps):
 
     ``round_half_away(crypto_beta * scheduled_bps)`` in exact
     integer bps, betas in integer hundredths -- the same
-    stated rounding as the decomposition, so a -20% BTC
-    crash passes -400 bps to a 0.20-beta asset and -60 bps
-    to a 0.03-beta one, and a recovery passes back up.
+    stated rounding as the decomposition. A scheduled crash
+    (move <= -10%, the cluster threshold) amplifies the
+    loading first: correlations spike in a crash, so the
+    effective crypto beta doubles, capped at |beta| 1.00 --
+    a -20% BTC crash passes -800 bps to a 0.20-beta asset
+    and -120 bps to a 0.03-beta one, not the -400/-60 the
+    calm beta would give. Recoveries and smaller scheduled
+    moves propagate at the calm beta (the +12% recovery
+    passes +240 bps to the 0.20-beta asset): the regime is
+    asymmetric, as crash correlation is.
     """
-    return _round_half_away(
-        Fraction(crypto_beta_hundredths * scheduled_bps, 100))
+    beta = crypto_beta_hundredths
+    if scheduled_bps <= CRASH_CLUSTER_THRESHOLD_BPS:
+        beta = max(-CRASH_BETA_CAP_HUNDREDTHS,
+                   min(CRASH_BETA_CAP_HUNDREDTHS,
+                       CRASH_BETA_AMPLIFICATION * beta))
+    return _round_half_away(Fraction(beta * scheduled_bps, 100))
 
 
 def _vol_multiplier(hour):
@@ -696,7 +717,8 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
     (same hours and magnitudes as before the factor model),
     and a scheduled BTC move additionally propagates to
     every asset as ``round_half_away(crypto_beta *
-    scheduled_bps)`` added to its ordinary composed move;
+    scheduled_bps)`` added to its ordinary composed move
+    (crash moves amplify the beta x2, capped at 1.00);
     stress outside the window simply does not land. Draws
     are consumed every hour whether or not a scheduled
     move lands, in crypto factor, equity factor, BTC, then

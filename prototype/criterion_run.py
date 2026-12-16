@@ -62,11 +62,14 @@ Honest framing -- what this composition is not:
   across series and books with equity-equity correlation
   above BTC-equity correlation -- but it is a two-factor
   simplification with constant assumed loadings (not
-  estimated from market data), no volatility clustering or
-  crash correlation regime; scheduled BTC moves land
+  estimated from market data); scheduled BTC moves land
   exactly on BTC and propagate to every asset through its
-  small crypto loading (linearly, at the constant assumed
-  beta, with no crash-regime amplification), while
+  small crypto loading -- a scheduled crash doubles the
+  effective beta (capped at 1.00, the assumed
+  crash-correlation step) while recoveries use the calm
+  beta -- and each crash opens a two-step post-crash
+  volatility cluster (ordinary moves x2 for 24h, x3/2 for
+  the next 24h), while
   scheduled asset jumps land exactly and do not
   propagate. The spot AMM oracle follows the path's
   asset/BTC ratio normalised to each pool's seeded ratio
