@@ -617,7 +617,8 @@ always allowing corrective arbitrage, the §5.3 circuit breaker
 halting trading (never LP withdrawal) on an uncorroborated >10%
 oracle move, and a router that quotes the pool against the
 mint/redeem backstop and names the better path. Recentring for a
-moved oracle preserves real reserves and the invariant, and refuses
+moved oracle preserves real reserves exactly and the invariant
+within integer minor-unit rounding, and refuses
 beyond roughly multiplier² from the centre — auto-recentring has a
 range, and whether it beats LP-chosen ranges is an open design
 question the emulation now makes measurable. The other side is

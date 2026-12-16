@@ -172,6 +172,22 @@ class TestDepegGuardAndBreaker(unittest.TestCase):
         self.assertEqual((pool.reserve_m, pool.reserve_q), reserves)
         self.assertLess(abs(pool.deviation_bps()), 1)
 
+    def test_repeated_recentre_cycles_keep_arithmetic_bounded(self):
+        # Exact-rational offsets compound denominators across
+        # swap/recentre cycles (hundred-digit fractions within
+        # 48 hourly cycles in phase2_run.py); integer minor-unit
+        # virtual reserves keep k integral and the spot on peg.
+        pool = make_pool()
+        for cycle in range(200):
+            price = Fraction(201, 100) if cycle % 2 == 0 \
+                else Fraction(199, 100)
+            self.assertTrue(
+                pool.update_oracle(price, corroborated=True))
+            self.assertLess(abs(pool.deviation_bps()), 1)
+            pool.swap("q_to_m" if cycle % 2 == 0 else "m_to_q",
+                      10_000)
+            self.assertEqual(pool.k.denominator, 1)
+
     def test_recentring_beyond_range_refuses(self):
         pool = make_pool(concentration=2)
         # Oracle x100: offsets cannot express it; oracle still

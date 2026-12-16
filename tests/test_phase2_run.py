@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Tests for prototype/phase2_run.py (Phase 2 criterion run)."""
+
+import os
+import sys
+import unittest
+from fractions import Fraction
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
+
+from phase2_run import (  # noqa: E402
+    ALL_SYMBOLS, Phase2Criterion, Phase2Error, run_emulated_phase2,
+)
+
+SYMBOLS = ("mSPY", "mAAPL")
+
+
+def clean(deviation=0):
+    return {symbol: deviation for symbol in SYMBOLS}
+
+
+class TestCriterionTracker(unittest.TestCase):
+    def test_pass_at_exactly_required_hours(self):
+        tracker = Phase2Criterion(SYMBOLS, required_hours=3)
+        for hour in range(3):
+            tracker.observe(hour, clean(25))
+        verdict = tracker.verdict()
+        self.assertEqual(verdict["status"], "pass")
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["observed_hours"], 3)
+        self.assertEqual(verdict["gaps"], [])
+        for symbol in SYMBOLS:
+            record = verdict["per_symbol"][symbol]
+            self.assertEqual(record["observed_hours"], 3)
+            self.assertEqual(record["max_deviation_bps"], Fraction(25))
+            self.assertEqual(
+                record["longest_depeg_stretch_buckets"], 0)
+
+    def test_incomplete_before_required_hours(self):
+        tracker = Phase2Criterion(SYMBOLS, required_hours=3)
+        tracker.observe(0, clean())
+        tracker.observe(1, clean())
+        verdict = tracker.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertFalse(verdict["passed"])
+        self.assertIn("2 of 3", verdict["reasons"][0])
+
+    def test_gap_in_coverage_fails(self):
+        # Three observed hours, but hour 2 was never observed:
+        # unobserved time proves nothing, so this cannot pass.
+        tracker = Phase2Criterion(SYMBOLS, required_hours=3)
+        tracker.observe(0, clean())
+        tracker.observe(1, clean())
+        tracker.observe(3, clean())
+        verdict = tracker.verdict()
+        self.assertEqual(verdict["status"], "fail")
+        self.assertEqual(verdict["gaps"], [(2, 2)])
+        self.assertIn("gap", verdict["reasons"][0])
+
+    def test_missing_extra_and_inexact_deviations_rejected(self):
+        tracker = Phase2Criterion(SYMBOLS, required_hours=3)
+        with self.assertRaises(Phase2Error):
+            tracker.observe(0, {"mSPY": 0})                  # missing
+        with self.assertRaises(Phase2Error):
+            tracker.observe(0, dict(clean(), mNVDA=0))       # extra
+        with self.assertRaises(Phase2Error):
+            tracker.observe(0, {"mSPY": 1.5, "mAAPL": 0})    # float
+        with self.assertRaises(Phase2Error):
+            tracker.observe(0, {"mSPY": True, "mAAPL": 0})   # bool
+        # Rejections left no state behind.
+        tracker.observe(0, clean())
+        self.assertEqual(tracker.verdict()["observed_hours"], 1)
+
+    def test_hours_must_strictly_increase(self):
+        tracker = Phase2Criterion(SYMBOLS, required_hours=3)
+        tracker.observe(5, clean())
+        with self.assertRaises(Phase2Error):
+            tracker.observe(5, clean())
+        with self.assertRaises(Phase2Error):
+            tracker.observe(4, clean())
+        with self.assertRaises(Phase2Error):
+            tracker.observe(True, clean())
+
+    def test_one_bucket_depeg_passes_two_buckets_fail(self):
+        # Each observation is one hour bucket: >1% for one
+        # bucket is inside ">1 hour" budget, two is not.
+        tracker = Phase2Criterion(SYMBOLS, required_hours=3)
+        tracker.observe(0, {"mSPY": 150, "mAAPL": 0})
+        tracker.observe(1, clean())
+        tracker.observe(2, clean())
+        verdict = tracker.verdict()
+        self.assertEqual(verdict["status"], "pass")
+        self.assertEqual(
+            verdict["per_symbol"]["mSPY"]
+            ["longest_depeg_stretch_buckets"], 1)
+
+        tracker = Phase2Criterion(SYMBOLS, required_hours=3)
+        tracker.observe(0, {"mSPY": -150, "mAAPL": 0})
+        tracker.observe(1, {"mSPY": 101, "mAAPL": 0})
+        tracker.observe(2, clean())
+        verdict = tracker.verdict()
+        self.assertEqual(verdict["status"], "fail")
+        self.assertEqual(
+            verdict["per_symbol"]["mSPY"]
+            ["longest_depeg_stretch_buckets"], 2)
+        self.assertIn("mSPY", verdict["reasons"][0])
+
+    def test_exactly_100_bps_is_not_over_one_percent(self):
+        tracker = Phase2Criterion(SYMBOLS, required_hours=3)
+        for hour in range(3):
+            tracker.observe(hour, clean(100))
+        verdict = tracker.verdict()
+        self.assertEqual(verdict["status"], "pass")
+        self.assertEqual(
+            verdict["per_symbol"]["mSPY"]
+            ["longest_depeg_stretch_buckets"], 0)
+        self.assertEqual(
+            verdict["per_symbol"]["mSPY"]["max_deviation_bps"],
+            Fraction(100))
+
+    def test_any_insurance_draw_fails_even_with_perfect_peg(self):
+        tracker = Phase2Criterion(SYMBOLS, required_hours=2)
+        tracker.observe(0, clean())
+        tracker.observe(1, clean())
+        self.assertEqual(tracker.verdict()["status"], "pass")
+        tracker.record_insurance_draw(1, "mAAPL", 1)
+        verdict = tracker.verdict()
+        self.assertEqual(verdict["status"], "fail")
+        self.assertEqual(verdict["insurance_draw_count"], 1)
+        self.assertEqual(verdict["insurance_draw_total"], Fraction(1))
+        self.assertEqual(
+            verdict["per_symbol"]["mAAPL"]["insurance_draw_total"],
+            Fraction(1))
+        with self.assertRaises(Phase2Error):
+            tracker.record_insurance_draw(1, "mAAPL", 0)
+        with self.assertRaises(Phase2Error):
+            tracker.record_insurance_draw(1, "mNVDA", 10)
+        with self.assertRaises(Phase2Error):
+            tracker.record_insurance_draw(1, "mAAPL", 1.5)
+
+
+class TestEmulatedDriver(unittest.TestCase):
+    def test_short_run_incomplete_but_clean(self):
+        summary = run_emulated_phase2(hours=48)
+        verdict = summary["verdict"]
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual(verdict["observed_hours"], 48)
+        self.assertEqual(verdict["gaps"], [])
+        self.assertEqual(verdict["insurance_draw_total"], Fraction(0))
+        self.assertEqual(summary["symbols"], list(ALL_SYMBOLS))
+        self.assertGreater(summary["swaps_executed"], 0)
+        self.assertGreater(summary["insurance_swept_total_q"], 0)
+        # The scheduled stress lands inside 48 hours too.
+        self.assertGreaterEqual(summary["halts"], 1)
+        self.assertGreaterEqual(summary["swaps_refused"], 1)
+        self.assertGreaterEqual(summary["corroborated_jumps"], 1)
+        for symbol in ALL_SYMBOLS:
+            self.assertEqual(
+                verdict["per_symbol"][symbol]["observed_hours"], 48)
+            self.assertLessEqual(
+                summary["max_deviation_bps"][symbol], 100)
+
+    def test_full_default_run_passes_with_stress(self):
+        summary = run_emulated_phase2()
+        verdict = summary["verdict"]
+        self.assertEqual(summary["hours"], 2160)
+        self.assertEqual(verdict["status"], "pass")
+        self.assertEqual(verdict["observed_hours"], 2160)
+        self.assertEqual(verdict["required_hours"], 2160)
+        self.assertEqual(verdict["insurance_draw_count"], 0)
+        self.assertGreaterEqual(summary["halts"], 1)
+        self.assertGreaterEqual(summary["swaps_refused"], 1)
+        self.assertGreaterEqual(summary["oversized_attempts"], 1)
+        self.assertGreaterEqual(summary["corroborated_jumps"], 1)
+        self.assertGreater(summary["swaps_executed"], 10_000)
+        self.assertGreater(summary["insurance_swept_total_q"], 0)
+        self.assertEqual(summary["insurance_sweeps"], 90)
+        for symbol in ALL_SYMBOLS:
+            record = verdict["per_symbol"][symbol]
+            self.assertEqual(record["observed_hours"], 2160)
+            self.assertLessEqual(
+                record["longest_depeg_stretch_buckets"], 1)
+
+    def test_deterministic_same_seed_same_summary(self):
+        first = run_emulated_phase2(hours=96)
+        second = run_emulated_phase2(hours=96)
+        self.assertEqual(first, second)
+        other = run_emulated_phase2(hours=96, seed=7)
+        self.assertNotEqual(
+            first["final_oracle_prices"],
+            other["final_oracle_prices"])
+
+    def test_shortfall_injection_fails_the_verdict(self):
+        summary = run_emulated_phase2(
+            hours=48, shortfall=(10, "mSPY", 5_000))
+        verdict = summary["verdict"]
+        self.assertEqual(verdict["status"], "fail")
+        self.assertEqual(verdict["insurance_draw_total"],
+                         Fraction(5_000))
+        self.assertIn("mSPY", verdict["reasons"][0])
+
+    def test_driver_inputs_validated(self):
+        with self.assertRaises(Phase2Error):
+            run_emulated_phase2(hours=0)
+        with self.assertRaises(Phase2Error):
+            run_emulated_phase2(hours=48.0)
+        with self.assertRaises(Phase2Error):
+            run_emulated_phase2(hours=48, shortfall=(48, "mSPY", 1))
+        with self.assertRaises(Phase2Error):
+            run_emulated_phase2(hours=48, shortfall=(1, "mNVDA", 1))
+        with self.assertRaises(Phase2Error):
+            run_emulated_phase2(hours=48, shortfall=(1, "mSPY", 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

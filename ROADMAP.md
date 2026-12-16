@@ -3573,6 +3573,53 @@
   12 new Python tests. Next attackable: the Phase 2
   success-criterion measurement over a longer emulated
   run.
+- Emulated Phase 2 success-criterion run DONE 2026-12-16
+  (Mirror loop): `prototype/phase2_run.py` -- the criterion
+  ("3 months of testnet operation with no insurance-fund
+  draw and no depeg >1% for >1 hour on any asset") finally
+  has a judge. `Phase2Criterion` states its conventions:
+  3 months = 90 x 24 = 2,160 hourly buckets, each bucket
+  one observation, so >1% for more than 1 consecutive
+  bucket fails and exactly 100 bps never counts; coverage
+  must be contiguous (a gap fails -- unobserved time
+  proves nothing), the observed set must be exactly the
+  expected symbols, and any insurance draw above zero
+  fails however clean the peg; the verdict distinguishes
+  pass / fail / incomplete with reasons, and a failure on
+  record is a fail before the duration elapses because no
+  later hour undoes it. The deterministic driver runs all
+  seven wave pools (launch, expansion, mMXRF11) for 2,160
+  logical hours: seeded exact-Fraction oracle walk,
+  scheduled stress (4 corroborated few-percent jumps, 3
+  uncorroborated +12% halts corroborated the next hour, 3
+  oversized swaps refused by the depeg guard and counted),
+  alternating-direction swaps, daily insurance sweep.
+  Default run passes: 15,117 swaps executed, 3 refused
+  (the oversized attempts), 113,843 qBTC minor units swept
+  to insurance over 90 sweeps, worst deviation 10.63 bps
+  (mMSFT), longest depeg stretch 0 buckets, no draw --
+  auto-recentring plus the guard keep the emulated peg far
+  inside the limit, which is a property of the model, not
+  evidence about real prices. Two premise findings fixed
+  on the way: exact-rational recentring compounded
+  denominators until fractions ran to hundreds of digits
+  within 48 hourly cycles, so `amm.py` now rounds virtual
+  reserves to whole minor units (reserves exact, `k`
+  within integer rounding); and swaps sized by each leg's
+  own token reserve drifted the real reserves single-sided
+  until the guard refused a third of the flow, so legs are
+  sized by equal qBTC value. Fault injection
+  (`shortfall=`) records a modelled draw and fails the
+  verdict, proving the draw leg is live. Honest limits:
+  logical hours, seeded oracle path (not market data), no
+  rollup/testnet/bug bounty, a draw is an input event --
+  the liquidation engine that would produce one is not
+  modelled -- and pooled vs per-class fund stays the
+  owner's decision. 14 new Python tests (13 criterion/run,
+  1 bounded-recentring). Next attackable: the emulated
+  auto-liquidation / mint-redeem Mirror Chain slice, which
+  is what would turn insurance draws from inputs into
+  modelled events.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

@@ -19,7 +19,13 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
 - The pool is centred on the oracle price: the first deposit
   must match the oracle ratio (within 1%), and ``recentre``
   re-solves the offsets for a moved oracle while preserving
-  real reserves and ``k`` exactly. Recentring is not magic:
+  real reserves exactly and ``k`` within integer rounding:
+  the virtual reserves are rounded to whole minor units, as
+  a fixed-point pool would, because exact-rational offsets
+  compound denominators across swap/recentre cycles until a
+  long run's arithmetic explodes (measured in
+  ``phase2_run.py``: hundred-digit fractions within 48
+  hourly cycles). Recentring is not magic:
   if the oracle has moved beyond what non-negative offsets
   can express (a factor of roughly multiplier**2 from the
   centre), it refuses -- the pool must first be arbitraged
@@ -284,30 +290,39 @@ class AmmPool:
     def recentre(self):
         """Re-solve virtual offsets for the current oracle price.
 
-        Preserves real reserves and k. Refuses when the oracle
-        is beyond the range non-negative offsets can express.
+        Preserves real reserves exactly and k within integer
+        rounding: virtual reserves are whole minor units
+        (virtual_m = round(sqrt(k / p)), virtual_q =
+        round(k / virtual_m)), so the spot lands within
+        roughly one minor unit of virtual depth from the
+        oracle and the arithmetic stays bounded over
+        thousands of swap/recentre cycles. Refuses when the
+        oracle is beyond the range non-negative offsets can
+        express.
         """
         if self.total_shares == 0:
             raise AmmError("empty pool cannot recentre")
         k = self.k
-        # virtual_m = sqrt(k / p), virtual_q = sqrt(k * p), in
-        # scaled integers so the result stays exact-rational.
-        scale = 10 ** 12
         ratio = k / self.oracle_price
-        virtual_m = Fraction(
-            isqrt(ratio.numerator * scale * scale // ratio.denominator),
-            scale)
+        virtual_m = isqrt(ratio.numerator // ratio.denominator)
+        # Round to nearest: (n + 1/2)^2 <= ratio rounds up.
+        if (2 * virtual_m + 1) ** 2 * ratio.denominator \
+                <= 4 * ratio.numerator:
+            virtual_m += 1
         if virtual_m == 0:
             raise AmmError("oracle price beyond recentring range")
-        virtual_q = k / virtual_m
+        virtual_q_exact = k / virtual_m
+        virtual_q = (2 * virtual_q_exact.numerator
+                     + virtual_q_exact.denominator) \
+            // (2 * virtual_q_exact.denominator)
         offset_m = virtual_m - self.reserve_m
         offset_q = virtual_q - self.reserve_q
         if offset_m < 0 or offset_q < 0:
             raise AmmError(
                 "oracle beyond recentring range: arbitrate the "
                 "pool back into range or wind it down")
-        self._offset_m = offset_m
-        self._offset_q = offset_q
+        self._offset_m = Fraction(offset_m)
+        self._offset_q = Fraction(offset_q)
 
     # -- swaps ---------------------------------------------------------
 
