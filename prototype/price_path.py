@@ -109,50 +109,65 @@ Conventions, stated plainly:
   jumps and crash propagation themselves are never
   scaled, and a rally schedules no cluster. Correlation
   stays elevated through the same cluster, not only in
-  the crash hour, led by the crashed factor with partial
-  cross-factor spillover: on ordinary hours inside it --
-  hours with no scheduled BTC or equity move -- the
-  crashed factor's loading of every series is amplified
-  x3/2 for the first 24 hours and x5/4 for the next 24
-  (assumed parameters, not estimated; the excess over
-  the calm loading halves at the second step, as the
-  volatility excess does, and both steps sit below the
-  crash hour's x2, which stays the peak), effective
-  |beta| capped at 1.00, while the other factor's
-  loading receives half the crashed factor's excess:
-  x5/4 in the first window, x9/8 in the second. Formally
-  each factor's multiplier is ``max(own direct
-  multiplier, 1 + (other factor's direct multiplier -
-  1) / 2)``. So in a BTC crash's cluster the multipliers
-  run (crypto x3/2, equity x5/4) then (x5/4, x9/8):
-  mQQQ's crypto loading runs 0.20 -> 0.30 -> 0.25 while
-  its equity loading 0.90 caps at 1.00 in both windows
-  on spillover alone (1.125, then 1.0125 uncapped),
-  mSPY's equity loading runs 0.60 -> 0.75 -> 0.675,
-  mMXRF11's crypto 0.03 -> 0.045 -> 0.0375 and equity
-  0.15 -> 0.1875 -> 0.16875, and BTC's equity loading
-  0.25 -> 0.3125 -> 0.28125 (its crypto loading is
-  already at the 1.00 cap). In an equity crash's cluster
-  the multipliers run (crypto x5/4, equity x3/2) then
-  (x9/8, x5/4): mSPY's equity loading runs 0.60 ->
-  0.90 -> 0.75 with crypto 0.10 -> 0.125 -> 0.1125,
+  the crash hour, led by the crashed factor with partial,
+  directionally asymmetric cross-factor spillover: on
+  ordinary hours inside it -- hours with no scheduled
+  BTC or equity move -- the crashed factor's loading of
+  every series is amplified x3/2 for the first 24 hours
+  and x5/4 for the next 24 (assumed parameters, not
+  estimated; the excess over the calm loading halves at
+  the second step, as the volatility excess does, and
+  both steps sit below the crash hour's x2, which stays
+  the peak), effective |beta| capped at 1.00, while the
+  other factor's loading receives a direction-dependent
+  fraction of the crashed factor's excess: an equity
+  crash spills 2/3 of its excess into the crypto
+  loading (x4/3 in the first window, x7/6 in the
+  second), because an equity crash is read here as a
+  broad risk-off / liquidity shock and crypto is a
+  high-beta risk asset, while a crypto crash spills
+  only 1/3 of its excess into the equity loading
+  (x7/6, then x13/12), because a crypto crash is read
+  as the narrower, crypto-market-specific shock. The
+  two assumed fractions average to the previous
+  symmetric 1/2 and are the same in both windows.
+  Formally the crypto multiplier is ``max(crypto
+  direct, 1 + (equity direct - 1) x 2/3)`` and the
+  equity multiplier ``max(equity direct, 1 + (crypto
+  direct - 1) x 1/3)``. So in a BTC crash's cluster the
+  multipliers run (crypto x3/2, equity x7/6) then
+  (x5/4, x13/12): mQQQ's crypto loading runs 0.20 ->
+  0.30 -> 0.25 while its equity loading 0.90 caps at
+  1.00 in the first window on spillover alone (1.05
+  uncapped) and runs to 0.975 in the second, mSPY's
+  equity loading runs 0.60 -> 0.70 -> 0.65, mMXRF11's
+  crypto 0.03 -> 0.045 -> 0.0375 and equity 0.15 ->
+  0.175 -> 0.1625, and BTC's equity loading 0.25 ->
+  7/24 (about 0.2917) -> 13/48 (about 0.2708) (its
+  crypto loading is already at the 1.00 cap). In an
+  equity crash's cluster the multipliers run (crypto
+  x4/3, equity x3/2) then (x7/6, x5/4): mSPY's equity
+  loading runs 0.60 -> 0.90 -> 0.75 with crypto 0.10
+  -> 2/15 (about 0.1333) -> 7/60 (about 0.1167),
   mQQQ's equity 0.90 caps at 1.00 in both steps with
-  crypto 0.20 -> 0.25 -> 0.225, mMXRF11's equity
-  0.15 -> 0.225 -> 0.1875 with crypto 0.03 -> 0.0375
-  -> 0.03375, and BTC's equity loading 0.25 -> 0.375
-  -> 0.3125, while a zero loading stays zero and immune
-  under either multiplier. If clusters from both
-  factors overlap, each factor takes that maximum
-  independently and multipliers never compound: a
-  crypto cluster in its second window with an equity
-  cluster in its first gives crypto max(x5/4, x5/4) =
-  x5/4 (its own direct step and the spillover from the
-  equity first window coincide) and equity max(x3/2,
-  x9/8) = x3/2 at the same hour. Cross-factor spillover
-  is therefore half the crashed factor's excess by
-  assumption -- an assumed fraction, the same in both
-  directions and both windows, not estimated from any
-  data: a stated simplification, not a measurement. The
+  crypto 0.20 -> 4/15 (about 0.2667) -> 7/30 (about
+  0.2333), mMXRF11's equity 0.15 -> 0.225 -> 0.1875
+  with crypto 0.03 -> 0.04 -> 0.035, and BTC's equity
+  loading 0.25 -> 0.375 -> 0.3125, while a zero loading
+  stays zero and immune under either multiplier. If
+  clusters from both factors overlap, each factor takes
+  that maximum independently and multipliers never
+  compound: a crypto cluster in its second window with
+  an equity cluster in its first gives crypto
+  max(x5/4, x4/3) = x4/3 (the spillover from the equity
+  first window beats its own direct step) and equity
+  max(x3/2, x13/12) = x3/2 at the same hour.
+  Cross-factor spillover is therefore directionally
+  asymmetric by assumption -- assumed fractions (2/3
+  equity-to-crypto, 1/3 crypto-to-equity, averaging to
+  1/2), the same in both windows, not estimated from
+  any data: a stated simplification, not a
+  measurement. The
   two cluster effects are distinct and both apply,
   without double-counting either: the loading
   amplification raises the common-factor share of the
@@ -163,8 +178,12 @@ Conventions, stated plainly:
   cluster the crashed factor component's coefficient
   against its calm value is x3/2 x2 = x3 in the first
   window and x5/4 x3/2 = x15/8 in the second, the
-  spillover-only other factor component's is x5/4 x2 =
-  x5/2, then x9/8 x3/2 = x27/16, and the idiosyncratic
+  spillover-only other factor component's depends on
+  the direction -- in a BTC cluster the equity
+  component's is x7/6 x2 = x7/3, then x13/12 x3/2 =
+  x13/8, while in an equity cluster the crypto
+  component's is x4/3 x2 = x8/3, then x7/6 x3/2 = x7/4
+  -- and the idiosyncratic
   component's is only the volatility scale (x2, then
   x3/2). Precedence is explicit: a scheduled BTC or
   equity move hour -- crash or recovery -- takes no
@@ -226,14 +245,16 @@ through (crypto for a BTC shock, equity for an equity
 shock, capped at |beta| 1.00) while recoveries use the
 calm beta, and ordinary hours inside the post-crash
 cluster amplify the crashed factor's loading x3/2
-then x5/4 with the other factor receiving half the
-excess, x5/4 then x9/8 (same cap; cross-factor
-spillover is that assumed half-excess fraction, the
-same in both directions and both windows, not
-estimated -- a simplification, and the cap binds the
-high equity loadings in both steps of an equity
-cluster and on spillover alone in a BTC cluster,
-compressing their ordering),
+then x5/4 with directionally asymmetric spillover
+into the other factor -- an equity crash spills 2/3
+of its excess into crypto (x4/3 then x7/6), a crypto
+crash 1/3 into equity (x7/6 then x13/12), same cap;
+those spillover fractions are assumed, not estimated
+(averaging to the previous symmetric 1/2, the same in
+both windows -- a simplification, and the cap binds
+the high equity loadings in both steps of an equity
+cluster and in the first window of a BTC cluster on
+spillover alone, compressing their ordering),
 and the equity
 schedule itself (-1000 bps at hour 1300, +600 at 1350)
 is one assumed stress step, not market data);
@@ -306,15 +327,24 @@ CRASH_BETA_CAP_HUNDREDTHS = 100         # amplified |beta| cap (1.00)
 # window, x5/4 for the second -- the excess over the
 # calm loading halves, as the volatility excess does,
 # and both sit below the crash hour's x2 peak. The
-# other factor receives half the crashed factor's
-# excess (x5/4, then x9/8) as cross-factor spillover:
-# each factor's multiplier is max(own direct, 1 +
-# (other direct - 1) x CLUSTER_SPILLOVER_FRACTION), so
-# overlapping clusters take that maximum per factor and
-# never compound. Same cap as above.
+# other factor receives a direction-dependent fraction
+# of the crashed factor's excess as cross-factor
+# spillover (assumed, not estimated; the two fractions
+# average to the previous symmetric 1/2 and are the
+# same in both windows): an equity crash spills 2/3 of
+# its excess into the crypto loading (x4/3, then x7/6)
+# -- a broad risk-off / liquidity shock, crypto a
+# high-beta risk asset -- while a crypto crash spills
+# 1/3 into the equity loading (x7/6, then x13/12) --
+# the narrower, crypto-market-specific shock. Each
+# factor's multiplier is max(own direct, 1 + (other
+# direct - 1) x its spillover fraction), so overlapping
+# clusters take that maximum per factor and never
+# compound. Same cap as above.
 CLUSTER_LOADING_MULTIPLIER_FIRST = Fraction(3, 2)
 CLUSTER_LOADING_MULTIPLIER_SECOND = Fraction(5, 4)
-CLUSTER_SPILLOVER_FRACTION = Fraction(1, 2)
+CLUSTER_SPILLOVER_EQUITY_TO_CRYPTO_FRACTION = Fraction(2, 3)
+CLUSTER_SPILLOVER_CRYPTO_TO_EQUITY_FRACTION = Fraction(1, 3)
 
 
 class PricePathError(ValueError):
@@ -470,27 +500,37 @@ def _cluster_loading_multipliers(hour, scheduled_shock=False,
 
     Correlation stays elevated through the post-crash
     cluster, decaying with it, led by the crashed factor
-    with partial cross-factor spillover: on an ordinary
-    hour inside a cluster (the 24 hours after a scheduled
-    crash, then the 24 after that -- the same windows as
-    ``_vol_multiplier``) the crashed factor's loading is
-    amplified x3/2, then x5/4 (assumed parameters, not
-    estimated; the excess over the calm loading halves at
-    the second step and both sit below the crash hour's
-    x2 peak), while the other factor's loading receives
-    half the crashed factor's excess -- x5/4 in the first
-    window, x9/8 in the second. Formally each factor's
-    multiplier is ``max(own direct multiplier, 1 + (other
-    factor's direct multiplier - 1) / 2)`` over the two
-    direct multipliers from ``_factor_cluster_multiplier``,
-    so if clusters from both factors overlap each factor
-    takes that maximum independently (a crypto cluster in
-    its second window with an equity cluster in its first
-    gives crypto max(x5/4, x5/4) = x5/4 and equity
-    max(x3/2, x9/8) = x3/2); multipliers never compound.
-    The half-excess spillover fraction is assumed, the
-    same in both directions and both windows, not
-    estimated. Precedence: a scheduled BTC or equity
+    with partial, directionally asymmetric cross-factor
+    spillover: on an ordinary hour inside a cluster (the
+    24 hours after a scheduled crash, then the 24 after
+    that -- the same windows as ``_vol_multiplier``) the
+    crashed factor's loading is amplified x3/2, then
+    x5/4 (assumed parameters, not estimated; the excess
+    over the calm loading halves at the second step and
+    both sit below the crash hour's x2 peak), while the
+    other factor's loading receives a direction-dependent
+    fraction of the crashed factor's excess -- an equity
+    crash spills 2/3 of its excess into crypto (x4/3 in
+    the first window, x7/6 in the second; a broad
+    risk-off / liquidity shock, crypto a high-beta risk
+    asset) and a crypto crash spills 1/3 into equity
+    (x7/6, then x13/12; the narrower,
+    crypto-market-specific shock). Formally the crypto
+    multiplier is ``max(crypto direct, 1 + (equity
+    direct - 1) x 2/3)`` and the equity multiplier
+    ``max(equity direct, 1 + (crypto direct - 1) x
+    1/3)`` over the two direct multipliers from
+    ``_factor_cluster_multiplier``, so a BTC cluster
+    runs (x3/2, x7/6) then (x5/4, x13/12), an equity
+    cluster (x4/3, x3/2) then (x7/6, x5/4), and if
+    clusters from both factors overlap each factor takes
+    that maximum independently (a crypto cluster in its
+    second window with an equity cluster in its first
+    gives crypto max(x5/4, x4/3) = x4/3 and equity
+    max(x3/2, x13/12) = x3/2); multipliers never
+    compound. The spillover fractions are assumed, not
+    estimated, averaging to the previous symmetric 1/2
+    and the same in both windows. Precedence: a scheduled BTC or equity
     move hour -- crash or recovery -- takes no cluster
     amplification at all (``scheduled_shock=True`` returns
     (1, 1) even inside an earlier crash's cluster), so
@@ -511,10 +551,10 @@ def _cluster_loading_multipliers(hour, scheduled_shock=False,
         else equity_moves)
     return (max(crypto_direct,
                 1 + (equity_direct - 1)
-                * CLUSTER_SPILLOVER_FRACTION),
+                * CLUSTER_SPILLOVER_EQUITY_TO_CRYPTO_FRACTION),
             max(equity_direct,
                 1 + (crypto_direct - 1)
-                * CLUSTER_SPILLOVER_FRACTION))
+                * CLUSTER_SPILLOVER_CRYPTO_TO_EQUITY_FRACTION))
 
 
 def _effective_beta_hundredths(beta_hundredths, multiplier):
@@ -524,9 +564,10 @@ def _effective_beta_hundredths(beta_hundredths, multiplier):
     |beta| 1.00, the same ceiling the crash-hour
     propagation amplification applies -- so mQQQ's 0.90
     equity loading caps at 1.00 in both equity-cluster
-    steps rather than reaching 1.35/1.125 (and in both
-    BTC-cluster windows on spillover alone, 1.125/1.0125
-    uncapped), BTC's 1.00 crypto loading is unchanged,
+    steps rather than reaching 1.35/1.125 (and in the
+    first BTC-cluster window on spillover alone, 1.05
+    uncapped, running to 0.975 uncapped in the second),
+    BTC's 1.00 crypto loading is unchanged,
     and a zero loading stays zero
     (immune). A multiplier of 1 (calm or scheduled hour)
     returns the calm loading untouched, cap included.
@@ -552,8 +593,10 @@ def _ordinary_composed_bps(crypto_beta_hundredths,
     scaled by ``vol_scale`` -- the two distinct cluster
     effects: loading amplification raises the factor
     share against the idiosyncratic noise (correlation
-    up, led by the crashed factor with half-excess
-    spillover into the other loading; the idiosyncratic
+    up, led by the crashed factor with directionally
+    asymmetric spillover into the other loading (2/3 of
+    an equity crash's excess into crypto, 1/3 of a
+    crypto crash's into equity); the idiosyncratic
     draw itself is not amplified), volatility scaling
     raises the whole move (volatility up). Rounding is
     the stated two steps, each half away from zero:
@@ -1005,9 +1048,11 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
     for 24h then x3/2 for 24h (volatility up) and, on
     ordinary hours only, the crashed factor's loading
     amplifies x3/2 then x5/4 under the same cap while the
-    other factor's receives half the excess, x5/4 then
-    x9/8 (correlation up, led by the crashed factor with
-    partial cross-factor spillover; assumed parameters,
+    other factor's receives directionally asymmetric
+    spillover -- 2/3 of an equity crash's excess into
+    crypto (x4/3 then x7/6), 1/3 of a crypto crash's
+    into equity (x7/6 then x13/12) (correlation up, led
+    by the crashed factor; assumed parameters,
     and a scheduled crash/recovery hour takes no cluster
     amplification, so its existing rule is unchanged);
     stress outside the

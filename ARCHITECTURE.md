@@ -135,8 +135,11 @@ loadings to every series, BTC included, with
 crash-amplified betas and post-crash volatility and
 ordinary-hour loading amplification (the crashed
 factor's loading x3/2 then x5/4, capped at 1.00, with
-the other factor receiving half the excess, x5/4 then
-x9/8, as partial cross-factor spillover) clustering --
+directionally asymmetric partial cross-factor
+spillover -- an equity crash spills 2/3 of its excess
+into crypto (x4/3 then x7/6), a crypto crash 1/3 into
+equity (x7/6 then x13/12), assumed fractions averaging
+to 1/2, same in both windows) clustering --
 with spot/perp sub-funds emulated separately (sharing
 them in production is an open design question).
 

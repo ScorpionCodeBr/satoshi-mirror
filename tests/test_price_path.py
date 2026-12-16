@@ -17,6 +17,8 @@ from phase2_run import Phase2Error, run_emulated_phase2  # noqa: E402
 from price_path import (  # noqa: E402
     ASSET_JUMPS, ASSET_LOADINGS_HUNDREDTHS, ASSET_START_CENTS,
     BTC_LOADINGS_HUNDREDTHS, BTC_MOVES, BTC_START_CENTS,
+    CLUSTER_SPILLOVER_CRYPTO_TO_EQUITY_FRACTION,
+    CLUSTER_SPILLOVER_EQUITY_TO_CRYPTO_FRACTION,
     CRYPTO_FACTOR_BPS, EQUITY_FACTOR_BPS, EQUITY_MOVES,
     IDIOSYNCRATIC_BPS,
     SYMBOLS, PricePath, PricePathError,
@@ -472,35 +474,43 @@ class TestFactorModel(unittest.TestCase):
         # cluster, the excess over calm halving at the
         # second step -- after each scheduled crash (BTC
         # 1000/1700 crypto, equity 1300), and the other
-        # factor receives half the crashed factor's excess
-        # as cross-factor spillover: x5/4 in the first
-        # window, x9/8 in the second. Crash hours, recovery
-        # hours and calm hours amplify nothing. Expected
-        # pairs are (crypto, equity) multipliers.
+        # factor receives a direction-dependent fraction of
+        # the crashed factor's excess as cross-factor
+        # spillover: an equity crash spills 2/3 into crypto
+        # (x4/3 first window, x7/6 second), a crypto crash
+        # 1/3 into equity (x7/6, then x13/12) -- assumed
+        # fractions averaging to 1/2, same in both windows.
+        # Crash hours, recovery hours and calm hours amplify
+        # nothing. Expected pairs are (crypto, equity)
+        # multipliers, hand-computed literals.
         one, first, second = Fraction(1), Fraction(3, 2), \
             Fraction(5, 4)
-        spill_first, spill_second = Fraction(5, 4), \
-            Fraction(9, 8)
+        # Equity spillover inside a BTC (crypto) cluster:
+        btc_spill_first, btc_spill_second = Fraction(7, 6), \
+            Fraction(13, 12)
+        # Crypto spillover inside an equity cluster:
+        eq_spill_first, eq_spill_second = Fraction(4, 3), \
+            Fraction(7, 6)
         for hour, expected in ((999, (one, one)),
                                (1000, (one, one)),
-                               (1001, (first, spill_first)),
-                               (1024, (first, spill_first)),
-                               (1025, (second, spill_second)),
-                               (1048, (second, spill_second)),
+                               (1001, (first, btc_spill_first)),
+                               (1024, (first, btc_spill_first)),
+                               (1025, (second, btc_spill_second)),
+                               (1048, (second, btc_spill_second)),
                                (1049, (one, one)),
                                (1100, (one, one)),
                                (1101, (one, one)),
                                (1299, (one, one)),
                                (1300, (one, one)),
-                               (1301, (spill_first, first)),
-                               (1324, (spill_first, first)),
-                               (1325, (spill_second, second)),
-                               (1348, (spill_second, second)),
+                               (1301, (eq_spill_first, first)),
+                               (1324, (eq_spill_first, first)),
+                               (1325, (eq_spill_second, second)),
+                               (1348, (eq_spill_second, second)),
                                (1349, (one, one)),
                                (1350, (one, one)),
                                (1351, (one, one)),
-                               (1701, (first, spill_first)),
-                               (1725, (second, spill_second)),
+                               (1701, (first, btc_spill_first)),
+                               (1725, (second, btc_spill_second)),
                                (1749, (one, one)),
                                (1800, (one, one)),
                                (1801, (one, one))):
@@ -536,66 +546,76 @@ class TestFactorModel(unittest.TestCase):
         self.assertEqual(
             _effective_beta_hundredths(90, Fraction(1)), 90)
         # Spillover effective loadings, exact: in a BTC
-        # cluster mSPY's equity loading runs 0.60 -> 0.75
-        # -> 0.675 and mQQQ's 0.90 caps at 1.00 in both
-        # windows on spillover alone; in an equity cluster
-        # mQQQ's crypto loading runs 0.20 -> 0.25 -> 0.225
-        # and mMXRF11's 0.03 -> 0.0375 -> 0.03375; a zero
-        # loading is immune to spillover too.
+        # cluster mSPY's equity loading runs 0.60 -> 0.70
+        # -> 0.65 and mQQQ's 0.90 caps at 1.00 in the first
+        # window on spillover alone (1.05 uncapped), then
+        # 0.975 uncapped; BTC's equity 0.25 -> 7/24 ->
+        # 13/48. In an equity cluster mQQQ's crypto loading
+        # runs 0.20 -> 4/15 -> 7/30 and mMXRF11's 0.03 ->
+        # 0.04 -> 0.035; a zero loading is immune to
+        # spillover too. Hundredths below are literals.
         self.assertEqual(
-            _effective_beta_hundredths(60, spill_first), 75)
+            _effective_beta_hundredths(60, btc_spill_first), 70)
         self.assertEqual(
-            _effective_beta_hundredths(60, spill_second),
-            Fraction(135, 2))
+            _effective_beta_hundredths(60, btc_spill_second), 65)
         self.assertEqual(
-            _effective_beta_hundredths(90, spill_first), 100)
+            _effective_beta_hundredths(90, btc_spill_first), 100)
         self.assertEqual(
-            _effective_beta_hundredths(90, spill_second), 100)
+            _effective_beta_hundredths(90, btc_spill_second),
+            Fraction(195, 2))
         self.assertEqual(
-            _effective_beta_hundredths(25, spill_first),
-            Fraction(125, 4))
+            _effective_beta_hundredths(25, btc_spill_first),
+            Fraction(175, 6))
         self.assertEqual(
-            _effective_beta_hundredths(20, spill_first), 25)
+            _effective_beta_hundredths(25, btc_spill_second),
+            Fraction(325, 12))
         self.assertEqual(
-            _effective_beta_hundredths(20, spill_second),
-            Fraction(45, 2))
+            _effective_beta_hundredths(20, eq_spill_first),
+            Fraction(80, 3))
         self.assertEqual(
-            _effective_beta_hundredths(3, spill_first),
-            Fraction(15, 4))
+            _effective_beta_hundredths(20, eq_spill_second),
+            Fraction(70, 3))
         self.assertEqual(
-            _effective_beta_hundredths(3, spill_second),
-            Fraction(27, 8))
+            _effective_beta_hundredths(3, eq_spill_first), 4)
         self.assertEqual(
-            _effective_beta_hundredths(0, spill_first), 0)
+            _effective_beta_hundredths(3, eq_spill_second),
+            Fraction(7, 2))
         self.assertEqual(
-            _effective_beta_hundredths(0, spill_second), 0)
+            _effective_beta_hundredths(0, btc_spill_first), 0)
+        self.assertEqual(
+            _effective_beta_hundredths(0, eq_spill_first), 0)
 
     def test_cluster_spillover_overlap_max_rule(self):
         # The default schedules' clusters never overlap, so
         # exercise the overlapping case with stated
         # schedules: a BTC crash at hour 100 and an equity
         # crash at hour 120. Each factor's multiplier is
-        # max(own direct, 1 + (other direct - 1) / 2),
-        # independently, never compounding -- at hour 130
-        # the crypto cluster is in its second window (direct
-        # x5/4) while the equity cluster is in its first
-        # (direct x3/2), so crypto takes max(x5/4, x5/4)
-        # (direct and spillover coincide) and equity
-        # max(x3/2, x9/8).
+        # the maximum of its own direct multiplier and the
+        # directional spillover from the other factor (2/3
+        # of an equity excess into crypto, 1/3 of a crypto
+        # excess into equity), independently, never
+        # compounding -- at hour 130 the crypto cluster is
+        # in its second window (direct x5/4) while the
+        # equity cluster is in its first (direct x3/2), so
+        # crypto takes max(x5/4, x4/3) = x4/3 (the equity
+        # spillover beats its own direct step) and equity
+        # max(x3/2, x13/12) = x3/2. Literals below are
+        # hand-computed.
         one, first, second = Fraction(1), Fraction(3, 2), \
             Fraction(5, 4)
-        spill_first, spill_second = Fraction(5, 4), \
-            Fraction(9, 8)
+        btc_spill_first = Fraction(7, 6)   # equity, BTC cluster
+        eq_spill_first = Fraction(4, 3)    # crypto, equity cluster
+        eq_spill_second = Fraction(7, 6)
         btc_moves = {100: -2_000, 110: 1_200}
         equity_moves = {120: -1_000, 200: 600}
         for hour, expected in ((100, (one, one)),
-                               (101, (first, spill_first)),
-                               (120, (first, spill_first)),
+                               (101, (first, btc_spill_first)),
+                               (120, (first, btc_spill_first)),
                                (121, (first, first)),
-                               (125, (second, first)),
-                               (130, (second, first)),
+                               (125, (eq_spill_first, first)),
+                               (130, (eq_spill_first, first)),
                                (145, (second, second)),
-                               (149, (spill_second, second)),
+                               (149, (eq_spill_second, second)),
                                (169, (one, one)),
                                (201, (one, one))):
             self.assertEqual(
@@ -616,12 +636,12 @@ class TestFactorModel(unittest.TestCase):
         # largest direct multiplier, never compounding:
         # crashes at 100 and 120 give crypto x3/2 at hour
         # 130 (ages 30 and 10), not x5/4 x3/2, and equity
-        # the half-excess spillover x5/4.
+        # the crypto-to-equity spillover x7/6.
         self.assertEqual(
             _cluster_loading_multipliers(
                 130, btc_moves={100: -2_000, 120: -2_500},
                 equity_moves={}),
-            (first, spill_first))
+            (first, btc_spill_first))
         # A sub-crash scheduled move in either factor opens
         # no cluster -- and no spillover -- for that factor.
         self.assertEqual(
@@ -713,98 +733,147 @@ class TestFactorModel(unittest.TestCase):
 
     def test_cluster_spillover_composed_exact(self):
         # The crashed factor amplifies in full and the
-        # other factor receives half the excess. Loadings
-        # (0.10, 0.60), factors +20/+20, no idiosyncratic,
-        # calm move 14 bps.
-        one, first, second = Fraction(1), Fraction(3, 2), \
-            Fraction(5, 4)
-        spill_first, spill_second = Fraction(5, 4), \
-            Fraction(9, 8)
+        # other factor receives its directional spillover
+        # fraction of the excess (2/3 equity-to-crypto,
+        # 1/3 crypto-to-equity). Loadings (0.10, 0.60),
+        # factors +20/+20, no idiosyncratic, calm move
+        # 14 bps. All expected bps are hand-computed
+        # literals.
+        first, second = Fraction(3, 2), Fraction(5, 4)
+        btc_spill_first, btc_spill_second = Fraction(7, 6), \
+            Fraction(13, 12)
+        eq_spill_first, eq_spill_second = Fraction(4, 3), \
+            Fraction(7, 6)
         # BTC crash cluster, first window: multipliers
-        # (x3/2, x5/4), loadings (0.15, 0.75) give
-        # 3 + 15 = 18, vol x2 = 36 -- between the 30 of
+        # (x3/2, x7/6), loadings (0.15, 0.70) give
+        # 3 + 14 = 17, vol x2 = 34 -- between the 30 of
         # zero spillover and the 42 of both factors full.
         self.assertEqual(_ordinary_composed_bps(
             10, 60, 20, 20, 0, Fraction(2),
-            (first, spill_first)), 36)
+            (first, btc_spill_first)), 34)
         # Equity crash cluster, first window: multipliers
-        # (x5/4, x3/2), loadings (0.125, 0.90) give
-        # 2.5 + 18 = 20.5 -> 21 half away, vol x2 = 42.
+        # (x4/3, x3/2), loadings (2/15, 0.90) give
+        # 8/3 + 18 = 62/3, rounded half away to 21,
+        # vol x2 = 42.
         self.assertEqual(_ordinary_composed_bps(
             10, 60, 20, 20, 0, Fraction(2),
-            (spill_first, first)), 42)
+            (eq_spill_first, first)), 42)
         # Second windows decay per factor, spillover with
-        # them: BTC cluster (x5/4, x9/8) loadings
-        # (0.125, 0.675) give 2.5 + 13.5 = 16, vol x3/2
-        # = 24; equity cluster (x9/8, x5/4) loadings
-        # (0.1125, 0.75) give 2.25 + 15 = 17.25 -> 17,
-        # vol x3/2 = 25.5 -> 26.
+        # them: BTC cluster (x5/4, x13/12) loadings
+        # (0.125, 0.65) give 2.5 + 13 = 15.5 -> 16, vol
+        # x3/2 = 24; equity cluster (x7/6, x5/4) loadings
+        # (7/60, 0.75) give 7/3 + 15 = 52/3 -> 17, vol
+        # x3/2 = 25.5 -> 26.
         self.assertEqual(_ordinary_composed_bps(
             10, 60, 20, 20, 0, Fraction(3, 2),
-            (second, spill_second)), 24)
+            (second, btc_spill_second)), 24)
         self.assertEqual(_ordinary_composed_bps(
             10, 60, 20, 20, 0, Fraction(3, 2),
-            (spill_second, second)), 26)
+            (eq_spill_second, second)), 26)
         # Overlapping clusters at different steps compose
         # by the max rule: crypto second window with
-        # equity first window is (x5/4, x3/2), the equity
+        # equity first window is (x4/3, x3/2), the equity
         # first-window pair above, 42 bps -- the crypto
-        # direct x5/4 and the spillover x5/4 coincide and
-        # do not compound.
+        # spillover x4/3 beats its direct x5/4 and does
+        # not compound with it.
         self.assertEqual(_ordinary_composed_bps(
             10, 60, 20, 20, 0, Fraction(2),
-            (second, first)), 42)
+            (eq_spill_first, first)), 42)
         # Cap binds under spillover too: mQQQ (0.20, 0.90),
         # factors +20/+10, idio +5, calm 18. BTC cluster
         # first window: (0.30, 1.00 capped on spillover)
         # 6 + 10 + 5 = 21, vol x2 = 42. Equity cluster
-        # first window: (0.25 spillover, 1.00 capped)
-        # 5 + 10 + 5 = 20, vol x2 = 40.
+        # first window: (4/15 spillover, 1.00 capped)
+        # 16/3 + 10 + 5 = 61/3 -> 20, vol x2 = 40.
         self.assertEqual(_ordinary_composed_bps(
             20, 90, 20, 10, 5, Fraction(2),
-            (first, spill_first)), 42)
+            (first, btc_spill_first)), 42)
         self.assertEqual(_ordinary_composed_bps(
             20, 90, 20, 10, 5, Fraction(2),
-            (spill_first, first)), 40)
+            (eq_spill_first, first)), 40)
         # Sign preserved under the cap, spillover included:
         # loadings (-0.90, 0.60), factors +20/+20. BTC
         # cluster caps crypto at -1.00 and spills equity
-        # to 0.75: -20 + 15 = -5, vol x2 = -10. Equity
+        # to 0.70: -20 + 14 = -6, vol x2 = -12. Equity
         # cluster caps crypto at -1.00 on spillover alone
-        # (-1.125 uncapped) with equity 0.90: -20 + 18
+        # (-1.20 uncapped) with equity 0.90: -20 + 18
         # = -2, vol x2 = -4.
         self.assertEqual(_ordinary_composed_bps(
             -90, 60, 20, 20, 0, Fraction(2),
-            (first, spill_first)), -10)
+            (first, btc_spill_first)), -12)
         self.assertEqual(_ordinary_composed_bps(
             -90, 60, 20, 20, 0, Fraction(2),
-            (spill_first, first)), -4)
+            (eq_spill_first, first)), -4)
         # A zero loading takes no amplification, direct or
         # spillover; the other factor still moves the
         # series: (0, 0.60) in a BTC cluster gives the
-        # spillover equity 0.75 x 20 = 15 bps at vol x1,
+        # spillover equity 0.70 x 20 = 14 bps at vol x1,
         # (0.10, 0) in an equity cluster gives the
-        # spillover crypto 0.125 x 20 = 2.5 -> 3 bps.
+        # spillover crypto (2/15) x 20 = 8/3 -> 3 bps.
         self.assertEqual(_ordinary_composed_bps(
             0, 60, 20, 20, 0, Fraction(1),
-            (first, spill_first)), 15)
+            (first, btc_spill_first)), 14)
         self.assertEqual(_ordinary_composed_bps(
             10, 0, 20, 20, 0, Fraction(1),
-            (spill_first, first)), 3)
+            (eq_spill_first, first)), 3)
+
+    def test_cluster_spillover_directional_asymmetry(self):
+        # The asymmetry itself, pinned directly with
+        # hand-computed literals: the assumed fractions
+        # are 2/3 equity-to-crypto and 1/3
+        # crypto-to-equity (averaging to the previous
+        # symmetric 1/2), the same in both windows, so an
+        # equity cluster's crypto spillover multiplier
+        # exceeds a BTC cluster's equity spillover
+        # multiplier in each window.
+        self.assertEqual(
+            CLUSTER_SPILLOVER_EQUITY_TO_CRYPTO_FRACTION,
+            Fraction(2, 3))
+        self.assertEqual(
+            CLUSTER_SPILLOVER_CRYPTO_TO_EQUITY_FRACTION,
+            Fraction(1, 3))
+        self.assertEqual(_cluster_loading_multipliers(1001),
+                         (Fraction(3, 2), Fraction(7, 6)))
+        self.assertEqual(_cluster_loading_multipliers(1025),
+                         (Fraction(5, 4), Fraction(13, 12)))
+        self.assertEqual(_cluster_loading_multipliers(1301),
+                         (Fraction(4, 3), Fraction(3, 2)))
+        self.assertEqual(_cluster_loading_multipliers(1325),
+                         (Fraction(7, 6), Fraction(5, 4)))
+        self.assertGreater(
+            _cluster_loading_multipliers(1301)[0],
+            _cluster_loading_multipliers(1001)[1])
+        self.assertGreater(
+            _cluster_loading_multipliers(1325)[0],
+            _cluster_loading_multipliers(1025)[1])
+        # Composed, same loading size and same factor
+        # draw, only the spillover direction differs:
+        # (0, 0.60) on an equity-only +20 draw in a BTC
+        # cluster gives 0.70 x 20 = 14 bps at vol x1,
+        # while (0.60, 0) on a crypto-only +20 draw in an
+        # equity cluster gives 0.80 x 20 = 16 bps -- the
+        # equity crash spills more into crypto than the
+        # crypto crash spills into equity.
+        self.assertEqual(_ordinary_composed_bps(
+            0, 60, 0, 20, 0, Fraction(1),
+            _cluster_loading_multipliers(1001)), 14)
+        self.assertEqual(_ordinary_composed_bps(
+            60, 0, 20, 0, 0, Fraction(1),
+            _cluster_loading_multipliers(1301)), 16)
 
     def test_partial_spillover_schedule_composed_bps(self):
         # The schedule's own hours, composed end to end:
         # mSPY loadings (0.10, 0.60), factors +20/+20, no
         # idiosyncratic, each hour's multipliers and vol
         # scale taken from the schedule functions. BTC
-        # cluster first window 36 bps, second 24; equity
+        # cluster first window 34 bps, second 24; equity
         # cluster first 42, second 26 (the exact pairs
         # pinned in the composed test above) -- against
         # the zero-spillover values 30/23 and 40/26 (the
         # equity second window rounds to the same 26),
-        # spillover moves the cluster hours toward the
-        # both-full values, never past them.
-        for hour, expected in ((1001, 36), (1025, 24),
+        # directional spillover moves the cluster hours
+        # toward the both-full values, never past them.
+        for hour, expected in ((1001, 34), (1025, 24),
                                (1301, 42), (1325, 26)):
             self.assertEqual(_ordinary_composed_bps(
                 10, 60, 20, 20, 0, _vol_multiplier(hour),
@@ -821,12 +890,12 @@ class TestFactorModel(unittest.TestCase):
         # Spillover reaches BTC's equity loading in a BTC
         # cluster and mQQQ's crypto loading in an equity
         # cluster: BTC (1.00, 0.25) on an equity-only
-        # factor draw +20 gives 0.3125 x 20 = 6.25 -> 6,
+        # factor draw +20 gives (7/24) x 20 = 35/6 -> 6,
         # vol x2 = 12 (zero spillover: 0.25 x 20 = 5,
         # vol x2 = 10); mQQQ (0.20, 0.90) on a crypto-only
         # draw +20 in an equity cluster gives the
-        # spillover 0.25 x 20 = 5, vol x2 = 10 (zero
-        # spillover: 0.20 x 20 = 4, vol x2 = 8).
+        # spillover (4/15) x 20 = 16/3 -> 5, vol x2 = 10
+        # (zero spillover: 0.20 x 20 = 4, vol x2 = 8).
         self.assertEqual(_ordinary_composed_bps(
             100, 25, 0, 20, 0, _vol_multiplier(1001),
             _cluster_loading_multipliers(1001)), 12)

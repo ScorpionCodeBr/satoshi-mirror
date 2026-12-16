@@ -75,9 +75,14 @@ Honest framing -- what this composition is not:
   24h, x3/2 for the next 24h -- volatility up -- and
   ordinary-hour loadings amplified inside it -- the
   crashed factor's loading x3/2 then x5/4, capped at
-  1.00, with the other factor receiving half the
-  excess, x5/4 then x9/8, as partial cross-factor
-  spillover -- correlation up; assumed parameters,
+  1.00, with directionally asymmetric partial
+  cross-factor spillover -- an equity crash spills 2/3
+  of its excess into crypto (x4/3 then x7/6; a broad
+  risk-off / liquidity shock, crypto a high-beta risk
+  asset), a crypto crash 1/3 into equity (x7/6 then
+  x13/12; the narrower, crypto-market-specific shock),
+  assumed fractions averaging to 1/2 and the same in
+  both windows -- correlation up; assumed parameters,
   scheduled crash/recovery hours exempt),
   while scheduled asset jumps land exactly and do not
   propagate. The spot AMM oracle follows the path's
