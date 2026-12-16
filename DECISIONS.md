@@ -176,6 +176,21 @@ hardware, a supplier, a regulator, or any external actor.
   fully drawn 5% target takes 25 turnovers at constant open
   interest (`perp_fee_cents`, `perp_turnovers_to_refill` in
   `prototype/decisions.py`, wired into `prototype/perps.py`).
+  The overflow sweep is wired in the same place: each fee credit
+  sweeps that class's excess above 7.5% of its current matched
+  open notional (counted once) to the tracked treasury
+  (`book_insurance_overflow_cents`), capped at the class's
+  cumulative credited fees less prior sweeps so seeded principal
+  is never swept — without the cap, the first pair to open in a
+  multi-symbol class would sweep seed posted for symbols not yet
+  open. Zero matched open notional sweeps nothing: a zero
+  ceiling would strip the dormant book's cover and cap seeding
+  before reopening, so the sweep resumes against the
+  then-current matched notional on the next fee credit; a
+  permanently closed book strands its sub-fund until a wind-down
+  rule is decided. Seeding, liquidation, funding and price moves
+  never trigger a sweep, and a sweep never blocks opening,
+  closing or liquidation.
   Alternatives weighed: (a) skimming a share of funding — rejected:
   funding is the peg mechanism, paid peer-to-peer by premium sign;
   a skim taxes whichever side the premium already charges, is zero

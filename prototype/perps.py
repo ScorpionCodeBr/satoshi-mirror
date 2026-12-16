@@ -46,6 +46,30 @@ Mechanics modelled:
 - Close releases the margin balance after settling at the
   current price; a negative-margin position cannot close
   voluntarily, it must be liquidated. Top-up is always allowed.
+- Overflow sweep. Each opening/closing fee credit is followed
+  immediately by a sweep of whatever that class's perp sub-fund
+  holds above 7.5% of the class's current matched open notional
+  (matched interest counted once, at each symbol's last known
+  price; the opening position counts, the closing position still
+  counts) into the tracked ``treasury`` balance, exact Fraction
+  qBTC, so the sub-fund cannot hoard fee income unboundedly
+  (DECISIONS.md section 5). The sweep is capped at the class's
+  cumulative credited fees less what already swept: it
+  distributes fee income, never seeded principal. Without the
+  cap, the first pair to open in a multi-symbol class would
+  sweep seed posted for symbols not yet open down to 7.5% of
+  that one pair, defeating the cap seeding gate. Only fee
+  credits trigger it: seeding (deliberate cover for the
+  open-interest cap gate), liquidation, funding and price moves
+  never sweep, and the sweep never blocks opening, closing or
+  liquidation. Zero matched open notional sweeps nothing -- a
+  zero ceiling would strip the whole sub-fund while the book is
+  dormant, destroying the cover and cap seeding the next
+  opening relies on; the sweep resumes against the then-current
+  matched notional on the next fee credit with matched interest
+  open. A permanently closed book therefore strands its
+  sub-fund until a wind-down rule is decided: a named limit,
+  not a silent strip.
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
@@ -54,7 +78,10 @@ verification, no order book or market maker for unmatched
 interest, the decided 0.05% opening/voluntary-closing fee credited in
 full to the class perp sub-fund (tribunal 2026-12-16,
 DECISIONS.md section 5; liquidation exempt, closing fee capped
-by the margin that exists so exit is never blocked),
+by the margin that exists so exit is never blocked) with the
+overflow above 7.5% of matched open notional swept to the
+tracked treasury on each fee credit (zero matched interest
+sweeps nothing, above),
 the funding clamp is proposed, not decided, logical hours not
 wall-clock, keeper latency/gas unmodelled (a real gap could draw
 where same-call settlement does not). Nothing here moves real
@@ -111,8 +138,12 @@ class PerpEngine:
         self.positions = {}
         self._next_pid = 1
         self.insurance = {c: Fraction(0) for c in D.CLASSES}  # qBTC
+        self.treasury = Fraction(0)    # qBTC, overflow sweeps only
+        self._fees_credited = {c: Fraction(0) for c in D.CLASSES}
+        self._overflow_swept = {c: Fraction(0) for c in D.CLASSES}
         self.events = []
         self._last_funding_hour = {}   # symbol -> logical hour
+        self._last_asset_cents = {}    # symbol -> last known price
         self.unallocated_haircut = Fraction(0)  # qBTC, see liquidate
         self._in = Fraction(0)
         self._out = Fraction(0)
@@ -132,6 +163,52 @@ class PerpEngine:
     def _book(self, symbol):
         return [p for p in self.positions.values()
                 if not p.closed and p.symbol == symbol]
+
+    def matched_open_notional_cents(self, asset_class):
+        """Class matched open notional, counted once, in cents.
+
+        Per symbol, min(long, short) units at the symbol's last
+        known price, summed over the class's symbols. Unmatched
+        interest contributes nothing: it has no counterparty to
+        gap against in this book.
+        """
+        D._check_class(asset_class)
+        total = Fraction(0)
+        symbols = {p.symbol for p in self.positions.values()
+                   if not p.closed and p.asset_class == asset_class}
+        for symbol in symbols:
+            book = [p for p in self._book(symbol)
+                    if p.asset_class == asset_class]
+            long_units = sum((p.units for p in book
+                              if p.side == "long"), Fraction(0))
+            short_units = sum((p.units for p in book
+                               if p.side == "short"), Fraction(0))
+            total += (min(long_units, short_units)
+                      * self._last_asset_cents[symbol])
+        return total
+
+    def _sweep_overflow(self, asset_class, btc_usd_cents):
+        """Sweep this class's sub-fund excess over 7.5% to treasury.
+
+        Called only after an opening/closing fee credit to that
+        class. Exact Fraction qBTC: sub-fund plus treasury is
+        unchanged by the sweep. Capped at cumulative credited
+        fees less prior sweeps, so seeded principal is never
+        swept (see module docstring). Zero matched open notional
+        sweeps nothing. Returns cents swept.
+        """
+        overflow_cents = D.book_insurance_overflow_cents(
+            "perp", self.insurance[asset_class] * btc_usd_cents,
+            self.matched_open_notional_cents(asset_class))
+        sweepable_qbtc = (self._fees_credited[asset_class]
+                          - self._overflow_swept[asset_class])
+        swept_qbtc = min(overflow_cents / btc_usd_cents,
+                         sweepable_qbtc)
+        if swept_qbtc > 0:
+            self.insurance[asset_class] -= swept_qbtc
+            self.treasury += swept_qbtc
+            self._overflow_swept[asset_class] += swept_qbtc
+        return swept_qbtc * btc_usd_cents
 
     def margin_value_cents(self, pos, btc_usd_cents):
         """Settled margin balance valued in cents at the BTC price."""
@@ -177,6 +254,7 @@ class PerpEngine:
         fee_cents = D.perp_fee_cents(notional_cents)
         fee_qbtc = Fraction(fee_cents) / btc_usd_cents
         self.insurance[asset_class] += fee_qbtc
+        self._fees_credited[asset_class] += fee_qbtc
         self._in += margin + fee_qbtc
         pid = self._next_pid
         self._next_pid += 1
@@ -184,12 +262,17 @@ class PerpEngine:
             pid, owner, symbol, asset_class, side, leverage,
             Fraction(notional_cents) / asset_usd_cents,
             asset_usd_cents, notional_cents, margin, hour)
+        self._last_asset_cents[symbol] = asset_usd_cents
+        # Fee credited above; sweep any excess over 7.5% of the
+        # class's matched open notional, this position included.
+        swept_cents = self._sweep_overflow(asset_class, btc_usd_cents)
         self.events.append({"kind": "open", "pid": pid, "symbol": symbol,
                             "class": asset_class, "side": side,
                             "leverage": leverage,
                             "notional_cents": Fraction(notional_cents),
                             "margin_cents": Fraction(margin_cents),
-                            "fee_cents": Fraction(fee_cents)})
+                            "fee_cents": Fraction(fee_cents),
+                            "overflow_swept_cents": swept_cents})
         return pid
 
     def top_up(self, pid, qbtc):
@@ -202,7 +285,13 @@ class PerpEngine:
                             "symbol": pos.symbol, "qbtc": qbtc})
 
     def seed_insurance(self, asset_class, qbtc):
-        """Book insurance sub-fund inflow (fees, in a live system)."""
+        """Book insurance sub-fund inflow (seeding, in a live system).
+
+        Deliberately no overflow sweep here: seed is cover posted
+        ahead of open interest for the cap gate, and sweeping it
+        against today's smaller matched notional would defeat the
+        gate. The next fee credit sweeps any excess then standing.
+        """
         D._check_class(asset_class)
         if qbtc <= 0:
             raise PerpError("insurance seed must be positive")
@@ -234,6 +323,13 @@ class PerpEngine:
                         pos.margin * btc_usd_cents)
         fee_qbtc = fee_cents / btc_usd_cents
         self.insurance[pos.asset_class] += fee_qbtc
+        self._fees_credited[pos.asset_class] += fee_qbtc
+        # Sweep before marking closed, so the ceiling is measured
+        # against the matched notional this fee was charged on,
+        # closing position included. The sweep touches only the
+        # sub-fund excess; the owner's payout below is unaffected.
+        swept_cents = self._sweep_overflow(pos.asset_class,
+                                           btc_usd_cents)
         paid = pos.margin - fee_qbtc
         pos.margin = Fraction(0)
         pos.closed = True
@@ -242,7 +338,8 @@ class PerpEngine:
                             "symbol": pos.symbol, "paid_qbtc": paid,
                             "fee_cents": fee_cents,
                             "fee_forgiven_cents":
-                                fee_due_cents - fee_cents})
+                                fee_due_cents - fee_cents,
+                            "overflow_swept_cents": swept_cents})
         return paid
 
     # -- variation margin -----------------------------------------
@@ -275,6 +372,7 @@ class PerpEngine:
                     to_longs += pnl_cents
             pos.last_asset_cents = asset_usd_cents
         if book:
+            self._last_asset_cents[symbol] = asset_usd_cents
             self.events.append({"kind": "settle", "symbol": symbol,
                                 "asset_cents": asset_usd_cents,
                                 "matched_units": matched,
@@ -423,6 +521,7 @@ class PerpEngine:
         held = (sum((p.margin for p in self.positions.values()),
                     Fraction(0))
                 + sum(self.insurance.values(), Fraction(0))
+                + self.treasury
                 - self.unallocated_haircut)
         if self._in != held + self._out:
             raise PerpError(

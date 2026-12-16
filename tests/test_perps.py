@@ -186,6 +186,131 @@ class PerpFeeReplenishment(unittest.TestCase):
         self.assertEqual(close_event["fee_forgiven_cents"], 400)
 
 
+class PerpOverflowSweep(unittest.TestCase):
+    # Hand-computed throughout: a matched US$ 10,000 pair is
+    # US$ 10,000 of matched open notional counted once, so the
+    # 7.5% ceiling is US$ 750.00 = 75,000 cents. Each US$ 10,000
+    # open/close fee is US$ 5.00 = 500 cents.
+
+    def test_fee_pushing_over_ceiling_sweeps_exact_excess(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(74_600, BTC))
+        # Long opens unmatched: fee credited (fund US$ 751.00)
+        # but matched notional is zero, so nothing sweeps yet.
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC, SPY)
+        self.assertEqual(engine.insurance["A"] * BTC, 75_100)
+        self.assertEqual(engine.treasury, 0)
+        # Short matches it: fund US$ 756.00 against the US$ 750.00
+        # ceiling sweeps exactly US$ 6.00 to the treasury.
+        engine.open("bob", "mSPY", "A", "short", VALUE, 2, BTC, SPY)
+        self.assertEqual(engine.insurance["A"] * BTC, 75_000)
+        self.assertEqual(engine.treasury * BTC, 600)
+        self.assertEqual(engine.events[-1]["overflow_swept_cents"],
+                         600)
+        engine.conservation_check()
+
+    def test_at_and_below_ceiling_sweeps_zero(self):
+        # Seed US$ 740.00 + two US$ 5.00 opening fees lands exactly
+        # on the US$ 750.00 ceiling: nothing sweeps.
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(74_000, BTC))
+        pair(engine)
+        self.assertEqual(engine.insurance["A"] * BTC, 75_000)
+        self.assertEqual(engine.treasury, 0)
+        # Seed US$ 700.00 + US$ 10.00 of fees is below it: same.
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(70_000, BTC))
+        pair(engine)
+        self.assertEqual(engine.insurance["A"] * BTC, 71_000)
+        self.assertEqual(engine.treasury, 0)
+        engine.conservation_check()
+
+    def test_other_class_untouched_by_sweep(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(74_600, BTC))
+        engine.seed_insurance("B", Fraction(500_000, BTC))
+        pair(engine)
+        # Only class A's US$ 6.00 excess moved; class B's
+        # US$ 5,000.00 sub-fund is exactly as seeded.
+        self.assertEqual(engine.treasury * BTC, 600)
+        self.assertEqual(engine.insurance["B"] * BTC, 500_000)
+        self.assertEqual(engine.insurance["C"], 0)
+        engine.conservation_check()
+
+    def test_matched_interest_counted_once(self):
+        # Long US$ 10,000 against short US$ 5,000: matched
+        # notional is US$ 5,000, ceiling US$ 375.00. Seed
+        # US$ 370.00 + US$ 5.00 + US$ 2.50 of opening fees is
+        # US$ 377.50, so exactly US$ 2.50 sweeps. Counting both
+        # sides (US$ 15,000, ceiling US$ 1,125.00) would sweep 0.
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(37_000, BTC))
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC, SPY)
+        engine.open("bob", "mSPY", "A", "short", VALUE // 2, 2,
+                    BTC, SPY)
+        self.assertEqual(engine.matched_open_notional_cents("A"),
+                         500_000)
+        self.assertEqual(engine.insurance["A"] * BTC, 37_500)
+        self.assertEqual(engine.treasury * BTC, 250)
+        engine.conservation_check()
+
+    def test_close_fee_sweeps_and_conserves_every_cent(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(74_600, BTC))
+        long_pid, short_pid = pair(engine)
+        # After the opens: sub-fund US$ 750.00, treasury US$ 6.00.
+        # Closing the long credits its US$ 5.00 fee (US$ 755.00)
+        # and sweeps US$ 5.00 against the still-matched ceiling;
+        # the owner is paid US$ 9,000.00 margin less the fee.
+        paid = engine.close(long_pid, BTC, SPY)
+        self.assertEqual(paid * BTC, 899_500)
+        self.assertEqual(engine.insurance["A"] * BTC, 75_000)
+        self.assertEqual(engine.treasury * BTC, 1_100)
+        self.assertEqual(engine.events[-1]["overflow_swept_cents"],
+                         500)
+        # Every cent accounted: inflow was US$ 746.00 seed +
+        # US$ 18,000.00 margins + US$ 10.00 opening fees on top =
+        # US$ 18,756.00; held/paid is sub-fund 750.00 + treasury
+        # 11.00 + payout 8,995.00 + short margin 9,000.00.
+        held_cents = ((engine.insurance["A"] + engine.treasury)
+                      * BTC + paid * BTC
+                      + engine.positions[short_pid].margin * BTC)
+        self.assertEqual(held_cents, 1_875_600)
+        engine.conservation_check()
+
+    def test_sweep_never_takes_seeded_principal(self):
+        # Seed US$ 5,000.00 for a class whose first matched pair
+        # is US$ 10,000 (ceiling US$ 750.00): the excess over the
+        # ceiling is US$ 4,260.00 after both opening fees, but
+        # only the US$ 10.00 of credited fees sweeps -- seed
+        # posted for symbols not yet open is not fee income.
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(500_000, BTC))
+        long_pid, _ = pair(engine)
+        self.assertEqual(engine.insurance["A"] * BTC, 500_000)
+        self.assertEqual(engine.treasury * BTC, 1_000)
+        # The closing fee likewise sweeps only itself.
+        engine.close(long_pid, BTC, SPY)
+        self.assertEqual(engine.insurance["A"] * BTC, 500_000)
+        self.assertEqual(engine.treasury * BTC, 1_500)
+        engine.conservation_check()
+
+    def test_zero_matched_notional_sweeps_nothing(self):
+        # A dormant/unmatched book keeps its whole sub-fund: the
+        # zero ceiling must not strip cover before reopening.
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(500_000, BTC))
+        pid = engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                          BTC, SPY)
+        self.assertEqual(engine.insurance["A"] * BTC, 500_500)
+        self.assertEqual(engine.treasury, 0)
+        paid = engine.close(pid, BTC, SPY)
+        self.assertEqual(paid * BTC, 899_500)
+        self.assertEqual(engine.insurance["A"] * BTC, 501_000)
+        self.assertEqual(engine.treasury, 0)
+        engine.conservation_check()
+
+
 class Liquidation(unittest.TestCase):
     def setUp(self):
         self.engine = PerpEngine()

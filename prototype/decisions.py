@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Decision-council parameters (DECISIONS.md, 2026-12-15).
 
-Pure functions, integer cents/sats/basis points, no I/O, no network.
+Pure functions, integer cents/sats/basis points (the book-aware
+overflow helper also accepts exact ``Fraction`` cents, as the perp
+engine accounts in Fractions), no I/O, no network.
 Emulation/design only: nothing here moves real money or touches mainnet.
 """
+
+from fractions import Fraction
 
 BPS = 10_000
 CLASSES = ("A", "B", "C")
@@ -199,6 +203,41 @@ def insurance_draw(subfund_cents, shortfall_cents):
 def _check_book(book):
     if book not in INSURANCE_BOOKS:
         raise ValueError(f"unknown insurance book: {book!r}")
+
+
+def _check_nonneg_exact_cents(name, value):
+    if (isinstance(value, bool)
+            or not isinstance(value, (int, Fraction)) or value < 0):
+        raise ValueError(f"{name} must be a non-negative exact number "
+                         f"of cents, got {value!r}")
+
+
+def book_insurance_overflow_cents(book, subfund_cents, base_cents):
+    """Amount above 7.5% of the book's base that sweeps to treasury.
+
+    Spot base is class supply, perp base is class matched open
+    notional (matched interest counted once). The ceiling is floored
+    to whole cents, as in ``insurance_overflow_cents``, so the
+    sub-fund never retains above 7.5%; spot behaviour is identical
+    to that helper, zero supply included. Perp with zero matched
+    open notional sweeps nothing: a zero ceiling would strip the
+    whole sub-fund exactly when the book is dormant, destroying the
+    cover (and the 5%-of-new-cap seeding) the next opening relies
+    on. The sweep resumes, against the then-current matched
+    notional, on the next fee credit with matched interest open;
+    a permanently closed book therefore strands its sub-fund until
+    a wind-down rule is decided -- a named limit, not a silent
+    strip. Exact ``Fraction`` cents are accepted (the perp engine's
+    unit) and returned exactly; floats, bools and negatives are
+    refused.
+    """
+    _check_book(book)
+    _check_nonneg_exact_cents("subfund_cents", subfund_cents)
+    _check_nonneg_exact_cents("base_cents", base_cents)
+    if book == "perp" and base_cents == 0:
+        return subfund_cents * 0
+    ceiling = base_cents * INSURANCE_OVERFLOW_BPS // BPS
+    return max(subfund_cents * 0, subfund_cents - ceiling)
 
 
 def book_cap_raise_allowed(book, subfund_cents, new_cap_cents):

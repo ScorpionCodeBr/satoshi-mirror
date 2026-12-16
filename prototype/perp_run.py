@@ -307,6 +307,7 @@ def run_emulated_perps(hours=DEFAULT_HOURS, seed=DEFAULT_SEED,
         "haircut_total_cents": sum(
             (d[4] for d in draws), Fraction(0)),
         "insurance_qbtc": dict(engine.insurance),
+        "treasury_qbtc": engine.treasury,
         "final_btc_cents": btc_cents,
         "final_asset_cents": dict(asset_cents),
         "price_path": path.summary() if path is not None else None,

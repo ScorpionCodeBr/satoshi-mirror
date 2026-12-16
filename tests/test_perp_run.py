@@ -76,12 +76,19 @@ class TestFaultInjection(unittest.TestCase):
         self.assertGreater(haircut, 0)
         # A was drawn to zero, then the replacement opening fee
         # (0.05% of US$ 100,000) starts refilling it -- the
-        # replenishment stream, visible in the run. B/C keep seed
-        # plus opening fees: B seed 0.10 qBTC + 4 opens x US$ 50
-        # at US$ 100,000 BTC = 0.102; C 0.05 + 2 x US$ 50 = 0.051.
+        # replenishment stream, visible in the run. C keeps seed
+        # plus opening fees: 0.05 + 2 x US$ 50 at US$ 100,000 BTC
+        # = 0.051. B seed 0.10 + 4 opens x US$ 50 = 0.102 before
+        # overflow sweeps: while only the first B pair is matched
+        # (US$ 100,000, ceiling US$ 7,500 against a US$ 10,000
+        # seed) the fee credits sweep, capped at credited fees --
+        # US$ 100 when that pair completes, US$ 50 on the third
+        # B open, nothing once both pairs match (ceiling
+        # US$ 15,000) -- so B keeps 0.102 - US$ 150/100,000
+        # = 0.1005 and the seeded principal is never swept.
         self.assertGreater(result["insurance_qbtc"]["A"], 0)
         self.assertEqual(result["insurance_qbtc"]["B"],
-                         Fraction(51, 500))
+                         Fraction(201, 2000))
         self.assertEqual(result["insurance_qbtc"]["C"],
                          Fraction(51, 1000))
         self.assertEqual(result["positions_open"], 14)

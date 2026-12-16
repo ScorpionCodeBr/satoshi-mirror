@@ -916,7 +916,12 @@ does not itself levy, and check your own obligations.
   one full turnover of matched open interest credits 0.20% of
   that notional, so a fully drawn 5% target refills in 25
   turnovers at constant open interest — a formula, not a
-  schedule, since turnover is market behaviour.
+  schedule, since turnover is market behaviour. Each fee credit
+  sweeps the class's excess above 7.5% of its current matched
+  open notional to the treasury, capped at cumulative credited
+  fees so seeded principal is never swept; zero matched open
+  notional sweeps nothing, retaining the dormant book's cover
+  and cap seeding for reopening (DECISIONS.md §5).
 - The fund pays only the gap the collateral cannot: when a position
   is liquidated below 100% collateral (the §3.4 simultaneous shock),
   the fund covers the shortfall so redeemers are still made whole.

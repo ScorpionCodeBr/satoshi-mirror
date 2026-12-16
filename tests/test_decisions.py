@@ -72,6 +72,57 @@ class LaunchInsurancePauseBond(unittest.TestCase):
         self.assertEqual(
             D.insurance_overflow_cents(50_000_00, 1_000_000_00), 0)
 
+    def test_book_overflow_spot_unchanged_perp_base_is_notional(self):
+        # Hand-computed: 7.5% of US$ 1,000,000.00 is US$ 75,000.00,
+        # so an US$ 80,000.00 sub-fund sweeps US$ 5,000.00 in
+        # either book; at US$ 75,000.00 exactly it sweeps nothing.
+        self.assertEqual(
+            D.book_insurance_overflow_cents(
+                "spot", 80_000_00, 1_000_000_00), 5_000_00)
+        self.assertEqual(
+            D.book_insurance_overflow_cents(
+                "perp", 80_000_00, 1_000_000_00), 5_000_00)
+        self.assertEqual(
+            D.book_insurance_overflow_cents(
+                "perp", 75_000_00, 1_000_000_00), 0)
+        # Ceiling floors to whole cents: 7.5% of 101 cents is
+        # 7.575, floored to 7, so 10 cents sweeps 3.
+        self.assertEqual(
+            D.book_insurance_overflow_cents("spot", 10, 101), 3)
+        self.assertEqual(
+            D.book_insurance_overflow_cents("perp", 10, 101), 3)
+        # Exact Fraction cents (the perp engine's unit): 7.5% of
+        # 1,000 cents is 75, so 75.5 cents sweeps exactly 0.5.
+        from fractions import Fraction
+        self.assertEqual(
+            D.book_insurance_overflow_cents(
+                "perp", Fraction(151, 2), 1_000), Fraction(1, 2))
+
+    def test_book_overflow_zero_base_spot_strips_perp_retains(self):
+        # Spot behaviour is unchanged: zero supply, whole sub-fund
+        # is overflow. Perp zero matched notional sweeps nothing,
+        # so a dormant book keeps its cover for reopening.
+        self.assertEqual(
+            D.book_insurance_overflow_cents("spot", 50_000_00, 0),
+            50_000_00)
+        self.assertEqual(
+            D.book_insurance_overflow_cents("perp", 50_000_00, 0), 0)
+        self.assertEqual(
+            D.book_insurance_overflow_cents("perp", 0, 0), 0)
+
+    def test_book_overflow_invalid_inputs_rejected(self):
+        for bad in (-1, True, False, 1.0, 80_000_00.0, "100", None):
+            with self.assertRaises(ValueError):
+                D.book_insurance_overflow_cents(
+                    "perp", bad, 1_000_000_00)
+            with self.assertRaises(ValueError):
+                D.book_insurance_overflow_cents(
+                    "perp", 80_000_00, bad)
+        for bad_book in ("Spot", "perps", "", None, 0):
+            with self.assertRaises(ValueError):
+                D.book_insurance_overflow_cents(
+                    bad_book, 80_000_00, 1_000_000_00)
+
     def test_supply_cap_seeding_gate_boundary(self):
         # Hand-computed: 5% of a US$ 1,000,000.00 cap is US$ 50,000.00.
         self.assertFalse(D.supply_cap_raise_allowed(49_999_99, 1_000_000_00))

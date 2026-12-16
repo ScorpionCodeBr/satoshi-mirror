@@ -4487,6 +4487,36 @@
   sit below target a long time, bounded meanwhile by the
   open-interest cap gate; launch gates unchanged. 3 new
   Python tests (974 total).
+- Perp sub-fund overflow sweep wired (2026-12-16): the decided
+  sweep above 7.5% of class open notional (DECISIONS.md
+  section 5) existed only as a spot-supply helper, so perp fee
+  income could grow a sub-fund unbounded. Now each
+  opening/closing fee credit in `prototype/perps.py` sweeps
+  that class's excess above 7.5% of its current matched open
+  notional (matched interest counted once, at last known
+  prices; opening position counts, closing position still
+  counts) into a tracked treasury balance, exact Fraction
+  qBTC, conservation including the treasury
+  (`book_insurance_overflow_cents` in
+  `prototype/decisions.py`; spot behaviour unchanged, ceiling
+  floored to whole cents). Two guard rules, documented in code
+  and DECISIONS.md: the sweep is capped at the class's
+  cumulative credited fees less prior sweeps, so seeded
+  principal is never swept (the first pair to open in a
+  multi-symbol class cannot sweep seed posted for symbols not
+  yet open -- visible in `perp_run.py`, whose class B sub-fund
+  now ends the fault-injection run at 0.1005 qBTC after
+  US$ 150 of fee-capped sweeps, treasury reported in the run
+  summary); and zero matched open notional sweeps nothing, so
+  a dormant book keeps its cover and cap seeding for
+  reopening instead of being stripped by a zero ceiling.
+  Seeding, liquidation, funding and price moves never trigger
+  a sweep; a sweep never blocks opening, closing or
+  liquidation. Honest limits: a permanently closed book
+  strands its sub-fund until a wind-down rule is decided, and
+  excess created by price moves alone sits until the next fee
+  credit in that class; launch gates unchanged. 10 new Python
+  tests (984 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
