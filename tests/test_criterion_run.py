@@ -26,7 +26,7 @@ class TestExtendedVerdict(unittest.TestCase):
         self.assertEqual(spot["swaps_executed"], 15_117)
         self.assertEqual(spot["swaps_refused"], 3)
         self.assertEqual(spot["halts"], 3)
-        self.assertEqual(spot["liquidations"], 9)
+        self.assertEqual(spot["liquidations"], 11)
         self.assertEqual(spot["insurance_draw_count"], 0)
         self.assertGreater(spot["max_deviation_bps"], 10)
         self.assertLess(spot["max_deviation_bps"], 11)
@@ -34,8 +34,8 @@ class TestExtendedVerdict(unittest.TestCase):
         self.assertEqual(perp["hours"], 2160)
         self.assertEqual(perp["funding_settlements"], 1_883)
         self.assertEqual(perp["funding_clamped"], 2)
-        self.assertEqual(perp["liquidations"], 17)
-        self.assertEqual(perp["reopenings"], 17)
+        self.assertEqual(perp["liquidations"], 18)
+        self.assertEqual(perp["reopenings"], 18)
         self.assertEqual(perp["positions_open"], 14)
         self.assertEqual(perp["insurance_draw_count"], 0)
         self.assertEqual(perp["haircut_total_cents"], 0)
@@ -55,13 +55,17 @@ class TestExtendedVerdict(unittest.TestCase):
         # hourly returns carry the two-factor model (crypto
         # and equity factors +/-22 bps each, idiosyncratic
         # +/-10 bps, assumed (crypto, equity) loadings),
-        # and scheduled BTC moves propagate through the
-        # crypto loadings, which is why the liquidation
-        # counts above differ from the pre-propagation
+        # scheduled BTC moves propagate through the crypto
+        # loadings, and each scheduled crash opens a
+        # post-crash volatility cluster (ordinary moves x2
+        # for 24h, x3/2 for the next 24h), which is why the
+        # liquidation counts above differ from the
+        # propagation-only path's 9/17, the pre-propagation
         # two-factor path's 12/18, the single-factor path's
         # 7/14 and the independent-walk path's 11/23 (the
-        # asset dip in a BTC crash helps shorts; the fall
-        # is a path effect, not a safety proof).
+        # cluster makes the post-crash path rougher and
+        # bites: 29 liquidations in total, still no draw
+        # or haircut -- a path effect, not a safety proof).
         path = result["price_path"]
         self.assertEqual((path["seed"], path["hours"]), (20261216, 2160))
         self.assertEqual(path["crypto_factor_bps"], 22)
@@ -73,7 +77,7 @@ class TestExtendedVerdict(unittest.TestCase):
                          [20, 90])
         self.assertEqual(path["loadings_hundredths"]["mMXRF11"],
                          [3, 15])
-        self.assertEqual(path["final_btc_cents"], 7_396_000)
+        self.assertEqual(path["final_btc_cents"], 7_373_000)
         for book in (spot, perp, derivative):
             self.assertEqual(book["final_btc_cents"],
                              path["final_btc_cents"])
@@ -82,7 +86,7 @@ class TestExtendedVerdict(unittest.TestCase):
         totals = result["totals"]
         self.assertEqual(totals["insurance_draw_count"], 0)
         self.assertEqual(totals["haircut_total_cents"], 0)
-        self.assertEqual(totals["liquidations"], 26)
+        self.assertEqual(totals["liquidations"], 29)
         self.assertTrue(totals["conservation_ok"])
 
     def test_short_clean_window_is_incomplete_not_pass_or_fail(self):

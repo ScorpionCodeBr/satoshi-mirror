@@ -19,7 +19,7 @@ from price_path import (  # noqa: E402
     BTC_LOADINGS_HUNDREDTHS, BTC_MOVES, BTC_START_CENTS,
     CRYPTO_FACTOR_BPS, EQUITY_FACTOR_BPS, IDIOSYNCRATIC_BPS,
     SYMBOLS, PricePath, PricePathError, _decomposed_bps,
-    _propagated_bps,
+    _propagated_bps, _vol_multiplier,
     check_price_path, generate_price_path)
 
 SEED = 20261216
@@ -354,6 +354,41 @@ class TestFactorModel(unittest.TestCase):
         for symbol in SYMBOLS:
             if symbol != "mSPY":
                 self.assertEqual(ratio(symbol, 10), 1, symbol)
+
+    def test_volatility_clusters_after_scheduled_crash(self):
+        # Exact two-step regime: x2 for 24h after each
+        # scheduled crash (-20% at 1000, -25% at 1700), x3/2
+        # for the next 24h, x1 elsewhere -- the crash hour
+        # itself and the +12%/+15% recoveries open no cluster.
+        for hour, expected in ((999, 1), (1000, 1), (1001, 2),
+                               (1024, 2), (1025, Fraction(3, 2)),
+                               (1048, Fraction(3, 2)), (1049, 1),
+                               (1100, 1), (1101, 1), (1701, 2),
+                               (1725, Fraction(3, 2)), (1749, 1),
+                               (1801, 1)):
+            self.assertEqual(_vol_multiplier(hour),
+                             Fraction(expected), hour)
+        # The cluster is visible in the generated path: mean
+        # absolute hourly BTC move in the x2 window after the
+        # hour-1000 crash exceeds the quiet window after the
+        # cluster ends (same seed, same draws).
+        path = generate_price_path(2160, SEED)
+        def mean_abs_bps(first, last):
+            return sum(abs(Fraction(path.btc_at(h + 1),
+                                    path.btc_at(h)) - 1)
+                       for h in range(first, last)) / (last - first)
+        self.assertGreater(mean_abs_bps(1001, 1025),
+                           mean_abs_bps(1049, 1097))
+        # Scheduled moves are never scaled: BTC still lands
+        # exactly on -20% at hour 1000 with factors off, and
+        # propagation that hour is the unscaled -400 bps.
+        quiet = generate_price_path(2160, SEED,
+                                    crypto_factor_bps=0,
+                                    equity_factor_bps=0,
+                                    idiosyncratic_bps=0)
+        self.assertLess(abs(Fraction(quiet.btc_at(1001),
+                                     quiet.btc_at(1000))
+                            - Fraction(80, 100)), Fraction(1, 1000))
 
     def test_zero_crypto_loading_takes_no_propagation(self):
         # A stated zero crypto loading is immune to the

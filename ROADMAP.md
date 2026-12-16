@@ -4037,6 +4037,30 @@
   spot/perp sub-fund sharing remains an open design
   question, launch gates unchanged. 2 new Python tests
   (952 total).
+- Post-crash volatility clustering on the shared path
+  DONE 2026-12-16 (Mirror loop): a scheduled BTC crash
+  (move <= -10%; -20% at hour 1000, -25% at 1700) now
+  opens a two-step vol regime -- ordinary composed moves
+  (two-factor plus idiosyncratic, every series) scale x2
+  for the next 24 hours and x3/2 for the 24 after that,
+  exact Fractions rounded half away from zero, largest
+  scale wins if clusters overlap; scheduled moves, asset
+  jumps and crash propagation are never scaled, and the
+  +12%/+15% recoveries open no cluster. Default composed
+  criterion run still passes, counts moved with the
+  rougher path: spot 15,117 swaps (3 refused, 3 halts, 11
+  liquidations, worst deviation about 10.03 bps, no
+  draw), perps 1,883 funding settlements (2 clamped, 18
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 154 settled / 7 open; 29 liquidations in
+  total (was 26 without clustering -- the cluster bites,
+  as intended), final BTC US$ 73,730 in every book, all
+  conservation exact. Honest limits: a two-step assumed
+  regime, not an estimated GARCH fit; loadings still
+  constant with no crash-regime amplification of the
+  betas themselves; spot/perp sub-fund sharing remains
+  an open design question, launch gates unchanged. 1 new
+  Python test (953 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

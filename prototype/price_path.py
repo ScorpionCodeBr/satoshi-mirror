@@ -74,7 +74,15 @@ Conventions, stated plainly:
   recovery propagates back up the same way), while BTC
   itself still lands exactly on the scheduled move. A
   scheduled asset jump is asset-specific and does not
-  propagate. The seeded draws are consumed whether or not
+  propagate. Volatility clusters after a scheduled crash
+  (BTC move <= -10%): ordinary composed moves -- factor
+  plus idiosyncratic, every series -- are scaled x2 for
+  the next 24 hours and x3/2 for the 24 after that
+  (round half away from zero, exact Fractions), the
+  stylised post-crash vol regime; scheduled moves, asset
+  jumps and crash propagation themselves are never
+  scaled, and a rally schedules no cluster. The seeded
+  draws are consumed whether or not
   a scheduled move lands, so the stream does not depend on
   the schedule. BTC is quantised
   to a US$ 10 grid so exact-Fraction margins dividing by
@@ -106,11 +114,15 @@ correlation; the factor model is a two-factor simplification
 (crypto and equity factors are still only two buckets for
 every market, betas are constant and assumed rather than
 estimated, factor and idiosyncratic draws are uniform and
-independent across hours, so there is no volatility
-clustering and no correlation regime change in a crash --
-scheduled crypto shocks now propagate through the small
-crypto loadings, but linearly at the constant assumed
-betas, with no crash-regime amplification);
+independent across hours apart from the stated
+post-crash volatility cluster (x2 for 24h, x3/2 for the
+next 24h after a scheduled BTC crash of 10% or more --
+a two-step assumed regime, not an estimated GARCH fit),
+and there is no correlation regime change in a crash --
+scheduled crypto shocks propagate through the small
+crypto loadings linearly at the constant assumed betas,
+with no crash-regime amplification of the loadings
+themselves);
 the funding mark premium in the perp book and the spot
 book's uncorroborated-print halts are feed/book events, not
 prices, and stay in their drivers. Exact int/Fraction
@@ -162,6 +174,9 @@ BTC_MOVES = {1000: -2_000, 1100: 1_200,
 ASSET_JUMPS = {10: ("mSPY", 320), 720: ("mPETR4", -280),
                1440: ("mQQQ", 350), 2000: ("mMXRF11", -300)}
 _BTC_GRID_CENTS = 1_000                 # US$ 10 quantisation grid
+CRASH_CLUSTER_THRESHOLD_BPS = -1_000    # scheduled BTC move at or
+                                        # below this opens a vol cluster
+CRASH_CLUSTER_WINDOW_HOURS = 24         # hours at each cluster step
 
 
 class PricePathError(ValueError):
@@ -234,6 +249,30 @@ def _propagated_bps(crypto_beta_hundredths, scheduled_bps):
     """
     return _round_half_away(
         Fraction(crypto_beta_hundredths * scheduled_bps, 100))
+
+
+def _vol_multiplier(hour):
+    """Post-crash volatility-cluster scale for ``hour``.
+
+    A scheduled BTC crash (move <= -10%) opens a cluster:
+    ordinary composed moves scale x2 for the next
+    ``CRASH_CLUSTER_WINDOW_HOURS`` hours and x3/2 for the
+    window after that; overlapping clusters take the
+    largest scale, never compounding. The crash hour
+    itself and any rally schedule no cluster. Exact
+    Fraction, so scaling rounds once, half away from zero.
+    """
+    scale = Fraction(1)
+    for crash_hour, bps in BTC_MOVES.items():
+        if bps > CRASH_CLUSTER_THRESHOLD_BPS:
+            continue
+        age = hour - crash_hour
+        if 1 <= age <= CRASH_CLUSTER_WINDOW_HOURS:
+            scale = max(scale, Fraction(2))
+        elif CRASH_CLUSTER_WINDOW_HOURS < age \
+                <= 2 * CRASH_CLUSTER_WINDOW_HOURS:
+            scale = max(scale, Fraction(3, 2))
+    return scale
 
 
 def _check_draw_bound(value, label):
@@ -698,11 +737,14 @@ def generate_price_path(hours, seed, symbols=SYMBOLS,
             idiosyncratic[symbol] = rng.randint(
                 -idiosyncratic_bps, idiosyncratic_bps)
 
+        vol_scale = _vol_multiplier(hour)
+
         def composed(name):
             crypto_beta, equity_beta = loadings_of[name]
-            return _decomposed_bps(crypto_beta, equity_beta,
+            move = _decomposed_bps(crypto_beta, equity_beta,
                                    crypto_factor, equity_factor,
                                    idiosyncratic[name])
+            return _round_half_away(move * vol_scale)
 
         btc_bps = BTC_MOVES.get(hour)
         if btc_bps is None:
