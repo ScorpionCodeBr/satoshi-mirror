@@ -187,6 +187,28 @@ class LaunchInsurancePauseBond(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bad_call()
 
+    def test_perp_fee_and_refill_turnovers(self):
+        # Hand-computed: 0.05% of US$ 10,000.00 is US$ 5.00;
+        # 0.05% of US$ 100,000.00 is US$ 50.00, so one full
+        # turnover (both sides open+close) credits US$ 200.00,
+        # 0.20% of matched open notional. Refilling a fully
+        # drawn 5% target (US$ 5,000.00) takes 25 turnovers;
+        # half that deficit takes 13 (12.5 rounded up).
+        self.assertEqual(D.PERP_FEE_BPS, 5)
+        self.assertEqual(D.perp_fee_cents(10_000_00), 5_00)
+        self.assertEqual(D.perp_fee_cents(100_000_00), 50_00)
+        self.assertEqual(D.perp_fee_cents(0), 0)
+        self.assertEqual(D.perp_fee_cents(1), 1)  # ceil to a cent
+        self.assertEqual(
+            D.perp_turnovers_to_refill(5_000_00, 100_000_00), 25)
+        self.assertEqual(
+            D.perp_turnovers_to_refill(2_500_00, 100_000_00), 13)
+        self.assertEqual(D.perp_turnovers_to_refill(0, 100_000_00), 0)
+        with self.assertRaises(ValueError):
+            D.perp_fee_cents(-1)
+        with self.assertRaises(ValueError):
+            D.perp_turnovers_to_refill(100, 0)
+
     def test_pause_never_halts_exits(self):
         out = D.pause_decision("ec_break_demonstrated", 7)
         self.assertTrue(out["paused"])

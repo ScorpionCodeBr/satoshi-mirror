@@ -64,7 +64,7 @@ class TestFaultInjection(unittest.TestCase):
         # class A sub-fund (5% of 4 x US$ 100k = US$ 20k at
         # seed, valued at the shocked BTC price) pays first,
         # the residual haircuts the winning long. Other
-        # classes keep their seed exactly.
+        # classes keep seed plus opening fees.
         result = run_emulated_perps(
             hours=48, asset_shock=(10, "mSPY", 15_000))
         self.assertEqual(len(result["insurance_draws"]), 1)
@@ -74,9 +74,16 @@ class TestFaultInjection(unittest.TestCase):
                          (10, "mSPY", "A"))
         self.assertGreater(draw, 0)
         self.assertGreater(haircut, 0)
-        self.assertEqual(result["insurance_qbtc"]["A"], 0)
-        self.assertEqual(result["insurance_qbtc"]["B"], Fraction(1, 10))
-        self.assertEqual(result["insurance_qbtc"]["C"], Fraction(1, 20))
+        # A was drawn to zero, then the replacement opening fee
+        # (0.05% of US$ 100,000) starts refilling it -- the
+        # replenishment stream, visible in the run. B/C keep seed
+        # plus opening fees: B seed 0.10 qBTC + 4 opens x US$ 50
+        # at US$ 100,000 BTC = 0.102; C 0.05 + 2 x US$ 50 = 0.051.
+        self.assertGreater(result["insurance_qbtc"]["A"], 0)
+        self.assertEqual(result["insurance_qbtc"]["B"],
+                         Fraction(51, 500))
+        self.assertEqual(result["insurance_qbtc"]["C"],
+                         Fraction(51, 1000))
         self.assertEqual(result["positions_open"], 14)
         self.assertTrue(result["conservation_ok"])
 

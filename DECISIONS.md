@@ -160,6 +160,41 @@ hardware, a supplier, a regulator, or any external actor.
   loss was booked: spot holders of that class, or the perp winning
   side of that class — never the other book. Forwards/options keep
   no insurance fund at all (fully collateralised, §8).
+- **Perp sub-fund replenishment (tribunal, 2026-12-16; closes the
+  open question left by the spot/perp separation above): a 0.05%
+  fee on opening and on voluntary closing notional, each side
+  paying its own, credited in full to that class's perp sub-fund**
+  (overflow above 7.5% of class open notional sweeps to the
+  treasury split as with spot; liquidation is exempt — the 1%
+  keeper bonus already prices that exit; the closing fee is taken
+  from released margin, capped by the margin that exists with the
+  remainder forgiven, so exit is never blocked and the fee never
+  creates a shortfall). The rate matches the AMM swap fee, so no
+  book is the cheap way around another. Numbers: one full turnover
+  of matched open interest (both sides open and close) credits
+  0.20% of that notional — US$ 200 on US$ 100,000 — so refilling a
+  fully drawn 5% target takes 25 turnovers at constant open
+  interest (`perp_fee_cents`, `perp_turnovers_to_refill` in
+  `prototype/decisions.py`, wired into `prototype/perps.py`).
+  Alternatives weighed: (a) skimming a share of funding — rejected:
+  funding is the peg mechanism, paid peer-to-peer by premium sign;
+  a skim taxes whichever side the premium already charges, is zero
+  exactly when the peg is perfect, and makes refill depend on
+  mispricing. (b) A flat levy per 8 hours on open notional —
+  rejected: it charges passive holders for time, interacts with
+  liquidation levels, and punishes the long-held hedge the book
+  exists for. (c) Confiscating liquidation surplus beyond the
+  keeper bonus — rejected: margin above the bonus is the owner's,
+  and taking it would punish topping up. (d) Splitting the fee
+  50/50 with the treasury as mint/redeem does — rejected for the
+  perp book: it doubles refill to 50 turnovers to pay operators
+  from a book whose first duty is its own cover; operators are
+  paid from spot fees and from perp overflow sweeps. Honest limit:
+  25 turnovers is a formula, not a schedule — turnover frequency
+  is market behaviour, a drawn sub-fund may stay below target for
+  a long time in a quiet book, and the open-interest cap gate
+  (no cap rise until the sub-fund holds 5% of the new cap) is
+  what bounds the risk meanwhile.
 
 ## 6. qBTC emergency pause
 

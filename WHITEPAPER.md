@@ -702,7 +702,7 @@ settlement; settling early is refused). A gap through zero
 margin draws on that class's insurance sub-fund only, with the
 residual haircut charged to the winning side where the profit
 was booked. Honest limits: no order book or market maker for
-unmatched interest, no decided opening/closing fee, caller
+unmatched interest, caller
 prices, logical hours — and the launch gate stands: no
 perpetuals before spot has 6 clean months, whatever the
 emulation shows. Run long 2026-12-16
@@ -827,6 +827,7 @@ launch gates are unchanged.
 | Redeem | 0.10% | 50% insurance fund, 50% protocol treasury / LPs |
 | AMM swap | 0.05% | 80% LPs, 20% insurance fund |
 | Liquidation keeper bonus | 1.00% of liquidated notional | Keeper who performs the liquidation |
+| Perp open / voluntary close | 0.05% of notional, each side | 100% that class's perp insurance sub-fund (overflow above 7.5% sweeps to treasury; liquidation exempt; closing fee capped by released margin, exit never blocked — DECISIONS.md §5) |
 | Listing bond (proposal) | US$ 500 / 1,000 / 2,500 by class (A/B/C), paid in BTC | 50% refunded on listing, 50% after 90 clean days; slashed on fraud/spam (DECISIONS.md §7) |
 
 There is no stability fee and no hedge-provider fee, because there is
@@ -909,7 +910,13 @@ does not itself levy, and check your own obligations.
   and never consented to leveraged-book risk; a spot gap never
   reaches perp margin money. Perp open-interest caps rise only
   once the perp sub-fund holds 5% of the new cap, mirroring the
-  spot seeding gate below.
+  spot seeding gate below. The perp sub-funds refill from a
+  decided 0.05% opening/voluntary-closing fee credited in full
+  to the class sub-fund (tribunal 2026-12-16, DECISIONS.md §5):
+  one full turnover of matched open interest credits 0.20% of
+  that notional, so a fully drawn 5% target refills in 25
+  turnovers at constant open interest — a formula, not a
+  schedule, since turnover is market behaviour.
 - The fund pays only the gap the collateral cannot: when a position
   is liquidated below 100% collateral (the §3.4 simultaneous shock),
   the fund covers the shortfall so redeemers are still made whole.

@@ -4454,6 +4454,39 @@
   no perp fee is decided, so how the perp sub-funds refill
   after a draw is still open; launch gates unchanged. 4 new
   Python tests (971 total).
+- Perp sub-fund replenishment CLOSED 2026-12-16 (Mirror loop,
+  tribunal recorded in DECISIONS.md section 5): the open
+  question left by the separation above is decided -- a 0.05%
+  fee on opening and on voluntary closing notional, each side
+  paying its own, credited in full to that class's perp
+  sub-fund (overflow above 7.5% of class open notional sweeps
+  to the treasury split; liquidation exempt, the 1% keeper
+  bonus already prices that exit; closing fee taken from
+  released margin, capped by the margin that exists with the
+  remainder forgiven and recorded, so exit is never blocked
+  and the fee never creates a shortfall or a draw). The rate
+  matches the AMM swap fee. Numbers: one full turnover of
+  matched open interest credits 0.20% of that notional
+  (US$ 200 on US$ 100,000), so a fully drawn 5% target
+  refills in 25 turnovers at constant open interest.
+  Rejected with reasons in DECISIONS.md: skimming funding
+  (taxes the peg mechanism, zero when the peg is perfect), a
+  flat 8-hour levy on open notional (charges passive holders
+  for time, interacts with liquidation levels), confiscating
+  liquidation surplus beyond the keeper bonus (the owner's
+  margin), and a 50/50 treasury split (doubles refill to 50
+  turnovers). Coded in `prototype/decisions.py`
+  (`PERP_FEE_BPS`, `perp_fee_cents`,
+  `perp_turnovers_to_refill`) and wired into
+  `prototype/perps.py` (opening fee on top of margin, never
+  counted toward it; the fault-injection run now shows the
+  replacement opening fee refilling a drawn class A sub-fund,
+  and untouched classes holding seed plus opening fees).
+  Honest limits: 25 turnovers is a formula, not a schedule --
+  turnover frequency is market behaviour and a quiet book may
+  sit below target a long time, bounded meanwhile by the
+  open-interest cap gate; launch gates unchanged. 3 new
+  Python tests (974 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

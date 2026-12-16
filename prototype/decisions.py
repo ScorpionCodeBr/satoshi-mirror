@@ -41,6 +41,13 @@ INSURANCE_BOOKS = ("spot", "perp")
 INSURANCE_SHARING = "separate_per_book_per_class"  # six sub-funds, no cross-draw
 INSURANCE_TARGET_BPS = 500       # 5% of class supply (spot) / open notional (perp)
 INSURANCE_OVERFLOW_BPS = 750     # sweep above 7.5% to treasury
+# Perp replenishment (tribunal 2026-12-16, DECISIONS.md section 5):
+# 0.05% on opening and on voluntary closing notional, each side
+# paying its own, credited in full to that class's perp sub-fund
+# (overflow above 7.5% sweeps as above). Liquidation is exempt --
+# the 1% keeper bonus already prices that exit.
+PERP_FEE_BPS = 5                 # 0.05%, same rate as the AMM swap fee
+PERP_FEE_DESTINATION = "perp_subfund_of_class"
 
 # 6. qBTC emergency pause.
 PAUSE_TRIGGERS = ("ec_break_demonstrated", "unexplained_vault_spend",
@@ -268,3 +275,35 @@ def listing_slash_cents(asset_class, outcome):
 def challenge_bond_cents(asset_class):
     _check_class(asset_class)
     return LISTING_BOND_CENTS[asset_class] * CHALLENGE_BOND_BPS // BPS
+
+
+def perp_fee_cents(notional_cents):
+    """Opening/voluntary-closing perp fee: 0.05% of notional.
+
+    Rounded up to whole cents so the sub-fund is never short a
+    fraction; US$ 10,000 notional pays exactly US$ 5.00.
+    """
+    _check_nonneg_cents("notional_cents", notional_cents)
+    return -(-notional_cents * PERP_FEE_BPS // BPS)
+
+
+def perp_turnovers_to_refill(deficit_cents, matched_open_notional_cents):
+    """Full turnovers of matched open interest to refill a deficit.
+
+    One turnover is both sides opening and voluntarily closing:
+    four fees on the matched notional, all credited to the perp
+    sub-fund, i.e. 0.20% of matched open notional per turnover.
+    Refilling a fully drawn 5% target therefore takes 25 turnovers
+    at constant open interest -- a formula, not a time promise:
+    turnover frequency is market behaviour, not a protocol term.
+    Returns 0 when there is no deficit.
+    """
+    _check_nonneg_cents("deficit_cents", deficit_cents)
+    _check_nonneg_cents("matched_open_notional_cents",
+                        matched_open_notional_cents)
+    if deficit_cents == 0:
+        return 0
+    per_turnover = 4 * perp_fee_cents(matched_open_notional_cents)
+    if per_turnover == 0:
+        raise ValueError("matched open notional too small to refill")
+    return -(-deficit_cents // per_turnover)

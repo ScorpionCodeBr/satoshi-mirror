@@ -51,7 +51,10 @@ All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
 caller-supplied mark/oracle/BTC prices with no attestation
 verification, no order book or market maker for unmatched
-interest, no opening/closing fee (none is decided for perps),
+interest, the decided 0.05% opening/voluntary-closing fee credited in
+full to the class perp sub-fund (tribunal 2026-12-16,
+DECISIONS.md section 5; liquidation exempt, closing fee capped
+by the margin that exists so exit is never blocked),
 the funding clamp is proposed, not decided, logical hours not
 wall-clock, keeper latency/gas unmodelled (a real gap could draw
 where same-call settlement does not). Nothing here moves real
@@ -168,7 +171,13 @@ class PerpEngine:
         except ValueError as exc:
             raise PerpError(str(exc)) from exc
         margin = Fraction(margin_cents) / btc_usd_cents
-        self._in += margin
+        # Opening fee (0.05% of notional) is paid on top of margin,
+        # never counted toward it, and credited in full to this
+        # class's perp sub-fund -- the replenishment stream.
+        fee_cents = D.perp_fee_cents(notional_cents)
+        fee_qbtc = Fraction(fee_cents) / btc_usd_cents
+        self.insurance[asset_class] += fee_qbtc
+        self._in += margin + fee_qbtc
         pid = self._next_pid
         self._next_pid += 1
         self.positions[pid] = PerpPosition(
@@ -179,7 +188,8 @@ class PerpEngine:
                             "class": asset_class, "side": side,
                             "leverage": leverage,
                             "notional_cents": Fraction(notional_cents),
-                            "margin_cents": Fraction(margin_cents)})
+                            "margin_cents": Fraction(margin_cents),
+                            "fee_cents": Fraction(fee_cents)})
         return pid
 
     def top_up(self, pid, qbtc):
@@ -212,12 +222,27 @@ class PerpEngine:
         self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
         if pos.margin < 0:
             raise PerpError("negative margin: liquidate, do not close")
-        paid = pos.margin
+        # Voluntary-closing fee: 0.05% of current notional, taken
+        # from the released margin and credited in full to this
+        # class's perp sub-fund. Capped by the margin that exists
+        # (remainder forgiven, recorded): exit is never blocked
+        # and the fee never creates a shortfall or an insurance
+        # draw. Liquidation pays no closing fee.
+        notional_cents = pos.units * asset_usd_cents
+        fee_due_cents = notional_cents * D.PERP_FEE_BPS / D.BPS
+        fee_cents = min(fee_due_cents,
+                        pos.margin * btc_usd_cents)
+        fee_qbtc = fee_cents / btc_usd_cents
+        self.insurance[pos.asset_class] += fee_qbtc
+        paid = pos.margin - fee_qbtc
         pos.margin = Fraction(0)
         pos.closed = True
         self._out += paid
         self.events.append({"kind": "close", "pid": pid,
-                            "symbol": pos.symbol, "paid_qbtc": paid})
+                            "symbol": pos.symbol, "paid_qbtc": paid,
+                            "fee_cents": fee_cents,
+                            "fee_forgiven_cents":
+                                fee_due_cents - fee_cents})
         return paid
 
     # -- variation margin -----------------------------------------

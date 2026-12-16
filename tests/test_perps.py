@@ -94,10 +94,14 @@ class VariationMargin(unittest.TestCase):
             engine.positions[short_pid].margin * BTC, 400_000)
         engine.conservation_check()
 
-    def test_close_releases_margin_plus_pnl(self):
+    def test_close_releases_margin_plus_pnl_minus_closing_fee(self):
         self.engine.settle("mSPY", BTC, SPY * 11 // 10)
         paid = self.engine.close(self.long_pid, BTC, SPY * 11 // 10)
-        self.assertEqual(paid * BTC, 1_000_000)
+        # Margin US$ 10,000 less 0.05% of the US$ 11,000 current
+        # notional (US$ 5.50), credited to the class A perp
+        # sub-fund on top of the two US$ 5.00 opening fees.
+        self.assertEqual(paid * BTC, 999_450)
+        self.assertEqual(self.engine.insurance["A"] * BTC, 1_550)
         self.assertTrue(self.engine.positions[self.long_pid].closed)
         self.engine.conservation_check()
 
@@ -155,6 +159,33 @@ class Funding(unittest.TestCase):
         engine.conservation_check()
 
 
+class PerpFeeReplenishment(unittest.TestCase):
+    def test_opening_fees_credit_class_subfund_not_margin(self):
+        engine = PerpEngine()
+        long_pid, _ = pair(engine)
+        # Two US$ 10,000 opens at 0.05% = US$ 5.00 each, all to
+        # the class A perp sub-fund; margin stays US$ 9,000.00.
+        self.assertEqual(engine.insurance["A"] * BTC, 1_000)
+        self.assertEqual(engine.insurance["B"], 0)
+        self.assertEqual(engine.positions[long_pid].margin * BTC,
+                         900_000)
+        engine.conservation_check()
+
+    def test_closing_fee_capped_by_margin_exit_never_blocked(self):
+        engine = PerpEngine()
+        pid = engine.open("a", "mSPY", "A", "long", VALUE, 2,
+                          BTC, SPY)
+        # Set the settled balance to US$ 1.00 directly: the fee
+        # due on US$ 10,000 notional is US$ 5.00, only US$ 1.00
+        # exists -- paid is zero, US$ 4.00 forgiven, no draw.
+        engine.positions[pid].margin = Fraction(100, BTC)
+        paid = engine.close(pid, BTC, SPY)
+        self.assertEqual(paid, 0)
+        close_event = engine.events[-1]
+        self.assertEqual(close_event["fee_cents"], 100)
+        self.assertEqual(close_event["fee_forgiven_cents"], 400)
+
+
 class Liquidation(unittest.TestCase):
     def setUp(self):
         self.engine = PerpEngine()
@@ -191,20 +222,22 @@ class Liquidation(unittest.TestCase):
         self.engine.conservation_check()
 
     def test_gap_draws_class_subfund_and_haircuts_winners(self):
-        # Seed class A with US$ 300 of insurance; class B untouched.
+        # Seed class A with US$ 300 of insurance; class B untouched
+        # by the draw. Class A also holds the two US$ 5.00 opening
+        # fees, so US$ 310.00 is available to draw.
         self.engine.seed_insurance("A", Fraction(30_000, BTC))
         self.engine.seed_insurance("B", Fraction(30_000, BTC))
         # Asset -95% in one gap: long margin 9,000 - 9,500 = -500.
         result = self.engine.liquidate(self.long_pid, BTC, SPY // 20)
         self.assertEqual(result["equity_cents"], -50_000)
         self.assertEqual(result["keeper_cents"], 0)
-        self.assertEqual(result["draw_cents"], 30_000)
-        self.assertEqual(result["haircut_cents"], 20_000)
+        self.assertEqual(result["draw_cents"], 31_000)
+        self.assertEqual(result["haircut_cents"], 19_000)
         self.assertEqual(self.engine.insurance["A"], 0)
         self.assertEqual(self.engine.insurance["B"] * BTC, 30_000)
-        # Short was credited 9,000 + 9,500, then haircut US$ 200.
+        # Short was credited 9,000 + 9,500, then haircut US$ 190.
         short_pos = self.engine.positions[self.short_pid]
-        self.assertEqual(short_pos.margin * BTC, 1_830_000)
+        self.assertEqual(short_pos.margin * BTC, 1_831_000)
         self.engine.conservation_check()
 
     def test_negative_margin_cannot_close_voluntarily(self):
