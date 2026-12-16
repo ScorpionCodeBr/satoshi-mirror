@@ -72,6 +72,46 @@ class LaunchInsurancePauseBond(unittest.TestCase):
         self.assertEqual(
             D.insurance_overflow_cents(50_000_00, 1_000_000_00), 0)
 
+    def test_supply_cap_seeding_gate_boundary(self):
+        # Hand-computed: 5% of a US$ 1,000,000.00 cap is US$ 50,000.00.
+        self.assertFalse(D.supply_cap_raise_allowed(49_999_99, 1_000_000_00))
+        self.assertTrue(D.supply_cap_raise_allowed(50_000_00, 1_000_000_00))
+        self.assertTrue(D.supply_cap_raise_allowed(50_000_01, 1_000_000_00))
+
+    def test_supply_cap_seeding_gate_rounds_target_up(self):
+        # Hand-computed ceil cases: 5% of 101 cents is 5.05 -> 6 cents;
+        # 5% of 20 cents is exactly 1 cent; 5% of 21 cents is 1.05 -> 2.
+        self.assertFalse(D.supply_cap_raise_allowed(5, 101))
+        self.assertTrue(D.supply_cap_raise_allowed(6, 101))
+        self.assertTrue(D.supply_cap_raise_allowed(1, 20))
+        self.assertFalse(D.supply_cap_raise_allowed(1, 21))
+        self.assertTrue(D.supply_cap_raise_allowed(2, 21))
+
+    def test_max_supported_cap_is_exact_inverse(self):
+        # Hand-computed: US$ 50,000.00 seeds exactly a US$ 1,000,000.00
+        # cap; one cent more of cap needs US$ 50,000.01 of sub-fund.
+        self.assertEqual(D.max_supported_cap_cents(50_000_00), 1_000_000_00)
+        self.assertTrue(D.supply_cap_raise_allowed(50_000_00, 1_000_000_00))
+        self.assertFalse(
+            D.supply_cap_raise_allowed(50_000_00, 1_000_000_01))
+        # Small literals: 1 cent seeds 20 cents of cap, not 21;
+        # 6 cents seed 120 cents of cap, not 121 (which needs 7).
+        self.assertEqual(D.max_supported_cap_cents(1), 20)
+        self.assertEqual(D.max_supported_cap_cents(6), 120)
+        self.assertFalse(D.supply_cap_raise_allowed(6, 121))
+
+    def test_supply_cap_gate_zero_and_invalid_inputs(self):
+        self.assertTrue(D.supply_cap_raise_allowed(0, 0))
+        self.assertFalse(D.supply_cap_raise_allowed(0, 1))
+        self.assertEqual(D.max_supported_cap_cents(0), 0)
+        for bad in (-1, True, False, 1.0, 50_000_00.0, "100", None):
+            with self.assertRaises(ValueError):
+                D.supply_cap_raise_allowed(bad, 1_000_000_00)
+            with self.assertRaises(ValueError):
+                D.supply_cap_raise_allowed(50_000_00, bad)
+            with self.assertRaises(ValueError):
+                D.max_supported_cap_cents(bad)
+
     def test_pause_never_halts_exits(self):
         out = D.pause_decision("ec_break_demonstrated", 7)
         self.assertTrue(out["paused"])

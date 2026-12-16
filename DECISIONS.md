@@ -116,7 +116,9 @@ hardware, a supplier, a regulator, or any external actor.
   fees, 20% of their AMM swap fees), and paying only that class's
   shortfalls — a Class C blow-up never draws on Class A holders.
   Supply caps for a class do not rise until its sub-fund holds 5% of
-  the new class cap (seeding gate, per class). Overflow above 7.5% of
+  the new class cap (seeding gate, per class). The gate is coded in
+  `prototype/decisions.py` (`supply_cap_raise_allowed`, with
+  `max_supported_cap_cents` as its exact inverse). Overflow above 7.5% of
   class supply sweeps to the treasury split (§1) so the fund does not
   hoard. If a class sub-fund is exhausted, the residual haircut is
   pro-rata among that class's holders only — transparent, pre-stated,

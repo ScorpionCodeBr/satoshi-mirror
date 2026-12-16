@@ -60,6 +60,12 @@ def _check_class(asset_class):
         raise ValueError(f"unknown asset class: {asset_class!r}")
 
 
+def _check_nonneg_cents(name, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer number "
+                         f"of cents, got {value!r}")
+
+
 def _cents_to_sats(cents, btc_usd_cents):
     if cents < 0 or btc_usd_cents <= 0:
         raise ValueError("cents must be >= 0 and BTC price > 0")
@@ -134,6 +140,29 @@ def insurance_target_cents(asset_supply_cents):
     if asset_supply_cents < 0:
         raise ValueError("supply must be >= 0")
     return -(-asset_supply_cents * INSURANCE_TARGET_BPS // BPS)
+
+
+def supply_cap_raise_allowed(subfund_cents, new_cap_cents):
+    """Seeding gate (DECISIONS.md section 5), per class.
+
+    A class supply cap may rise to ``new_cap_cents`` only once that
+    class's insurance sub-fund already holds 5% of the new cap, with
+    the target rounded up to whole cents (never short).
+    """
+    _check_nonneg_cents("subfund_cents", subfund_cents)
+    _check_nonneg_cents("new_cap_cents", new_cap_cents)
+    return subfund_cents >= insurance_target_cents(new_cap_cents)
+
+
+def max_supported_cap_cents(subfund_cents):
+    """Largest class cap the seeding gate allows for this sub-fund.
+
+    Exact inverse of ``supply_cap_raise_allowed``: the ceil-rounded 5%
+    target fits in the sub-fund iff cap * 500 <= subfund * 10_000, so
+    the largest such cap is floor(subfund * 10_000 / 500) cents.
+    """
+    _check_nonneg_cents("subfund_cents", subfund_cents)
+    return subfund_cents * BPS // INSURANCE_TARGET_BPS
 
 
 def insurance_overflow_cents(subfund_cents, asset_supply_cents):
