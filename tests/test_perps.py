@@ -383,6 +383,95 @@ class PerpWindDown(unittest.TestCase):
         engine.conservation_check()
 
 
+class PerpClassClosure(unittest.TestCase):
+    # Tribunal 2026-12-16 (DECISIONS.md section 5): formal
+    # closure is the only act that moves seeded principal --
+    # same 4,320-hour dormancy proof as wind-down, fee layer to
+    # treasury, principal pro-rata to recorded seeders, legacy
+    # unrecorded share stays locked, closure terminal.
+    # Hand-computed literals, US$ cents via BTC.
+
+    def test_principal_returns_pro_rata_and_class_is_terminal(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(300_000, BTC),
+                              seeder="seeder-1", hour=0)
+        engine.seed_insurance("A", Fraction(200_000, BTC),
+                              seeder="seeder-2", hour=0)
+        engine.seed_insurance("B", Fraction(100_000, BTC),
+                              seeder="seeder-b", hour=0)
+        long_pid, short_pid = pair(engine)
+        engine.close(long_pid, BTC, SPY, hour=10)
+        engine.close(short_pid, BTC, SPY, hour=10)
+        # As in the wind-down test: US$ 5,005.00 standing, of
+        # which US$ 5.00 is the unconsumed fee layer.
+        self.assertEqual(engine.insurance["A"] * BTC, 500_500)
+        result = engine.close_class("A", 10 + 4_320)
+        self.assertEqual(result["fee_swept_qbtc"] * BTC, 500)
+        self.assertEqual(result["payouts"]["seeder-1"] * BTC, 300_000)
+        self.assertEqual(result["payouts"]["seeder-2"] * BTC, 200_000)
+        self.assertNotIn("seeder-b", result["payouts"])
+        self.assertEqual(result["locked_qbtc"], 0)
+        self.assertEqual(engine.insurance["A"], 0)
+        self.assertEqual(engine.insurance["B"] * BTC, 100_000)
+        self.assertEqual(engine.treasury * BTC, 2_000)
+        # Idempotent: a second closure pays nothing again.
+        again = engine.close_class("A", 10 + 4_320)
+        self.assertTrue(again["already_closed"])
+        self.assertEqual(again["payouts"], {})
+        # Terminal: no reopening, no fresh seed into a dead class.
+        with self.assertRaises(PerpError):
+            engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                        BTC, SPY, hour=10 + 4_320)
+        with self.assertRaises(PerpError):
+            engine.seed_insurance("A", Fraction(1, BTC),
+                                  seeder="late", hour=10 + 4_320)
+        engine.conservation_check()
+
+    def test_draw_loss_shared_pro_rata_legacy_share_locked(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(30_000, BTC),
+                              seeder="seeder-1", hour=0)
+        engine.seed_insurance("A", Fraction(10_000, BTC))  # legacy
+        long_pid, short_pid = pair(engine)
+        # Asset -92%: long margin US$ 9,000 - US$ 9,200 = -US$ 200;
+        # the draw takes US$ 10.00 of fees then US$ 190.00 of the
+        # US$ 400.00 principal, leaving US$ 210.00 of principal.
+        result = engine.liquidate(long_pid, BTC, SPY * 8 // 100,
+                                  hour=5)
+        self.assertEqual(result["draw_cents"], 20_000)
+        self.assertEqual(result["haircut_cents"], 0)
+        # Short closes at the gapped price: notional US$ 800.00,
+        # closing fee US$ 0.40 -- the only fee layer left.
+        engine.close(short_pid, BTC, SPY * 8 // 100, hour=6)
+        closure = engine.close_class("A", 6 + 4_320)
+        self.assertEqual(closure["fee_swept_qbtc"] * BTC, 40)
+        # Recorded seed is 3/4 of the US$ 400.00 posted, so the
+        # seeder bears 3/4 of the loss: 210.00 x 3/4 = US$ 157.50.
+        self.assertEqual(closure["payouts"]["seeder-1"] * BTC, 15_750)
+        # The legacy quarter has no owner and stays locked --
+        # never swept to the treasury.
+        self.assertEqual(closure["locked_qbtc"] * BTC, 5_250)
+        self.assertEqual(engine.insurance["A"] * BTC, 5_250)
+        engine.conservation_check()
+
+    def test_live_never_opened_and_too_early_refuse(self):
+        engine = PerpEngine()
+        engine.seed_insurance("B", Fraction(500_000, BTC),
+                              seeder="seeder-b", hour=0)
+        with self.assertRaises(PerpError):
+            engine.close_class("B", 100_000)  # never opened
+        long_pid, short_pid = pair(engine)
+        with self.assertRaises(PerpError):
+            engine.close_class("A", 100_000)  # still live
+        engine.close(long_pid, BTC, SPY, hour=10)
+        engine.close(short_pid, BTC, SPY, hour=10)
+        with self.assertRaises(PerpError):
+            engine.close_class("A", 10 + 4_319)  # one hour early
+        # Refusals moved nothing.
+        self.assertEqual(engine.insurance["B"] * BTC, 500_000)
+        engine.conservation_check()
+
+
 class Liquidation(unittest.TestCase):
     def setUp(self):
         self.engine = PerpEngine()

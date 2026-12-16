@@ -827,7 +827,7 @@ launch gates are unchanged.
 | Redeem | 0.10% | 50% insurance fund, 50% protocol treasury / LPs |
 | AMM swap | 0.05% | 80% LPs, 20% insurance fund |
 | Liquidation keeper bonus | 1.00% of liquidated notional | Keeper who performs the liquidation |
-| Perp open / voluntary close | 0.05% of notional, each side | 100% that class's perp insurance sub-fund (overflow above 7.5% sweeps to treasury, and after 180 days with no open position in the class the unconsumed fee layer sweeps too while seeded principal stays (wind-down, DECISIONS.md §5); liquidation exempt; closing fee capped by released margin, exit never blocked — DECISIONS.md §5) |
+| Perp open / voluntary close | 0.05% of notional, each side | 100% that class's perp insurance sub-fund (overflow above 7.5% sweeps to treasury, and after 180 days with no open position in the class the unconsumed fee layer sweeps too while seeded principal stays (wind-down, DECISIONS.md §5; principal returns only under formal class closure on the same dormancy proof, pro-rata to recorded seeders); liquidation exempt; closing fee capped by released margin, exit never blocked — DECISIONS.md §5) |
 | Listing bond (proposal) | US$ 500 / 1,000 / 2,500 by class (A/B/C), paid in BTC | 50% refunded on listing, 50% after 90 clean days; slashed on fraud/spam (DECISIONS.md §7) |
 
 There is no stability fee and no hedge-provider fee, because there is

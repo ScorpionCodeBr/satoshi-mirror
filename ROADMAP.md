@@ -4534,6 +4534,22 @@
   never moves. Dissents (dust-position threshold, peak-
   notional reserve) and the unmodelled formal closure are
   recorded in DECISIONS.md. 3 new Python tests (987 total).
+- Formal perp class closure modelled (2026-12-16, tribunal,
+  DECISIONS.md section 5): closes the unmodelled-closure limit
+  above -- `close_class` requires the same provable 4,320-hour
+  dormancy as wind-down (live cover can never be stripped),
+  sweeps the unconsumed fee layer to the treasury, and returns
+  the remaining principal pro-rata to recorded seeders
+  (US$ 3,000 + US$ 2,000 seed returns exactly that; a draw
+  eating US$ 190.00 into US$ 400.00 principal leaves the
+  US$ 300 recorded seeder US$ 157.50, losses shared by seed
+  share, never made whole from another class). The legacy
+  unrecorded share stays locked (no owner; sweeping it would
+  pay operators for the book's death). Closure is terminal --
+  a closed class refuses new opens and seed -- and idempotent.
+  Honest limits: no emergency fast-close while live, and who
+  may declare closure in a live system is undecided governance.
+  3 new Python tests (990 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

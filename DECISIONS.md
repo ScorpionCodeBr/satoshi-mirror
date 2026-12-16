@@ -251,9 +251,41 @@ hardware, a supplier, a regulator, or any external actor.
   Principal itself moves only under a formal class closure,
   never dormancy: seeders are now recorded prospectively
   (`seed_ledger`) so that act can return principal pro-rata;
-  the closure act itself is not modelled yet and legacy
-  unrecorded seed stays put -- a named limit bounded to
-  principal, with the fee layer released.
+  the closure act itself is modelled in the bullet below and
+  legacy unrecorded seed stays put -- a named limit bounded
+  to principal, with the fee layer released.
+- **Formal perp class closure (tribunal 2026-12-16; closes the
+  unmodelled-closure limit above): the same provable
+  4,320-hour dormancy as wind-down, then the fee layer sweeps
+  to the treasury and the remaining principal returns
+  pro-rata to the seeders recorded in `seed_ledger`; closure
+  is terminal and idempotent.** Numbers: seeders posting
+  US$ 3,000 + US$ 2,000 with US$ 5.00 of unconsumed fees
+  standing receive exactly US$ 3,000 and US$ 2,000, the
+  US$ 5.00 sweeping as in wind-down; after a draw that ate
+  US$ 190.00 into a US$ 400.00 principal (US$ 300 recorded,
+  US$ 100 legacy), the recorded seeder receives
+  US$ 210.00 x 3/4 = US$ 157.50 -- principal losses are
+  shared in proportion to seed posted, never made whole from
+  another class, book or future fees, and nobody receives
+  more than the class still holds. The legacy unrecorded
+  share (US$ 52.50 in that example) stays locked in the
+  sub-fund: sweeping it to the treasury was rejected on the
+  same ground as sweep-everything wind-down (operators paid
+  70% of someone else's principal for the book's death), and
+  paying it to recorded seeders was rejected as a windfall
+  beyond their share. Requiring the wind-down dormancy proof
+  -- rather than a bare governance call -- means closure can
+  never strip cover from a live book or strand an open
+  position; a class that must die while live first empties
+  through close/liquidation, then waits out the same clock
+  (honest limit: no emergency fast-close is modelled, and
+  who may declare closure in a live system is a governance
+  question this emulation does not decide). A closed class
+  refuses new opens and new seed permanently, so returned
+  principal cannot be re-pledged into a zombie book, and a
+  second closure pays nothing again (`close_class` in
+  `prototype/perps.py`).
 
 ## 6. qBTC emergency pause
 

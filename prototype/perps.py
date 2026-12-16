@@ -77,9 +77,19 @@ Mechanics modelled:
   wind-down sweeps subtract, and an insurance draw consumes
   the fee layer before principal, so fees already spent on
   cover are never swept twice. Seed principal itself only
-  moves under a formal class closure (not modelled; seeders
-  are recorded prospectively in ``seed_ledger`` so that act
-  has owners to return to) -- a named limit, not a confiscation.
+  moves under a formal class closure (``close_class``,
+  tribunal 2026-12-16, DECISIONS.md section 5): the same
+  4,320-hour provable dormancy wind-down requires, then the
+  fee layer sweeps to the treasury and the remaining
+  principal returns pro-rata to the seeders recorded in
+  ``seed_ledger`` -- draws that ate into principal are shared
+  pro-rata too, so a seeder can receive less than seeded,
+  never more than the class still holds. The share of
+  legacy unrecorded seed stays locked in the sub-fund (no
+  owner to return to; sweeping it would pay operators for a
+  book's death, the confiscation wind-down rejected). A
+  closed class refuses new opens and new seed permanently;
+  closure is idempotent.
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
@@ -159,6 +169,7 @@ class PerpEngine:
         # (closed without an hour): wind-down needs proof.
         self._empty_since = {c: None for c in D.CLASSES}
         self.seed_ledger = []  # (class, seeder, qbtc, hour)
+        self._closed_classes = set()  # formally closed, terminal
         self.events = []
         self._last_funding_hour = {}   # symbol -> logical hour
         self._last_asset_cents = {}    # symbol -> last known price
@@ -236,18 +247,8 @@ class PerpEngine:
         elif hour is not None and self._empty_since[asset_class] is None:
             self._empty_since[asset_class] = hour
 
-    def wind_down(self, asset_class, hour):
-        """Release a dormant class's fee layer to the treasury.
-
-        Permissionless and idempotent. Refused unless the class
-        has had no open position for at least
-        ``PERP_WIND_DOWN_DORMANT_HOURS`` logical hours (a class
-        that never opened, is still live, or emptied without a
-        recorded hour cannot prove dormancy). Sweeps exactly
-        the unconsumed fee layer in qBTC -- no price is needed,
-        so no oracle print can enlarge it -- and leaves seeded
-        principal in place for reopening. Returns qBTC swept.
-        """
+    def _require_dormant(self, asset_class, hour):
+        """Provable dormancy gate shared by wind-down and closure."""
         D._check_class(asset_class)
         if isinstance(hour, bool) or not isinstance(hour, int) or hour < 0:
             raise PerpError("hour must be a non-negative integer")
@@ -260,6 +261,21 @@ class PerpEngine:
                 f"class {asset_class} dormant since hour "
                 f"{empty_since}; wind-down at hour "
                 f"{empty_since + D.PERP_WIND_DOWN_DORMANT_HOURS}")
+        return empty_since
+
+    def wind_down(self, asset_class, hour):
+        """Release a dormant class's fee layer to the treasury.
+
+        Permissionless and idempotent. Refused unless the class
+        has had no open position for at least
+        ``PERP_WIND_DOWN_DORMANT_HOURS`` logical hours (a class
+        that never opened, is still live, or emptied without a
+        recorded hour cannot prove dormancy). Sweeps exactly
+        the unconsumed fee layer in qBTC -- no price is needed,
+        so no oracle print can enlarge it -- and leaves seeded
+        principal in place for reopening. Returns qBTC swept.
+        """
+        empty_since = self._require_dormant(asset_class, hour)
         swept = self._fee_balance[asset_class]
         if swept > 0:
             self.insurance[asset_class] -= swept
@@ -272,6 +288,67 @@ class PerpEngine:
                             "remaining_qbtc":
                                 self.insurance[asset_class]})
         return swept
+
+    def close_class(self, asset_class, hour):
+        """Formally close a dormant class and return its principal.
+
+        The only act that moves seeded principal (tribunal
+        2026-12-16, DECISIONS.md section 5). Requires the same
+        provable 4,320-hour dormancy as ``wind_down``, so live
+        cover can never be stripped and no position can be
+        stranded without its sub-fund. The unconsumed fee layer
+        sweeps to the treasury exactly as in wind-down; the
+        remaining principal is shared pro-rata by recorded seed
+        (``seed_ledger``), so principal already consumed by
+        insurance draws is a loss the class's seeders share in
+        proportion to what each posted -- nobody receives more
+        than the class still holds, and no other class or book
+        is touched. The share attributable to legacy unrecorded
+        seed (``seeder=None``) stays locked in the sub-fund:
+        there is no owner to return it to, and sweeping it to
+        the treasury would pay operators for the book's death.
+        Closure is terminal and idempotent: a closed class
+        refuses new opens and new seed, and a second call pays
+        nothing again. Returns a dict with per-seeder ``payouts``
+        (qBTC), ``fee_swept_qbtc`` and ``locked_qbtc``.
+        """
+        D._check_class(asset_class)
+        if asset_class in self._closed_classes:
+            return {"kind": "class_closure", "class": asset_class,
+                    "hour": hour, "already_closed": True,
+                    "payouts": {}, "fee_swept_qbtc": Fraction(0),
+                    "locked_qbtc": self.insurance[asset_class]}
+        empty_since = self._require_dormant(asset_class, hour)
+        fee_swept = self._fee_balance[asset_class]
+        if fee_swept > 0:
+            self.insurance[asset_class] -= fee_swept
+            self.treasury += fee_swept
+            self._overflow_swept[asset_class] += fee_swept
+            self._fee_balance[asset_class] = Fraction(0)
+        principal = self.insurance[asset_class]
+        recorded = {}
+        total_seed = Fraction(0)
+        for cls, seeder, qbtc, _hour in self.seed_ledger:
+            if cls != asset_class:
+                continue
+            total_seed += qbtc
+            if seeder is not None:
+                recorded[seeder] = recorded.get(seeder, Fraction(0)) + qbtc
+        payouts = {}
+        if principal > 0 and total_seed > 0:
+            for seeder, seeded in recorded.items():
+                payouts[seeder] = principal * seeded / total_seed
+        paid = sum(payouts.values(), Fraction(0))
+        self.insurance[asset_class] -= paid
+        self._out += paid
+        self._closed_classes.add(asset_class)
+        result = {"kind": "class_closure", "class": asset_class,
+                  "hour": hour, "empty_since": empty_since,
+                  "already_closed": False, "payouts": payouts,
+                  "fee_swept_qbtc": fee_swept,
+                  "locked_qbtc": self.insurance[asset_class]}
+        self.events.append(result)
+        return result
 
     def margin_value_cents(self, pos, btc_usd_cents):
         """Settled margin balance valued in cents at the BTC price."""
@@ -298,6 +375,8 @@ class PerpEngine:
         Returns the new position id.
         """
         D._check_class(asset_class)
+        if asset_class in self._closed_classes:
+            raise PerpError(f"class {asset_class} is formally closed")
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if side not in ("long", "short"):
             raise PerpError(f"unknown side: {side!r}")
@@ -359,8 +438,13 @@ class PerpEngine:
         gate. The next fee credit sweeps any excess then standing.
         """
         D._check_class(asset_class)
+        if asset_class in self._closed_classes:
+            raise PerpError(f"class {asset_class} is formally closed")
         if qbtc <= 0:
             raise PerpError("insurance seed must be positive")
+        if seeder is not None and (not isinstance(seeder, str)
+                                   or not seeder):
+            raise PerpError("seeder must be a non-empty name or None")
         self.insurance[asset_class] += qbtc
         self._in += qbtc
         # Recorded prospectively so a formal class closure can
