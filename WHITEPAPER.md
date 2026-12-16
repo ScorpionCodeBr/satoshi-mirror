@@ -712,6 +712,29 @@ emulation shows.
   and cash-settled options on the most liquid mASSETs. Both are
   fully collateralized at inception — no margin calls, no default
   cascade — the same principle as the Satoshi Forex DEX forwards.
+  Emulated 2026-12-16 (`prototype/derivatives.py`), which forced
+  one term into the open: a forward long's worst case is bounded
+  (units × forward price, the asset settling at zero) but a
+  short's — and a call writer's — is not, so no finite collateral
+  fully collateralizes an uncapped short or call. A DLC has the
+  same shape: its payout curve is defined over a bounded outcome
+  range. So every forward and call carries a settlement cap
+  agreed by both parties at inception and priced into the forward
+  price/premium; settlement uses min(oracle fix, cap). The long
+  posts units × forward price, the short units × (cap − forward
+  price), a put writer units × strike (zero is its floor, no cap
+  needed), a call writer units × (cap − strike); the option buyer
+  pays an agreed premium up front — no pricing model is invented —
+  and can never be margin-called. Forwards run 7/30/90 days;
+  options are European, cash-settled at expiry, no early exercise.
+  The locked qBTC pot is split in the exact USD payout fractions,
+  so settlement needs no BTC price and no BTC path can create a
+  shortfall for the insurance fund to cover; the honest converse
+  is that the USD value received floats with BTC over the
+  contract's life, as in any BTC-collateralized contract. Honest
+  limits: no DLC construction/CET signing, caller-supplied fix
+  (the §5 oracle set would produce it), no premium model, no
+  secondary market, no decided fee.
 
 ## 9. Fees and the cost proof
 

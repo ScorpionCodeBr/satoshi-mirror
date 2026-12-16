@@ -3735,6 +3735,29 @@
   attackable: forwards/options fully-collateralised emulation
   (section 8, Phase 4-5 design) or wiring perps into a long
   funding/liquidation run.
+- Forwards/options fully-collateralised emulation DONE
+  2026-12-16 (Mirror loop): `prototype/derivatives.py`
+  implements section 8 Phase 4-5 -- 7/30/90-day cash-settled
+  forwards (long posts units x forward price, short units x
+  (cap - forward price)) and European cash-settled options
+  (put writer units x strike, call writer units x
+  (cap - strike), buyer pays an agreed premium up front, no
+  pricing model invented). The settlement cap is a contract
+  term both parties agree, because an uncapped short/call has
+  no finite full collateral (the DLC payout-curve bound);
+  uncapped calls and capped puts are refused. The locked qBTC
+  pot splits in the exact USD payout fractions at expiry, so
+  settlement needs no BTC price and no BTC path creates an
+  insurance draw; the USD value received floats with BTC over
+  the contract's life, stated as the honest converse. Worst
+  cases exact (fix 0 / fix above cap wipe one side, never
+  more than the pot), no early or double settlement. Honest
+  limits: no DLC/CET construction, caller fix, no premium
+  model, no secondary market, no decided fee, launch gates
+  unchanged. 17 new Python tests (909 total). Next attackable:
+  wiring perps into a long funding/liquidation run, or the
+  Phase 2 success-criterion run extended with derivatives
+  books.
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

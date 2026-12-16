@@ -110,6 +110,18 @@ Funding every 8h, max 2x (Classes A/B) / 1x (Class C), margin =
 notional x (CR_target / leverage), liquidation at notional x
 (CR_liquidation / leverage). See WHITEPAPER.md §8.
 
+**d) Forwards and options (Phase 4-5).**
+Fully collateralised at inception, no margin calls. A forward
+long posts units x forward price and the short units x
+(cap - forward price), where the settlement cap is a contract
+term both parties agree (an uncapped short/call has no finite
+full collateral -- the DLC payout-curve bound). Put writer posts
+units x strike; call writer units x (cap - strike); buyer pays
+the agreed premium up front. The locked qBTC pot splits in the
+exact USD payout fractions at expiry, so no BTC path creates a
+shortfall. Emulated in `prototype/derivatives.py`; see
+WHITEPAPER.md §8.
+
 ## Data flow — buying mPETR4 (AMM path)
 
 ```
