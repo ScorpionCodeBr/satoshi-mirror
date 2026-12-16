@@ -3906,6 +3906,50 @@
   events, spot/perp sub-fund sharing across books remains
   an open design question not decided here, launch gates
   unchanged. 10 new Python tests (943 total).
+- Factor/correlation model on the shared price path DONE
+  2026-12-16 (Mirror loop): `prototype/price_path.py`
+  hourly returns now decompose into one common market
+  factor shared by BTC and every symbol (seeded uniform
+  +/-20 bps draw per hour, per-series beta in integer
+  hundredths: BTC 1.00, mSPY 0.60, mAAPL 0.75, mPETR4
+  0.85, mVALE3 0.80, mMSFT 0.70, mQQQ 0.90, mMXRF11 0.15)
+  plus per-series idiosyncratic noise (uniform +/-15 bps),
+  composed as round-half-away(beta x factor +
+  idiosyncratic) exact integer bps on integer cents,
+  replacing the recorded independent-walk limit.
+  Calibration keeps BTC hourly variance where the old
+  +/-25 bps walk put it (220 vs 216.7 bps^2); measured on
+  the default seed over 2,160 hours (scheduled hours
+  skipped), mSPY/mQQQ hourly-return correlation is about
+  0.46 against about 0.02 with the factor switched off,
+  BTC/mQQQ about 0.59, sign agreement about 0.65 against
+  0.50. Scheduled stress still replaces the affected
+  series' move exactly (same hours/magnitudes, proven
+  under +/-100 bps factor/idiosyncratic bounds), draws are
+  consumed schedule-independently, `factor_bps=0` recovers
+  independent walks and `idiosyncratic_bps=0` a pure
+  factor path, malformed factor parameters (float/bool/
+  out-of-range bounds or betas, missing/extra loadings,
+  partial factor record) are refused, and the path records
+  its factor parameters in `summary()`. Default composed
+  criterion run still passes on the factored path, counts
+  changed with the path: spot 15,117 swaps (3 refused, 3
+  halts, 7 liquidations, worst deviation 10.27 bps, no
+  draw), perps 1,883 funding settlements (2 clamped, 14
+  liquidations/reopenings, no draw, no haircut),
+  derivatives 161 opened / 154 settled / 7 open, 126
+  rolls, no cap bound; 21 liquidations in total, final
+  BTC US$ 85,620 in every book, all conservation exact.
+  Honest limits: seeded emulation, not market data;
+  single-factor simplification (one factor conflates the
+  crypto and equity markets, constant betas assumed and
+  ordered by cyclicality, not estimated, uniform draws
+  with no volatility clustering or crash correlation
+  regime, scheduled crashes land as exact replacements
+  rather than factor shocks propagating through betas);
+  spot/perp sub-fund sharing across books remains an open
+  design question not decided here, launch gates
+  unchanged. 6 new Python tests (949 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
