@@ -317,6 +317,30 @@ def oracle_disagreement_tripped(spread_bps):
     return spread_bps > ORACLE_DISAGREEMENT_BPS
 
 
+def settlement_fix_tripped(minutes_since_due, window_minutes):
+    """Section 5.3 third trigger: missing/delayed settlement fix.
+
+    ``minutes_since_due`` is how long ago the asset's settlement
+    fix was due to publish and has not (a missing fix's delay
+    grows until it publishes); ``window_minutes`` is that fix's
+    declared publication window. The window is per fix -- a B3
+    closing auction, a NYSE official close and the LBMA PM fix
+    publish on different schedules declared at listing -- so it
+    is an input, never a universal constant invented here.
+    Exactly at the window's end does not trip ("beyond its
+    publication window"); one minute beyond does. Corroboration
+    of a price move never overrides this trigger: a corroborated
+    TWAP is not the fix settlement is written against.
+    """
+    for name, value in (("minutes_since_due", minutes_since_due),
+                        ("window_minutes", window_minutes)):
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < 0:
+            raise ValueError(f"{name} must be a non-negative "
+                             "integer number of minutes")
+    return minutes_since_due > window_minutes
+
+
 def insurance_overflow_cents(subfund_cents, asset_supply_cents):
     """Amount above 7.5% of supply that sweeps to the treasury split."""
     if subfund_cents < 0 or asset_supply_cents < 0:

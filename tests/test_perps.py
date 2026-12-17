@@ -1165,3 +1165,52 @@ class PerpOracleDisagreementBreaker(unittest.TestCase):
                             BTC, self.REF, btc_spread_bps=bad)
         self.assertEqual(len(engine.positions), 1)
         engine.conservation_check()
+
+
+class PerpSettlementFixBreaker(unittest.TestCase):
+    """Section 5.3 third trigger on the perp book: a fix beyond
+    its publication window refuses the open before settle-on-open;
+    exactly at the window's end opens (hand-set literals)."""
+
+    REF = 50_000
+
+    def test_boundary_and_no_settle_on_refusal(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine, asset=self.REF)
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF, fix_delay_minutes=30,
+                    fix_window_minutes=30)
+        events = len(engine.events)
+        for side in ("long", "short"):
+            with self.assertRaises(PerpError):
+                engine.open("dave", "mSPY", "A", side, VALUE, 2,
+                            BTC, 55_000, fix_delay_minutes=31,
+                            fix_window_minutes=30)
+        # Refused opens settled nothing: pair margins untouched.
+        self.assertEqual(
+            engine.positions[long_pid].margin * BTC, 900_000)
+        self.assertEqual(
+            engine.positions[short_pid].margin * BTC, 900_000)
+        self.assertEqual(len(engine.events), events)
+        engine.conservation_check()
+
+    def test_corroboration_never_overrides_and_bad_fix(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF)
+        with self.assertRaises(PerpError):
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2, BTC,
+                        self.REF, corroborated=True,
+                        btc_corroborated=True, fix_delay_minutes=600,
+                        fix_window_minutes=30)
+        for kwargs in ({"fix_delay_minutes": 31},
+                       {"fix_window_minutes": 30},
+                       {"fix_delay_minutes": -1,
+                        "fix_window_minutes": 30},
+                       {"fix_delay_minutes": 31,
+                        "fix_window_minutes": "wide"}):
+            with self.assertRaises(PerpError):
+                engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                            BTC, self.REF, **kwargs)
+        self.assertEqual(len(engine.positions), 1)
+        engine.conservation_check()

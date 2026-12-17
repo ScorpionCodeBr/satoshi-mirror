@@ -998,3 +998,56 @@ class OracleDisagreementBreaker(unittest.TestCase):
         pid = next(iter(self.chain.positions))
         self.assertGreater(self.chain.redeem(pid, 100, BTC, SPY), 0)
         self.chain.conservation_check()
+
+
+class SettlementFixBreaker(unittest.TestCase):
+    """WHITEPAPER.md section 5.3, third trigger: a settlement fix
+    missing/delayed beyond its publication window halts minting;
+    exits never halt. Hand-set literals: a 30-minute window mints
+    at exactly 30 minutes past due, refuses at 31."""
+
+    def setUp(self):
+        self.chain = MirrorChain()
+        self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+
+    def test_window_end_mints_one_minute_beyond_refused(self):
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                        fix_delay_minutes=30, fix_window_minutes=30)
+        before = (len(self.chain.positions),
+                  len(self.chain.events))
+        for mint in (self.chain.mint, self.chain.mint_short):
+            with self.assertRaises(MirrorChainError):
+                mint("carol", "mSPY", "A", VALUE, BTC, SPY,
+                     fix_delay_minutes=31, fix_window_minutes=30)
+        self.assertEqual(before, (len(self.chain.positions),
+                                  len(self.chain.events)))
+        self.chain.conservation_check()
+
+    def test_corroboration_never_overrides_missing_fix(self):
+        # A corroborated TWAP is not the fix settlement is
+        # written against, however the move itself is attested.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                            corroborated=True, btc_corroborated=True,
+                            fix_delay_minutes=600,
+                            fix_window_minutes=30)
+        self.chain.conservation_check()
+
+    def test_half_reported_or_bad_fix_refused_exit_open(self):
+        for kwargs in ({"fix_delay_minutes": 31},
+                       {"fix_window_minutes": 30},
+                       {"fix_delay_minutes": -1,
+                        "fix_window_minutes": 30},
+                       {"fix_delay_minutes": 31,
+                        "fix_window_minutes": True},
+                       {"fix_delay_minutes": "late",
+                        "fix_window_minutes": 30},
+                       {"fix_delay_minutes": 31.5,
+                        "fix_window_minutes": 30}):
+            with self.assertRaises(MirrorChainError):
+                self.chain.mint("bob", "mSPY", "A", VALUE, BTC,
+                                SPY, **kwargs)
+        # Redemption takes no fix input and is never halted.
+        pid = next(iter(self.chain.positions))
+        self.assertGreater(self.chain.redeem(pid, 100, BTC, SPY), 0)
+        self.chain.conservation_check()

@@ -451,9 +451,22 @@ sources disagreeing by more than 1% leave no print to
 corroborate. In the perp book the refusal also precedes
 settle-on-open. The spread is a caller input in the emulation;
 the Phase 1 ledger already requires measured dispersion under
-the same 100 bps cap. The third trigger — a missing or delayed
-settlement fix — is not yet wired in the emulated books and
-remains the next named slice.
+the same 100 bps cap. The third trigger is wired in both books
+too: a mint or perp open reporting the asset's settlement fix
+still unpublished beyond its declared publication window is
+refused — exactly at the window's end passes, one minute
+beyond halts — and corroboration never overrides it, because
+a corroborated TWAP is not the fix settlement is written
+against. In the perp book the refusal also precedes
+settle-on-open. The window is per fix (a B3 closing auction, a
+NYSE official close and the LBMA PM fix publish on different
+schedules, declared at listing), never a universal constant;
+due time and window are caller inputs in the emulation, and
+the two must be reported together or not at all — a delay
+without its window judges nothing and is refused rather than
+silently accepted. With all three triggers wired, the next
+named slice is the halt-lifting rule (two consecutive clean
+rounds, ORACLE_SPEC §5) in the emulated books.
 
 ### 5.4 Corporate actions: price only — no income
 

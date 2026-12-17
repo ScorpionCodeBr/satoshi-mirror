@@ -238,6 +238,17 @@ policy but never widened past 1%. Publishing dispersion the
 consumer ignores would trust the price precisely when the
 oracle flags it untrustworthy.
 
+All three triggers are wired in the emulated spot and perp
+books (2026-12-17): the >10% uncorroborated move (asset and
+BTC/USD legs), disagreement over 1% on either leg, and a
+settlement fix still unpublished beyond its declared
+publication window (exactly at the window's end passes, one
+minute beyond halts; the window is per fix, declared at
+listing, and due time/window are caller inputs reported
+together or not at all). Corroboration overrides only the
+first trigger. Exits never halt. The halt-lifting rule below
+is not yet wired in the emulated books.
+
 **Redemption never halts for a circuit breaker alone:** a holder can
 always exit at the last good TWAP, minus the redeem fee. Halting mint
 while keeping redeem open protects holders without trapping them.

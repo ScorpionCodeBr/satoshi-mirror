@@ -179,6 +179,17 @@ Mechanics modelled:
   overrides it. Exits never halt. Honest limit: the spread is a
   caller input (``None`` = unreported).
 
+- Settlement-fix breaker (section 5.3, third trigger, mirroring
+  the spot book): an open reporting the asset's settlement fix
+  still unpublished beyond its declared publication window
+  (``fix_delay_minutes`` > ``fix_window_minutes``; exactly at
+  the window's end opens) is refused before settle-on-open
+  with state unchanged, and corroboration never overrides it.
+  The two inputs must be reported together or not at all.
+  Exits never halt. Honest limit: due time and window are
+  caller inputs (both ``None`` = unreported); the window is
+  per fix, declared at listing.
+
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
 caller-supplied mark/oracle/BTC prices with no attestation
@@ -876,7 +887,8 @@ class PerpEngine:
     def open(self, owner, symbol, asset_class, side, notional_cents,
              leverage, btc_usd_cents, asset_usd_cents, hour=0,
              corroborated=False, btc_corroborated=False,
-             oracle_spread_bps=None, btc_spread_bps=None):
+             oracle_spread_bps=None, btc_spread_bps=None,
+             fix_delay_minutes=None, fix_window_minutes=None):
         """Post decided margin and open a long/short perp.
 
         Margin is supplied from outside and booked as inflow.
@@ -926,6 +938,25 @@ class PerpEngine:
                     f"{label} disagreement {spread} bps exceeds "
                     f"1%; circuit breaker halts opening, exits "
                     f"open (WHITEPAPER.md section 5.3)")
+        if (fix_delay_minutes is None) \
+                != (fix_window_minutes is None):
+            raise PerpError(
+                "fix_delay_minutes and fix_window_minutes must "
+                "be reported together or not at all")
+        if fix_delay_minutes is not None:
+            try:
+                fix_tripped = D.settlement_fix_tripped(
+                    fix_delay_minutes, fix_window_minutes)
+            except ValueError as exc:
+                raise PerpError(str(exc)) from exc
+            if fix_tripped:
+                raise PerpError(
+                    f"{symbol} settlement fix is "
+                    f"{fix_delay_minutes} minutes past due, "
+                    f"beyond its {fix_window_minutes}-minute "
+                    "publication window; circuit breaker halts "
+                    "opening, exits open "
+                    "(WHITEPAPER.md section 5.3)")
         reference = self._breaker_ref_cents.get(symbol)
         if reference is not None and not corroborated:
             try:

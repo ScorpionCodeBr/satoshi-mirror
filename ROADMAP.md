@@ -4794,6 +4794,24 @@
   limits: spread is a caller input (`None` = unreported); the
   third section 5.3 trigger (missing/delayed settlement fix) is
   the next named slice. 5 new Python tests (1,064 total).
+- Settlement-fix breaker wired (2026-12-17): section 5.3's
+  third and last trigger bound neither book -- a mint/open
+  could proceed while the asset's settlement fix was missing
+  or delayed past its publication window. Now a spot mint or
+  perp open reporting the fix still unpublished beyond its
+  declared window (`fix_delay_minutes` > `fix_window_minutes`;
+  exactly at the window's end passes, one minute beyond
+  refuses) is refused with state unchanged (perp: before
+  settle-on-open), and corroboration never overrides it: a
+  corroborated TWAP is not the fix settlement is written
+  against. Judge in `prototype/decisions.py`
+  (`settlement_fix_tripped`); the two inputs must be reported
+  together or not at all; exits never halt. Honest limits:
+  due time and window are caller inputs (both `None` =
+  unreported), the window is per fix declared at listing --
+  no universal constant invented -- and the halt-lifting rule
+  (two consecutive clean rounds, ORACLE_SPEC section 5) is
+  the next named slice. 5 new Python tests (1,069 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
