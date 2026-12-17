@@ -60,8 +60,13 @@ rounded up, split 80% to (active) LPs / 20% to the insurance
 accumulator; the 1% depeg guard refuses trades that push
 the price further from the oracle while always allowing
 corrective arbitrage; the section 5.3 circuit breaker
-latches a halt on an uncorroborated >10% oracle move --
-trading and deposits stop, withdrawal never does -- and
+latches a halt on any of its three triggers -- an
+uncorroborated >10% oracle move, oracle disagreement
+over 1% (exactly 100 bps passes), or a settlement fix
+unpublished beyond its declared window (exactly at the
+window's end passes; corroboration overrides only the
+price move) -- trading and deposits stop, withdrawal
+never does -- and
 the halt lifts only after two consecutive clean oracle
 rounds reported through ``report_oracle_round`` (spread
 strictly under 100 bps with a second source
@@ -335,12 +340,20 @@ class RangePool(BreakerHaltMixin):
     # -- oracle / circuit breaker ------------------------------------
 
     def update_oracle(self, new_sqrt_price, corroborated=False,
-                      minute=None):
+                      minute=None, oracle_spread_bps=None,
+                      fix_delay_minutes=None,
+                      fix_window_minutes=None):
         """Accept an oracle update, or trip the circuit breaker.
 
-        A move over 10% without corroboration latches the
-        section 5.3 halt and keeps the last good oracle
-        (returns False); ``minute`` is the caller's logical
+        Any section 5.3 trigger latches the halt and keeps
+        the last good oracle (returns False): a move over
+        10% without corroboration, reported oracle
+        disagreement over 1% (exactly 100 bps passes), or a
+        settlement fix reported still unpublished beyond its
+        declared window (exactly at the window's end
+        passes; the two fix inputs together or not at all).
+        Corroboration overrides only the price move.
+        ``minute`` is the caller's logical
         minute for the vote-lift clock, or None when the
         caller supplied no clock (clean rounds can still lift
         the halt; a vote lift then fails closed). While
@@ -359,10 +372,15 @@ class RangePool(BreakerHaltMixin):
         ``active_liquidity()``, not hidden by a re-solve.
         """
         new_sqrt = _require_sqrt(new_sqrt_price, "new oracle sqrt price")
-        self._check_oracle_inputs(corroborated, minute)
         move_bps = abs(_deviation_bps(new_sqrt ** 2, self.oracle_price))
-        if move_bps > CIRCUIT_BREAKER_BPS and not corroborated:
-            return self._trip_breaker_halt(move_bps, minute)
+        trips = self._judge_oracle_update(
+            move_bps, corroborated, minute,
+            oracle_spread_bps=oracle_spread_bps,
+            fix_delay_minutes=fix_delay_minutes,
+            fix_window_minutes=fix_window_minutes)
+        if trips:
+            trigger, reason = trips[0]
+            return self._trip_breaker_halt(trigger, reason, minute)
         self._oracle_sqrt = new_sqrt
         return True
 

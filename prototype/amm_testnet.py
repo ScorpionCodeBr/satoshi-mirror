@@ -10,8 +10,11 @@ one surface, with the cross-pool behaviour a single pool
 cannot express:
 
 - **Halt isolation.** The section 5.3 circuit breaker is
-  per-asset: an uncorroborated >10% oracle move in mPETR4
-  halts that pool's trading and deposits, never the other
+  per-asset: any of its three triggers in mPETR4 (an
+  uncorroborated >10% oracle move, oracle disagreement
+  over 1%, or a settlement fix unpublished beyond its
+  declared window) halts that pool's trading and
+  deposits, never the other
   pools', and never LP withdrawal anywhere. One bad feed must
   not freeze the whole venue. The halt latches: an accepted
   oracle update never lifts it -- only two consecutive clean
@@ -257,16 +260,22 @@ class AmmTestnet:
                                       min_out=min_out)
 
     def update_oracle(self, symbol, new_price, corroborated=False,
-                      minute=None):
+                      minute=None, oracle_spread_bps=None,
+                      fix_delay_minutes=None,
+                      fix_window_minutes=None):
         """Per-asset breaker: only this pool can halt.
 
-        An accepted update never lifts a latched halt; use
-        ``report_oracle_round`` (two consecutive clean rounds)
-        or ``lift_breaker_halt`` (7-of-11 after more than
-        1 hour) for that pool alone.
+        All three section 5.3 triggers pass through for
+        this pool alone. An accepted update never lifts a
+        latched halt; use ``report_oracle_round`` (two
+        consecutive clean rounds) or ``lift_breaker_halt``
+        (7-of-11 after more than 1 hour) for that pool alone.
         """
         return self.pool(symbol).update_oracle(
-            new_price, corroborated=corroborated, minute=minute)
+            new_price, corroborated=corroborated, minute=minute,
+            oracle_spread_bps=oracle_spread_bps,
+            fix_delay_minutes=fix_delay_minutes,
+            fix_window_minutes=fix_window_minutes)
 
     def report_oracle_round(self, symbol, spread_bps, corroborated):
         """One oracle round against one pool's latched halt."""

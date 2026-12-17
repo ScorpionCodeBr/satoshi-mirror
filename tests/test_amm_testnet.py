@@ -107,6 +107,36 @@ class TestHaltIsolation(unittest.TestCase):
             net.status()["pools"]["mPETR4"]["breaker_halt"])
 
 
+    def test_disagreement_and_fix_halt_one_pool_only(self):
+        net = make_testnet()
+        # Exactly 100 bps passes; 101 latches mPETR4 alone.
+        self.assertTrue(net.update_oracle(
+            "mPETR4", Fraction(1, 2), oracle_spread_bps=100))
+        self.assertFalse(net.update_oracle(
+            "mPETR4", Fraction(1, 2), corroborated=True,
+            minute=100, oracle_spread_bps=101))
+        self.assertEqual(net.status()["halted"], ["mPETR4"])
+        self.assertEqual(
+            net.status()["pools"]["mPETR4"]["breaker_halt"],
+            {"trigger": "oracle_disagreement",
+             "since_minute": 100, "clean_rounds": 0})
+        net.swap("mSPY", "q_to_m", 1_000)  # others keep trading
+        net.report_oracle_round("mPETR4", 50, True)
+        net.report_oracle_round("mPETR4", 50, True)
+        self.assertEqual(net.status()["halted"], [])
+        # A fix beyond its window halts mAAPL alone.
+        self.assertTrue(net.update_oracle(
+            "mAAPL", Fraction(1), fix_delay_minutes=30,
+            fix_window_minutes=30))
+        self.assertFalse(net.update_oracle(
+            "mAAPL", Fraction(1), minute=200,
+            fix_delay_minutes=31, fix_window_minutes=30))
+        self.assertEqual(net.status()["halted"], ["mAAPL"])
+        self.assertEqual(
+            net.pool("mAAPL").breaker_halt()["trigger"],
+            "settlement_fix")
+
+
 class TestCrossRouting(unittest.TestCase):
     def test_quote_cross_matches_execution_and_touches_nothing(self):
         net = make_testnet()

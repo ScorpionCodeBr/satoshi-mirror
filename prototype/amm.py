@@ -48,8 +48,18 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
   always allowed, however far out the pool starts -- the
   guard must never trap the peg it protects.
 - Circuit breaker (WHITEPAPER.md section 5.3, ORACLE_SPEC.md
-  section 5): an oracle move over 10% without corroboration
-  latches a halt -- trading and deposits stop, the last good
+  section 5): all three triggers latch a halt -- an oracle
+  move over 10% without corroboration, oracle disagreement
+  over 1% (``oracle_spread_bps`` > 100; exactly 100 passes),
+  or a settlement fix still unpublished beyond its declared
+  publication window (``fix_delay_minutes`` >
+  ``fix_window_minutes``; exactly at the window's end
+  passes, and the two fix inputs are reported together or
+  not at all). Corroboration overrides only the price-move
+  trigger: sources disagreeing by more than 1% leave no
+  print to corroborate, and a corroborated TWAP is not the
+  fix settlement is written against. A tripping update is
+  not taken -- trading and deposits stop, the last good
   oracle is kept, LP withdrawal is never halted (the exit
   asymmetry: holders can always leave). The halt lifts only
   after two consecutive clean oracle rounds reported through
@@ -66,9 +76,13 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
   the oracle price and recentres -- but it never lifts the
   halt and never counts as a clean round; only the two
   lift paths above reopen trading. Judges live in
-  ``decisions.py`` (``breaker_halt_trip`` /
+  ``decisions.py`` (``oracle_disagreement_tripped`` /
+  ``settlement_fix_tripped`` / ``breaker_halt_trip`` /
   ``breaker_halt_round`` / ``breaker_halt_vote_lift``),
-  shared with the spot and perp books.
+  shared with the spot and perp books. Spread and fix
+  inputs are caller inputs (``None`` = unreported), as in
+  the books; malformed or half-reported inputs refuse
+  without latching or mutating anything.
 - Router (ARCHITECTURE.md): ``quote_router`` compares the
   AMM quote against the mint/redeem backstop (0.10% fee at
   the oracle price) and names the better path with both
@@ -173,9 +187,21 @@ class BreakerHaltMixin:
             return None
         return dict(self._breaker_halt)
 
-    def _check_oracle_inputs(self, corroborated, minute):
-        # Refuse malformed inputs before any state changes,
-        # whether or not this update ends up tripping.
+    def _judge_oracle_update(self, move_bps, corroborated, minute,
+                             oracle_spread_bps=None,
+                             fix_delay_minutes=None,
+                             fix_window_minutes=None):
+        """Tripped section 5.3 triggers for one oracle update.
+
+        Returns a list of ``(trigger, reason)`` in the books'
+        order (price move, disagreement, settlement fix); the
+        caller latches the first. Every input is validated
+        before any trigger is judged: a malformed or
+        half-reported input raises ``AmmError`` and must
+        never latch a halt or mutate state, even when another
+        input would have tripped. Corroboration overrides
+        only the price-move trigger.
+        """
         if not isinstance(corroborated, bool):
             raise AmmError("corroborated must be a bool")
         if minute is not None and (
@@ -184,8 +210,46 @@ class BreakerHaltMixin:
             raise AmmError(
                 "minute must be None or a non-negative integer "
                 "number of minutes")
+        disagreement = False
+        if oracle_spread_bps is not None:
+            try:
+                disagreement = D.oracle_disagreement_tripped(
+                    oracle_spread_bps)
+            except ValueError as exc:
+                raise AmmError(str(exc)) from exc
+        if (fix_delay_minutes is None) != (fix_window_minutes is None):
+            raise AmmError(
+                "fix_delay_minutes and fix_window_minutes must "
+                "be reported together or not at all")
+        fix_tripped = False
+        if fix_delay_minutes is not None:
+            try:
+                fix_tripped = D.settlement_fix_tripped(
+                    fix_delay_minutes, fix_window_minutes)
+            except ValueError as exc:
+                raise AmmError(str(exc)) from exc
+        trips = []
+        if move_bps > CIRCUIT_BREAKER_BPS and not corroborated:
+            trips.append((
+                "price_move",
+                f"oracle move of {float(move_bps):.0f} bps without "
+                "corroboration (WHITEPAPER.md section 5.3)"))
+        if disagreement:
+            trips.append((
+                "oracle_disagreement",
+                f"oracle disagreement {oracle_spread_bps} bps "
+                "exceeds 1%; circuit breaker halts trading, "
+                "exits open (WHITEPAPER.md section 5.3)"))
+        if fix_tripped:
+            trips.append((
+                "settlement_fix",
+                f"settlement fix is {fix_delay_minutes} minutes "
+                f"past due, beyond its {fix_window_minutes}-minute "
+                "publication window; circuit breaker halts "
+                "trading, exits open (WHITEPAPER.md section 5.3)"))
+        return trips
 
-    def _trip_breaker_halt(self, move_bps, minute):
+    def _trip_breaker_halt(self, trigger, reason, minute):
         """Latch (or re-trip) the halt; the price is not taken.
 
         A re-trip resets the clean-round count but keeps the
@@ -194,16 +258,14 @@ class BreakerHaltMixin:
         """
         try:
             record, _result = D.breaker_halt_trip(
-                self._breaker_halt, "price_move", minute)
+                self._breaker_halt, trigger, minute)
         except ValueError as exc:
             raise AmmError(str(exc)) from exc
         if self._breaker_halt is None:
             self.halt_reason = (
-                f"oracle move of {float(move_bps):.0f} bps without "
-                "corroboration (WHITEPAPER.md section 5.3); halt "
-                "latched until two consecutive clean oracle "
-                "rounds or a 7-of-11 vote after 1 hour "
-                "(ORACLE_SPEC.md section 5)")
+                reason + "; halt latched until two consecutive "
+                "clean oracle rounds or a 7-of-11 vote after "
+                "1 hour (ORACLE_SPEC.md section 5)")
         self._breaker_halt = record
         self.halted = True
         return False
@@ -384,12 +446,20 @@ class AmmPool(BreakerHaltMixin):
     # -- oracle / circuit breaker ------------------------------------
 
     def update_oracle(self, new_price, corroborated=False,
-                      minute=None):
+                      minute=None, oracle_spread_bps=None,
+                      fix_delay_minutes=None,
+                      fix_window_minutes=None):
         """Accept a TWAP update, or trip the circuit breaker.
 
-        A move over 10% without corroboration latches the
-        section 5.3 halt and keeps the last good oracle
-        (returns False); ``minute`` is the caller's logical
+        Any section 5.3 trigger latches the halt and keeps
+        the last good oracle (returns False): a move over
+        10% without corroboration, reported oracle
+        disagreement over 1% (exactly 100 bps passes), or a
+        settlement fix reported still unpublished beyond its
+        declared window (exactly at the window's end
+        passes; the two fix inputs together or not at all).
+        Corroboration overrides only the price move.
+        ``minute`` is the caller's logical
         minute for the vote-lift clock, or None when the
         caller supplied no clock (the halt still latches and
         clean rounds can lift it, but a vote lift then fails
@@ -409,10 +479,15 @@ class AmmPool(BreakerHaltMixin):
         (7-of-11 after more than 1 hour).
         """
         new_price = _require_price(new_price, "new oracle price")
-        self._check_oracle_inputs(corroborated, minute)
         move_bps = abs(_deviation_bps(new_price, self.oracle_price))
-        if move_bps > CIRCUIT_BREAKER_BPS and not corroborated:
-            return self._trip_breaker_halt(move_bps, minute)
+        trips = self._judge_oracle_update(
+            move_bps, corroborated, minute,
+            oracle_spread_bps=oracle_spread_bps,
+            fix_delay_minutes=fix_delay_minutes,
+            fix_window_minutes=fix_window_minutes)
+        if trips:
+            trigger, reason = trips[0]
+            return self._trip_breaker_halt(trigger, reason, minute)
         self.oracle_price = new_price
         if self.total_shares:
             try:

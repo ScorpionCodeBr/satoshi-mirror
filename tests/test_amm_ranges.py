@@ -349,6 +349,73 @@ class TestBreakerHaltLifting(unittest.TestCase):
 
 
 
+class TestBreakerTriggersInRangePool(unittest.TestCase):
+    """Section 5.3 triggers two and three reach the range pool.
+
+    Hand literals: oracle sqrt 2 (price 4); sqrt 21/10 is
+    price 441/100, +10.25% -- so corroborate it where the
+    move itself must not trip. Disagreement trips strictly
+    above 100 bps; a fix trips strictly beyond its window.
+    """
+
+    def test_disagreement_100_passes_101_latches(self):
+        pool = make_pool()
+        pool.add_position("wide", *WIDE, LIQ)
+        accepted = pool.update_oracle(Fraction(21, 10),
+                                      corroborated=True,
+                                      oracle_spread_bps=100)
+        self.assertTrue(accepted)
+        self.assertEqual(pool.oracle_price, Fraction(441, 100))
+        self.assertFalse(pool.halted)
+        accepted = pool.update_oracle(Fraction(11, 5),
+                                      corroborated=True, minute=100,
+                                      oracle_spread_bps=101)
+        self.assertFalse(accepted)
+        self.assertEqual(pool.oracle_price, Fraction(441, 100))
+        self.assertEqual(pool.breaker_halt(),
+                         {"trigger": "oracle_disagreement",
+                          "since_minute": 100, "clean_rounds": 0})
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 10_000)
+        pid = next(iter(pool.positions))
+        out = pool.remove_position("wide", pid)
+        self.assertGreater(out[0] + out[1], 0)  # exit open
+
+    def test_settlement_fix_at_window_passes_beyond_latches(self):
+        pool = make_pool()
+        pool.add_position("wide", *WIDE, LIQ)
+        accepted = pool.update_oracle(Fraction(2),
+                                      fix_delay_minutes=30,
+                                      fix_window_minutes=30)
+        self.assertTrue(accepted)
+        self.assertFalse(pool.halted)
+        accepted = pool.update_oracle(Fraction(2),
+                                      corroborated=True, minute=100,
+                                      fix_delay_minutes=31,
+                                      fix_window_minutes=30)
+        self.assertFalse(accepted)
+        self.assertEqual(pool.breaker_halt(),
+                         {"trigger": "settlement_fix",
+                          "since_minute": 100, "clean_rounds": 0})
+        pool.report_oracle_round(50, True)
+        lifted = pool.report_oracle_round(50, True)
+        self.assertTrue(lifted["lifted"])
+        self.assertFalse(pool.halted)
+
+    def test_malformed_trigger_inputs_refuse_without_latching(self):
+        pool = make_pool()
+        pool.add_position("wide", *WIDE, LIQ)
+        for kwargs in ({"oracle_spread_bps": -1},
+                       {"oracle_spread_bps": True},
+                       {"fix_delay_minutes": 31},
+                       {"fix_window_minutes": 30}):
+            with self.assertRaises(AmmError):
+                pool.update_oracle(Fraction(23, 10), minute=100,
+                                   **kwargs)
+            self.assertFalse(pool.halted)
+            self.assertEqual(pool.oracle_price, 4)
+
+
 class TestFeeTiersAndTickGrid(unittest.TestCase):
     def test_default_tier_is_documented_5bps(self):
         pool = make_pool()

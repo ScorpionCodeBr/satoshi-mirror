@@ -364,6 +364,126 @@ class TestBreakerHaltLifting(unittest.TestCase):
 
 
 
+class TestBreakerTriggersInPool(unittest.TestCase):
+    """Section 5.3 triggers two and three reach the pool.
+
+    Hand literals: price 2; 21/10 is +5% (inside the move
+    breaker); disagreement trips strictly above 100 bps;
+    a fix trips strictly beyond its window (30 passes,
+    31 trips against a 30-minute window). Corroboration
+    overrides neither trigger.
+    """
+
+    def test_disagreement_100_passes_101_latches(self):
+        pool = make_pool()
+        accepted = pool.update_oracle(Fraction(21, 10),
+                                      oracle_spread_bps=100)
+        self.assertTrue(accepted)
+        self.assertEqual(pool.oracle_price, Fraction(21, 10))
+        self.assertFalse(pool.halted)
+        accepted = pool.update_oracle(Fraction(11, 5),
+                                      corroborated=True, minute=100,
+                                      oracle_spread_bps=101)
+        self.assertFalse(accepted)
+        # The tripping print is not taken.
+        self.assertEqual(pool.oracle_price, Fraction(21, 10))
+        self.assertEqual(pool.breaker_halt(),
+                         {"trigger": "oracle_disagreement",
+                          "since_minute": 100, "clean_rounds": 0})
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 10_000)
+        with self.assertRaises(AmmError):
+            pool.add_liquidity("lp2", 1_000, 2_100)
+        out = pool.remove_liquidity("lp1", pool.shares["lp1"] // 2)
+        self.assertGreater(out[0], 0)  # exit never halts
+        pool.report_oracle_round(50, True)
+        lifted = pool.report_oracle_round(50, True)
+        self.assertTrue(lifted["lifted"])
+        self.assertFalse(pool.halted)
+
+    def test_settlement_fix_at_window_passes_beyond_latches(self):
+        pool = make_pool()
+        accepted = pool.update_oracle(Fraction(21, 10),
+                                      fix_delay_minutes=30,
+                                      fix_window_minutes=30)
+        self.assertTrue(accepted)
+        self.assertFalse(pool.halted)
+        accepted = pool.update_oracle(Fraction(11, 5),
+                                      corroborated=True, minute=100,
+                                      fix_delay_minutes=31,
+                                      fix_window_minutes=30)
+        self.assertFalse(accepted)
+        self.assertEqual(pool.oracle_price, Fraction(21, 10))
+        self.assertEqual(pool.breaker_halt(),
+                         {"trigger": "settlement_fix",
+                          "since_minute": 100, "clean_rounds": 0})
+        vote = pool.lift_breaker_halt(7, 161)
+        self.assertTrue(vote["lifted"])
+        self.assertFalse(pool.halted)
+
+    def test_trigger_order_price_then_disagreement_then_fix(self):
+        pool = make_pool()
+        # 23/10 is +15% uncorroborated, spread 101, fix 31/30:
+        # the first trigger in the books' order is recorded.
+        pool.update_oracle(Fraction(23, 10), minute=100,
+                           oracle_spread_bps=101,
+                           fix_delay_minutes=31,
+                           fix_window_minutes=30)
+        self.assertEqual(pool.breaker_halt()["trigger"],
+                         "price_move")
+        pool2 = make_pool()
+        pool2.update_oracle(Fraction(21, 10), corroborated=True,
+                            minute=100, oracle_spread_bps=101,
+                            fix_delay_minutes=31,
+                            fix_window_minutes=30)
+        self.assertEqual(pool2.breaker_halt()["trigger"],
+                         "oracle_disagreement")
+
+    def test_retrip_by_disagreement_resets_count_keeps_start(self):
+        pool = make_pool()
+        pool.update_oracle(Fraction(23, 10), minute=100)
+        pool.report_oracle_round(50, True)  # one clean banked
+        accepted = pool.update_oracle(Fraction(2), minute=150,
+                                      oracle_spread_bps=101)
+        self.assertFalse(accepted)
+        self.assertEqual(pool.breaker_halt(),
+                         {"trigger": "price_move",
+                          "since_minute": 100, "clean_rounds": 0})
+        vote = pool.lift_breaker_halt(7, 161)
+        self.assertTrue(vote["lifted"])
+
+    def test_malformed_trigger_inputs_refuse_without_latching(self):
+        pool = make_pool()
+        for kwargs in ({"oracle_spread_bps": -1},
+                       {"oracle_spread_bps": True},
+                       {"oracle_spread_bps": "101"},
+                       {"oracle_spread_bps": 101.0},
+                       {"fix_delay_minutes": 31},
+                       {"fix_window_minutes": 30},
+                       {"fix_delay_minutes": -1,
+                        "fix_window_minutes": 30},
+                       {"fix_delay_minutes": 31,
+                        "fix_window_minutes": True}):
+            with self.assertRaises(AmmError):
+                # A tripping price move rides along: the
+                # malformed input still refuses, nothing latches.
+                pool.update_oracle(Fraction(23, 10), minute=100,
+                                   **kwargs)
+            self.assertFalse(pool.halted)
+            self.assertIsNone(pool.breaker_halt())
+            self.assertEqual(pool.oracle_price, PRICE)
+
+    def test_malformed_input_preserves_banked_clean_round(self):
+        pool = make_pool()
+        pool.update_oracle(Fraction(23, 10), minute=100)
+        pool.report_oracle_round(50, True)
+        before = pool.breaker_halt()
+        with self.assertRaises(AmmError):
+            pool.update_oracle(Fraction(2),
+                               oracle_spread_bps="wide")
+        self.assertEqual(pool.breaker_halt(), before)
+
+
 class TestRouter(unittest.TestCase):
     def test_backstop_math(self):
         # Mint: 100,000 q at price 2, 0.10% fee -> 49,950 m.

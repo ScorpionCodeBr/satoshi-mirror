@@ -188,6 +188,49 @@ class TestExecution(unittest.TestCase):
         self.assertTrue(all(r["lifted"] for r in second.values()))
         self.assertTrue(all(not p.halted for p in pools))
 
+    def test_trigger_inputs_broadcast_to_every_tier(self):
+        pools = [make_pool(5), make_pool(30)]
+        router = TierRouter(pools)
+        # Exactly 100 bps passes on every tier.
+        accepted = router.update_oracle(Fraction(2),
+                                        oracle_spread_bps=100)
+        self.assertEqual(accepted, {5: True, 30: True})
+        self.assertTrue(all(not p.halted for p in pools))
+        # 101 bps latches every tier, corroboration or not,
+        # and the tripping print is taken by none.
+        accepted = router.update_oracle(Fraction(21, 10),
+                                        corroborated=True,
+                                        minute=100,
+                                        oracle_spread_bps=101)
+        self.assertEqual(accepted, {5: False, 30: False})
+        self.assertTrue(all(p.halted for p in pools))
+        self.assertEqual({p.oracle_price for p in pools}, {4})
+        self.assertEqual(
+            {p.breaker_halt()["trigger"] for p in pools},
+            {"oracle_disagreement"})
+        router.report_oracle_round(50, True)
+        router.report_oracle_round(50, True)
+        self.assertTrue(all(not p.halted for p in pools))
+        # A settlement fix beyond its window broadcasts too.
+        accepted = router.update_oracle(Fraction(2), minute=200,
+                                        fix_delay_minutes=31,
+                                        fix_window_minutes=30)
+        self.assertEqual(accepted, {5: False, 30: False})
+        self.assertEqual(
+            {p.breaker_halt()["trigger"] for p in pools},
+            {"settlement_fix"})
+
+    def test_malformed_trigger_broadcast_mutates_no_tier(self):
+        pools = [make_pool(5), make_pool(30)]
+        router = TierRouter(pools)
+        before = [state(p) for p in pools]
+        for kwargs in ({"oracle_spread_bps": -1},
+                       {"fix_delay_minutes": 31}):
+            with self.assertRaises(AmmError):
+                router.update_oracle(Fraction(5, 2), minute=100,
+                                     **kwargs)
+            self.assertEqual([state(p) for p in pools], before)
+
 
 if __name__ == "__main__":
     unittest.main()

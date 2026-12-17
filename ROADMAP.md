@@ -4877,6 +4877,35 @@
   only the price-move trigger reaches the pools (the
   disagreement and settlement-fix triggers bind the spot
   and perp books). 16 new Python tests (1,099 total).
+- AMM disagreement + settlement-fix triggers wired
+  (2026-12-17): the honest limit above. Both pools now
+  take the books' trigger inputs on `update_oracle`
+  (`oracle_spread_bps`, `fix_delay_minutes` /
+  `fix_window_minutes`, shared judge path in
+  `BreakerHaltMixin` reusing `decisions.py`): disagreement
+  over 1% (exactly 100 bps passes) or a settlement fix
+  still unpublished beyond its declared window (exactly
+  at the window's end passes; the two fix inputs together
+  or not at all) latches the pool's section 5.3 halt
+  exactly as the uncorroborated >10% move does -- trading
+  and deposits stop, LP withdrawal never does, the
+  tripping print is not taken, corroboration overrides
+  neither trigger. Trigger order matches the books
+  (price move, disagreement, settlement fix; the first is
+  recorded); a re-trip by any trigger resets the
+  clean-round count and keeps the original trigger/start
+  minute; malformed or half-reported inputs refuse as
+  `AmmError` without latching or mutating, even beside a
+  tripping price move. The tier router broadcasts the
+  trigger inputs to every tier (malformed broadcast
+  mutates no tier); the emulated testnet deployment
+  passes them per symbol, so one asset's disagreement or
+  missing fix halts that pool alone. Honest limits:
+  spread, fix due time/window, rounds, votes and the
+  clock are caller inputs (`None` = unreported), each
+  pool/tier latches separately, and the system-wide BTC
+  halt (ORACLE_SPEC section 7) is still not wired -- the
+  next named slice. 12 new Python tests (1,111 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

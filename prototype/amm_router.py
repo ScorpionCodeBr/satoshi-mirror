@@ -125,17 +125,27 @@ class TierRouter:
                 f"no {fee_tier_bps} bps pool for {self.symbol}") from None
 
     def update_oracle(self, new_sqrt_price, corroborated=False,
-                      minute=None):
+                      minute=None, oracle_spread_bps=None,
+                      fix_delay_minutes=None,
+                      fix_window_minutes=None):
         """Broadcast an oracle update; returns {tier: accepted}.
 
-        An accepted update never lifts a latched section 5.3
-        halt -- see ``report_oracle_round`` /
-        ``lift_breaker_halt``.
+        All three section 5.3 triggers broadcast with the
+        update (disagreement and settlement-fix inputs
+        included), so every tier latches on the same report.
+        Malformed or half-reported inputs raise ``AmmError``
+        before any tier mutates (the first pool refuses the
+        same inputs every tier would). An accepted update
+        never lifts a latched halt -- see
+        ``report_oracle_round`` / ``lift_breaker_halt``.
         """
         return {
             tier: self._pools[tier].update_oracle(
                 new_sqrt_price, corroborated=corroborated,
-                minute=minute)
+                minute=minute,
+                oracle_spread_bps=oracle_spread_bps,
+                fix_delay_minutes=fix_delay_minutes,
+                fix_window_minutes=fix_window_minutes)
             for tier in self.tiers
         }
 

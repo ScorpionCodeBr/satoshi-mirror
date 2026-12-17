@@ -239,7 +239,7 @@ consumer ignores would trust the price precisely when the
 oracle flags it untrustworthy.
 
 All three triggers are wired in the emulated spot and perp
-books (2026-12-17): the >10% uncorroborated move (asset and
+books and both AMM pools (2026-12-17): the >10% uncorroborated move (asset and
 BTC/USD legs), disagreement over 1% on either leg, and a
 settlement fix still unpublished beyond its declared
 publication window (exactly at the window's end passes, one
@@ -279,20 +279,32 @@ in the emulation, and each book latches separately.
 
 The same halt-lifting rule binds both AMM pools
 (`prototype/amm.py`, `prototype/amm_ranges.py`, wired
-2026-12-17): an uncorroborated >10% oracle move latches the
-pool's halt (trading and deposits stop; LP withdrawal never
-does), keeping the last good oracle. A later accepted update
+2026-12-17), and all three triggers reach them: an oracle
+update reporting disagreement over 1% (exactly 100 bps
+passes) or a settlement fix still unpublished beyond its
+declared window (exactly at the window's end passes; the
+two fix inputs together or not at all) latches the pool's
+halt exactly as an uncorroborated >10% oracle move does
+(trading and deposits stop; LP withdrawal never does),
+keeping the last good oracle -- the tripping print is not
+taken, and corroboration overrides neither trigger.
+Spread and fix inputs are caller inputs (`None` =
+unreported); malformed or half-reported inputs refuse
+without latching or mutating state, even beside a
+tripping price move. A later accepted update
 -- corroborated, or within 10% -- moves the oracle price
 (and recentres the auto-centred pool) but never lifts the
 halt and never counts as a clean round: the breaker halts
 trading, not oracle ingestion, and a print cannot lift its
 own halt. Trading reopens only through the two lift paths
 above (`report_oracle_round` / `lift_breaker_halt` on the
-pool; the tier router broadcasts them, the emulated testnet
-deployment passes them per symbol). A fresh tripping move
-while halted resets the clean-round count but keeps the
-original start minute, so re-trips cannot postpone the
-vote.
+pool; the tier router broadcasts the trigger, round and
+vote inputs to every tier, the emulated testnet deployment
+passes them per symbol, so one asset's disagreement or
+missing fix halts that pool alone). A fresh tripping
+update while halted -- any trigger -- resets the
+clean-round count but keeps the original trigger and
+start minute, so re-trips cannot postpone the vote.
 
 ## 6. Corporate-action oracle
 

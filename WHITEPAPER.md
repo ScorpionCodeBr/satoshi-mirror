@@ -419,8 +419,8 @@ exit at the last good TWAP, minus the redeem fee. Halting mint while
 keeping redeem open is the asymmetry that protects holders without
 trapping them.
 
-Emulated so far: both AMM pools latch a trading halt on an
-uncorroborated >10% oracle move (`prototype/amm.py`,
+Emulated so far: both AMM pools latch a trading halt on
+any of the three triggers (`prototype/amm.py`,
 `prototype/amm_ranges.py`; halt-lifting below), spot mint (long and short)
 refuses a print more than 10% from the symbol's last accepted mint
 print unless corroborated (`prototype/mirror_chain.py`, judge in
@@ -482,10 +482,19 @@ minutes is not enough; a halt latched without a clock input
 fails closed for the vote). Exits and tier-mates never halt;
 a BTC-leg trip latches the attempted symbol, not yet the
 whole system. The same halt-lifting rule now binds both
-AMM pools (`prototype/amm.py`, `prototype/amm_ranges.py`):
-an uncorroborated >10% oracle move latches the pool's halt
-(trading and deposits stop, LP withdrawal never does), and
-a later accepted update -- corroborated or within 10% --
+AMM pools (`prototype/amm.py`, `prototype/amm_ranges.py`),
+and all three triggers reach them: an oracle update
+reporting disagreement over 1% (exactly 100 bps passes)
+or a settlement fix still unpublished beyond its declared
+window (exactly at the window's end passes; the two fix
+inputs together or not at all) latches the pool's halt
+exactly as an uncorroborated >10% move does -- trading
+and deposits stop, LP withdrawal never does, the tripping
+print is not taken, and corroboration overrides neither
+trigger, for the same reasons as in the books. Spread and
+fix inputs are caller inputs (`None` = unreported);
+malformed or half-reported inputs refuse without
+latching. A later accepted update -- corroborated or within 10% --
 moves the oracle price (and recentres the auto-centred
 pool) but never lifts the halt and never counts as a clean
 round, because section 5.3 halts trading, not oracle
@@ -494,8 +503,10 @@ clean rounds reported to the pool (`report_oracle_round`)
 or a 7-of-11 vote (`lift_breaker_halt`) once the halt has
 lasted strictly more than 60 minutes; a halt latched
 without a clock input fails closed for the vote. The tier
-router and the emulated testnet deployment broadcast /
-pass through the same round and vote inputs per pool.
+router broadcasts the trigger, round and vote inputs to
+every tier; the emulated testnet deployment passes them
+through per pool, so one asset's disagreement or missing
+fix halts that pool alone.
 
 ### 5.4 Corporate actions: price only — no income
 
