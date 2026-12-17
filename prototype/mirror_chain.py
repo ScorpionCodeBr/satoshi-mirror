@@ -139,8 +139,8 @@ the events themselves, under the decided parameters
   accepted mint, never on redeem/liquidation; exits are never
   breaker-blocked; a refused mint mutates nothing; the first
   mint has no reference. Honest limits: window/corroboration
-  are caller inputs; the perp book's BTC leg is the next named
-  slice.
+  are caller inputs; the perp book carries the same BTC-leg
+  breaker on its margin leg.
 - Per-class supply caps with the seeding gate (DECISIONS.md
   section 5): a mint (long or short) that would take the class's
   open debt at current prices above its cap is refused with state

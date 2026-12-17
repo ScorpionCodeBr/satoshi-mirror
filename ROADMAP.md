@@ -4759,6 +4759,29 @@
   Honest limits: window/corroboration are caller inputs, the
   first mint has no reference, and the perp book's BTC leg is
   the next named slice. 6 new Python tests (1,053 total).
+- Perp BTC/USD circuit breaker wired (2026-12-17): the spot
+  book's BTC-leg breaker now binds the perp book too -- an open
+  (long or short) whose BTC/USD print moved strictly more than
+  10% from the last accepted open's BTC print (one global
+  reference, not per symbol) is refused with state unchanged
+  unless the caller corroborates the BTC leg itself
+  (`btc_corroborated=True`); an inflated BTC print would
+  otherwise shrink the qBTC margin and fee posted for the same
+  USD margin requirement and open undermargined. Asset
+  corroboration never corroborates the BTC leg and vice versa.
+  Exactly +/-10% opens, one cent beyond trips (reference
+  US$ 47,500.00: 5,225,000 opens, 5,225,001 refused, 4,275,000
+  opens, 4,274,999 refused). The check runs before
+  settle-on-open, so a refused open cannot convert the existing
+  book's variation margin at the suspect BTC print; the
+  reference moves only on an accepted open, never on
+  close/liquidation/funding/settlement; exits are never
+  breaker-blocked; non-bool corroboration inputs are refused.
+  The long perp run's driver opens at verified hourly marks
+  and now corroborates both legs explicitly. Honest limits:
+  window/corroboration are caller inputs, the first open has
+  no reference, funding's mark premium keeps its own proposed
+  clamp. 6 new Python tests (1,059 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

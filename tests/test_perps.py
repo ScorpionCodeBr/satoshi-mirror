@@ -1003,3 +1003,121 @@ class PerpCircuitBreaker(unittest.TestCase):
         self.assertEqual(len(engine.positions), 1)
         self.assertEqual(len(engine.events), events)
         engine.conservation_check()
+
+
+class PerpBtcCircuitBreaker(unittest.TestCase):
+    """WHITEPAPER.md section 5.3: BTC/USD leg of the perp breaker.
+
+    Hand-computed literals: reference BTC print US$ 47,500.00
+    (4,750,000 cents), so exactly +10% is 5,225,000 and one cent
+    beyond is 5,225,001; exactly -10% is 4,275,000, one cent
+    beyond 4,274,999. Asset print held at US$ 500.00 unless a
+    test says otherwise.
+    """
+
+    REF = 50_000
+
+    def test_exactly_ten_percent_opens_one_cent_beyond_refused(self):
+        for btc_cents in (5_225_000, 4_275_000):
+            engine = PerpEngine()
+            engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                        BTC, self.REF)
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                        btc_cents, self.REF)
+            engine.conservation_check()
+        for btc_cents in (5_225_001, 4_274_999):
+            engine = PerpEngine()
+            engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                        BTC, self.REF)
+            events = len(engine.events)
+            for side in ("long", "short"):
+                with self.assertRaises(PerpError):
+                    engine.open("bob", "mSPY", "A", side, VALUE, 2,
+                                btc_cents, self.REF)
+            self.assertEqual(len(engine.positions), 1)
+            self.assertEqual(len(engine.events), events)
+            engine.conservation_check()
+
+    def test_refused_open_does_not_settle_existing_book(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine, asset=self.REF)
+        events = len(engine.events)
+        # Asset exactly +10% (allowed) but BTC +20%
+        # uncorroborated: refused before settle-on-open, so the
+        # pair's variation margin is not converted at the suspect
+        # BTC print. Margins stay US$ 9,000.00 each at BTC.
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        5_700_000, 55_000)
+        self.assertEqual(
+            engine.positions[long_pid].margin * BTC, 900_000)
+        self.assertEqual(
+            engine.positions[short_pid].margin * BTC, 900_000)
+        self.assertEqual(
+            engine.positions[long_pid].last_asset_cents, self.REF)
+        self.assertEqual(len(engine.events), events)
+        engine.conservation_check()
+
+    def test_corroboration_never_crosses_legs(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                    BTC, self.REF)
+        # Asset corroboration (ex-date) does not corroborate a
+        # +20% BTC print.
+        with self.assertRaises(PerpError):
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                        5_700_000, self.REF, corroborated=True)
+        # BTC corroboration does not corroborate a +20% asset
+        # print.
+        with self.assertRaises(PerpError):
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                        5_700_000, 60_000, btc_corroborated=True)
+        # Both legs corroborated: opens, reference follows.
+        engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                    5_700_000, 60_000, corroborated=True,
+                    btc_corroborated=True)
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                    6_270_000, 60_000)  # exactly +10% BTC
+        engine.conservation_check()
+
+    def test_exit_at_far_btc_print_never_resets_reference(self):
+        engine = PerpEngine()
+        long_pid, _ = pair(engine, asset=self.REF)
+        # Exit at BTC +20% is never breaker-blocked.
+        paid = engine.close(long_pid, 5_700_000, self.REF)
+        self.assertGreater(paid, 0)
+        # But the exit did not move the BTC reference.
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        5_700_000, self.REF)
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                    5_700_000, self.REF, btc_corroborated=True)
+        engine.conservation_check()
+
+    def test_global_reference_across_symbols_first_open_free(self):
+        engine = PerpEngine()
+        # First open has no BTC reference, however far out.
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                    5_700_000, self.REF)
+        # The reference is global: a different symbol's first
+        # open still trips on a >10% BTC move.
+        with self.assertRaises(PerpError):
+            engine.open("bob", "mAAPL", "A", "long", VALUE, 2,
+                        BTC, self.REF)
+        engine.open("bob", "mAAPL", "A", "long", VALUE, 2,
+                    5_700_000, self.REF)
+        engine.conservation_check()
+
+    def test_non_bool_btc_corroboration_refused_unchanged(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                    BTC, self.REF)
+        events = len(engine.events)
+        for bad in ("yes", 1, None):
+            with self.assertRaises(PerpError):
+                engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                            5_700_000, self.REF,
+                            btc_corroborated=bad)
+        self.assertEqual(len(engine.positions), 1)
+        self.assertEqual(len(engine.events), events)
+        engine.conservation_check()

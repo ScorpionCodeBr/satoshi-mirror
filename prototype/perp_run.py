@@ -197,7 +197,7 @@ def run_emulated_perps(hours=DEFAULT_HOURS, seed=DEFAULT_SEED,
             f"{symbol}-{side}", symbol, asset_class, side,
             _NOTIONAL_CENTS, D.leverage_cap(asset_class),
             btc_cents, asset_cents[symbol], hour=hour,
-            corroborated=True)
+            corroborated=True, btc_corroborated=True)
 
     for symbol in SYMBOLS:
         for side in ("long", "short"):

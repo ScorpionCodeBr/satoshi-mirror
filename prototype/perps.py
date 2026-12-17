@@ -151,10 +151,25 @@ Mechanics modelled:
   first open has no reference and is accepted (its print is
   the oracle layer's attestation problem, not the breaker's).
   Honest limits: the 5-minute window and corroboration are
-  caller inputs, as in ``amm.py`` and the spot book; the
-  BTC/USD leg has no breaker here (its diversity requirement
-  lives in the oracle layer, section 5.1); funding's mark
-  premium keeps its own proposed +/-1% clamp instead.
+  caller inputs, as in ``amm.py`` and the spot book; funding's
+  mark premium keeps its own proposed +/-1% clamp instead.
+- BTC/USD circuit breaker (same section 5.3, the margin leg,
+  mirroring the spot book): the asset print is only half the
+  open price -- an inflated BTC/USD print shrinks the qBTC
+  margin (and fee) posted for the same USD margin requirement,
+  opening undermargined, and settle-on-open would convert the
+  existing book's variation margin at that suspect print. An
+  open (long or short) whose BTC/USD print moved strictly more
+  than 10% from the last accepted open's BTC print (one global
+  reference, not per symbol) is refused before settle-on-open
+  unless the caller corroborates the BTC leg itself
+  (``btc_corroborated=True``). Asset corroboration (e.g. an
+  ex-date drop) never corroborates the BTC leg, and vice
+  versa. The reference moves only on an accepted open, never
+  on close/liquidation/funding/settlement; exits are never
+  breaker-blocked; a refused open mutates nothing; the first
+  open has no reference. Honest limits: window/corroboration
+  are caller inputs.
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
@@ -274,6 +289,9 @@ class PerpEngine:
         # Circuit-breaker reference: symbol -> last accepted open
         # print. Exits/settlement never move it (module docstring).
         self._breaker_ref_cents = {}
+        # BTC/USD breaker reference: last accepted open's BTC
+        # print, global across symbols. Exits never move it.
+        self._breaker_btc_ref_cents = None
         self.unallocated_haircut = Fraction(0)  # qBTC, see liquidate
         self._in = Fraction(0)
         self._out = Fraction(0)
@@ -849,16 +867,17 @@ class PerpEngine:
     # -- lifecycle ------------------------------------------------
     def open(self, owner, symbol, asset_class, side, notional_cents,
              leverage, btc_usd_cents, asset_usd_cents, hour=0,
-             corroborated=False):
+             corroborated=False, btc_corroborated=False):
         """Post decided margin and open a long/short perp.
 
         Margin is supplied from outside and booked as inflow.
         Leverage above the class cap (2x A/B, 1x C) is refused.
-        ``corroborated`` is the section 5.3 breaker input
-        (second independent source / window elapsed / ex-date
-        drop); it must be a bool, a truthy string must not
-        silently disable the breaker. Returns the new
-        position id.
+        ``corroborated`` is the section 5.3 breaker input for
+        the asset leg (second independent source / window
+        elapsed / ex-date drop); ``btc_corroborated`` is the
+        same input for the BTC/USD margin leg. Both must be
+        bools, a truthy string must not silently disable a
+        breaker. Returns the new position id.
         """
         D._check_class(asset_class)
         if asset_class in self._closed_classes:
@@ -881,8 +900,10 @@ class PerpEngine:
                 "opening halted until a fresh verified oracle "
                 "print, exits open")
         self._check_prices(btc_usd_cents, asset_usd_cents)
-        if not isinstance(corroborated, bool):
-            raise PerpError("corroborated must be a bool")
+        if not isinstance(corroborated, bool) \
+                or not isinstance(btc_corroborated, bool):
+            raise PerpError(
+                "corroborated and btc_corroborated must be bools")
         reference = self._breaker_ref_cents.get(symbol)
         if reference is not None and not corroborated:
             try:
@@ -895,6 +916,21 @@ class PerpEngine:
                     f"{symbol} print {asset_usd_cents} cents moved "
                     f"more than 10% from the last accepted open "
                     f"print {reference} cents without "
+                    "corroboration; circuit breaker halts "
+                    "opening, exits open "
+                    "(WHITEPAPER.md section 5.3)")
+        btc_reference = self._breaker_btc_ref_cents
+        if btc_reference is not None and not btc_corroborated:
+            try:
+                btc_tripped = D.circuit_breaker_tripped(
+                    btc_reference, btc_usd_cents)
+            except ValueError as exc:
+                raise PerpError(str(exc)) from exc
+            if btc_tripped:
+                raise PerpError(
+                    f"BTC/USD print {btc_usd_cents} cents moved "
+                    f"more than 10% from the last accepted open "
+                    f"print {btc_reference} cents without "
                     "corroboration; circuit breaker halts "
                     "opening, exits open "
                     "(WHITEPAPER.md section 5.3)")
@@ -951,6 +987,7 @@ class PerpEngine:
             asset_usd_cents, notional_cents, margin, hour)
         self._last_asset_cents[symbol] = asset_usd_cents
         self._breaker_ref_cents[symbol] = asset_usd_cents
+        self._breaker_btc_ref_cents = btc_usd_cents
         # Fee credited above; sweep any excess over 7.5% of the
         # class's matched open notional, this position included.
         swept_cents = self._sweep_overflow(asset_class, btc_usd_cents)
