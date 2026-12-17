@@ -194,6 +194,13 @@ class MirrorChain:
         # Reversible 7-of-11 asset halts (stage one):
         # (class, symbol) -> decisions halt record.
         self._asset_halts = {}
+        # Oracle-staleness fallback: (class, symbol) -> logical
+        # hour of last verified oracle print, and symbols in
+        # staleness settlement (lifted by a fresh print; the
+        # 9-of-11 emergency settlement above is separate and
+        # terminal). Caller-supplied prices never move this clock.
+        self._last_oracle_print_hour = {}
+        self._staleness_settlement_symbols = set()
         self._dust_reserve = {c: Fraction(0) for c in D.CLASSES}
         self._in = Fraction(0)  # qBTC that entered from outside
         self._out = Fraction(0)  # qBTC paid out to owners/keepers
@@ -429,6 +436,79 @@ class MirrorChain:
             self.events.append(result)
         return result
 
+    def record_oracle_print(self, asset_class, symbol, hour):
+        """Record a verified oracle print; lifts staleness settlement.
+
+        Models ingestion of a fresh quorum-attested print (the
+        attestation/freshness gates live in the oracle layer);
+        caller-supplied prices in mint/open/redeem/close never
+        reset this clock, or minting on a stale print would
+        prove its own freshness. Prints must move forward: a
+        backdated or duplicate hour records nothing. A fresh
+        print lifts staleness settlement for the symbol -- the
+        oracle is demonstrably alive -- but never lifts a
+        9-of-11 emergency settlement or a 7-of-11 asset halt.
+        """
+        D._check_class(asset_class)
+        if not isinstance(symbol, str) or not symbol:
+            raise MirrorChainError("symbol must be a non-empty name")
+        if isinstance(hour, bool) or not isinstance(hour, int) \
+                or hour < 0:
+            raise MirrorChainError("hour must be a non-negative integer")
+        key = (asset_class, symbol)
+        last = self._last_oracle_print_hour.get(key)
+        if last is not None and hour <= last:
+            raise MirrorChainError(
+                f"oracle print hour {hour} does not move past "
+                f"last recorded print hour {last}")
+        self._last_oracle_print_hour[key] = hour
+        lifted = key in self._staleness_settlement_symbols
+        self._staleness_settlement_symbols.discard(key)
+        result = {"kind": "oracle_print", "class": asset_class,
+                  "symbol": symbol, "hour": hour,
+                  "staleness_settlement_lifted": lifted}
+        self.events.append(result)
+        return result
+
+    def declare_oracle_staleness_settlement(self, asset_class,
+                                            symbol, hour):
+        """Permissionless 90-day oracle-staleness fallback.
+
+        Anyone may declare once no verified print for the
+        symbol has been recorded for 2,160 logical hours: the
+        operators themselves may be dead, so no vote can be
+        required. Symbol-scoped only (tier-mates keep going),
+        exits never halt, nothing is force-settled or
+        distributed, and a fresh verified print lifts it -- so
+        censoring the oracle for 90 days cannot kill a class
+        or move funds, it only stops new activity against a
+        dead print. No recorded print proves nothing.
+        Idempotent; a refused declaration mutates nothing.
+        """
+        D._check_class(asset_class)
+        if not isinstance(symbol, str) or not symbol:
+            raise MirrorChainError("symbol must be a non-empty name")
+        if asset_class in self._closed_classes:
+            raise MirrorChainError(f"class {asset_class} is formally closed")
+        key = (asset_class, symbol)
+        try:
+            decision = D.oracle_staleness_decision(
+                self._last_oracle_print_hour.get(key), hour)
+        except ValueError as exc:
+            raise MirrorChainError(str(exc)) from exc
+        result = {"kind": "oracle_staleness_settlement",
+                  "class": asset_class, "symbol": symbol,
+                  "hour": hour,
+                  "last_print_hour":
+                      self._last_oracle_print_hour.get(key),
+                  "already_declared":
+                      key in self._staleness_settlement_symbols,
+                  **decision}
+        if decision["declared"] and not result["already_declared"]:
+            self._staleness_settlement_symbols.add(key)
+            self.events.append(result)
+        return result
+
     def wind_down(self, asset_class, hour):
         """Release a dormant class's sub-fund to the treasury.
 
@@ -604,6 +684,12 @@ class MirrorChain:
                 "minting halted until hour "
                 f"{self._asset_halts[(asset_class, symbol)]['until_hour']}, "
                 "exits open")
+        if (asset_class, symbol) \
+                in self._staleness_settlement_symbols:
+            raise MirrorChainError(
+                f"{symbol} is in oracle-staleness settlement; "
+                "minting halted until a fresh verified oracle "
+                "print, exits open")
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if self.paused:
             raise MirrorChainError("minting halted by emergency pause")

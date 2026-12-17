@@ -460,9 +460,45 @@ hardware, a supplier, a regulator, or any external actor.
   it does not repair a dead oracle. Coded in
   `prototype/decisions.py` (`asset_halt_transition` /
   `asset_halt_lift`) and both engines
-  (`declare_asset_halt` / `lift_asset_halt`). The remaining
-  recorded dissent is the 90-day oracle-staleness fallback if
-  operators themselves die.
+  (`declare_asset_halt` / `lift_asset_halt`).
+
+- **Oracle-staleness fallback (tribunal 2026-12-16, adopting
+  the emergency-closure round's remaining recorded dissent):
+  after 90 days (2,160 logical hours) with no verified oracle
+  print recorded for a symbol, anyone may declare that symbol
+  in staleness settlement -- spot mints, perp opens and perp
+  funding halt, exits never halt, nothing is force-settled or
+  distributed.** The operators themselves may be the dead
+  part, so no vote can be required; that is the gap the 7-of-11
+  halt and 9-of-11 closure cannot cover. Narrower than the
+  permissionless trigger rejected above, which is why it is
+  now safe to adopt: symbol-scoped only (tier-mates keep
+  going), no fund moves and no class closes, and a fresh
+  verified print lifts it automatically -- so censoring an
+  oracle for 90 days cannot kill a class or confiscate cover,
+  it only stops new activity against a dead print, which is
+  the protection holders need. Caller-supplied prices in
+  mint/open/redeem/close never reset the clock (minting on a
+  stale print must not prove its own freshness); only the
+  oracle layer's verified-print ingestion does, prints must
+  move forward, and no recorded print proves nothing --
+  unknown is not stale. A fresh print never lifts a 9-of-11
+  emergency settlement or a 7-of-11 halt. Numbers: last print
+  at hour 100, declaration refused at 2,259, accepted at
+  2,260, lifted by a print at 2,263. Rejected: irreversible
+  staleness closure (censorship would become a kill switch);
+  class-wide scope (one dead feed must not halt its tier);
+  counting caller prices as prints (above). Honest limits:
+  `record_oracle_print` models verified quorum ingestion --
+  attestation and freshness gates live in the oracle layer,
+  and a replayed print that passed them would lift the
+  settlement until re-declared; the fallback stops new
+  activity, it does not repair a dead oracle or settle the
+  book. Coded in `prototype/decisions.py`
+  (`oracle_staleness_decision`) and both engines
+  (`record_oracle_print` /
+  `declare_oracle_staleness_settlement`). No recorded dissent
+  from the emergency-closure round remains open.
 
 ## 6. qBTC emergency pause
 

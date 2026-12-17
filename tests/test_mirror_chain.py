@@ -375,6 +375,56 @@ class DustTailReserve(unittest.TestCase):
         chain.conservation_check()
 
 
+class OracleStalenessFallback(unittest.TestCase):
+    """90-day dead oracle: permissionless, symbol-scoped, reversible."""
+
+    def test_staleness_halts_mint_exits_open_fresh_print_lifts(self):
+        chain = MirrorChain()
+        pid = chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY,
+                         hour=0)
+        # No recorded print: nothing declares, however late.
+        self.assertFalse(chain.declare_oracle_staleness_settlement(
+            "A", "mSPY", hour=10**6)["declared"])
+        chain.record_oracle_print("A", "mSPY", hour=100)
+        # Caller-supplied mint prices do not reset the clock.
+        chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY, hour=2_000)
+        self.assertFalse(chain.declare_oracle_staleness_settlement(
+            "A", "mSPY", hour=2_259)["declared"])
+        out = chain.declare_oracle_staleness_settlement(
+            "A", "mSPY", hour=2_260)
+        self.assertTrue(out["declared"])
+        self.assertEqual(out["last_print_hour"], 100)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("carol", "mSPY", "A", VALUE, BTC, SPY,
+                       hour=2_261)
+        with self.assertRaises(MirrorChainError):
+            chain.mint_short("carol", "mSPY", "A", VALUE, BTC, SPY,
+                             hour=2_261)
+        # Tier-mate mints; exits never halt.
+        chain.mint("carol", "mAAPL", "A", VALUE, BTC, SPY,
+                   hour=2_261)
+        chain.top_up(pid, Fraction(1, 100))
+        self.assertGreater(
+            chain.redeem(pid, VALUE, BTC, SPY, hour=2_262), 0)
+        # Backdated print records nothing; fresh print lifts.
+        with self.assertRaises(MirrorChainError):
+            chain.record_oracle_print("A", "mSPY", hour=100)
+        out = chain.record_oracle_print("A", "mSPY", hour=2_263)
+        self.assertTrue(out["staleness_settlement_lifted"])
+        chain.mint("dave", "mSPY", "A", VALUE, BTC, SPY, hour=2_264)
+        chain.conservation_check()
+
+    def test_fresh_print_never_lifts_emergency_closure(self):
+        chain = MirrorChain()
+        chain.record_oracle_print("A", "mSPY", hour=0)
+        chain.declare_emergency_closure(
+            "A", "oracle_dead", 9, "a" * 64, symbol="mSPY", hour=10)
+        chain.record_oracle_print("A", "mSPY", hour=20)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("a", "mSPY", "A", VALUE, BTC, SPY, hour=21)
+        chain.conservation_check()
+
+
 if __name__ == "__main__":
     unittest.main()
 

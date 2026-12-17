@@ -351,6 +351,25 @@ class LaunchInsurancePauseBond(unittest.TestCase):
             D.asset_halt_transition(None, "oracle_dead", 7,
                                     "a" * 64, -1)
 
+    def test_oracle_staleness_ninety_days(self):
+        # Hand literals: last print hour 100 -> stale at 2,260
+        # (100 + 90 x 24); hour 2,259 is one hour short.
+        out = D.oracle_staleness_decision(100, 2_259)
+        self.assertFalse(out["declared"])
+        self.assertEqual(out["stale_since_hour"], 2_260)
+        out = D.oracle_staleness_decision(100, 2_260)
+        self.assertTrue(out["declared"])
+        for action in ("redeem", "perp_close", "liquidation"):
+            self.assertIn(action, out["never_halts"])
+            self.assertNotIn(action, out["halts"])
+        # No recorded print proves nothing, however late.
+        self.assertFalse(
+            D.oracle_staleness_decision(None, 10**9)["declared"])
+        with self.assertRaises(ValueError):
+            D.oracle_staleness_decision(100, -1)
+        with self.assertRaises(ValueError):
+            D.oracle_staleness_decision(True, 2_260)
+
     def test_listing_bond_tiers_and_slash(self):
         # At BTC US$ 50,000 the Class A bond is exactly 0.01 BTC.
         self.assertEqual(D.listing_bond_sats("A", 50_000_00), 1_000_000)

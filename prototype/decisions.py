@@ -115,6 +115,20 @@ ASSET_HALT_MAX_EXTENSIONS = 2   # 72 + 2 x 72 = 216 hours at most
 ASSET_HALT_COOLDOWN_HOURS = 72
 ASSET_HALT_HALTS = ("masset_mint", "perp_open", "perp_funding")
 ASSET_HALT_NEVER_HALTS = EMERGENCY_CLOSURE_NEVER_HALTS
+# Oracle-staleness fallback (tribunal 2026-12-16, adopting the
+# emergency-closure round's remaining recorded dissent): if no
+# verified oracle print for a symbol has been recorded for 90
+# days, anyone may declare that symbol in staleness settlement
+# -- the operators themselves may be dead, so no vote can be
+# required. Narrower than the rejected permissionless trigger:
+# symbol-scoped only, exits never halt, nothing is force-settled
+# or distributed, and a fresh verified print lifts it, so 90
+# days of censorship cannot kill a class or move funds; it only
+# stops new minting/opening/funding against a dead print. No
+# recorded print proves nothing (unknown is not stale).
+ORACLE_STALENESS_HOURS = 90 * 24        # 2,160 logical hours
+ORACLE_STALENESS_HALTS = ASSET_HALT_HALTS
+ORACLE_STALENESS_NEVER_HALTS = EMERGENCY_CLOSURE_NEVER_HALTS
 
 # 6. qBTC emergency pause.
 PAUSE_TRIGGERS = ("ec_break_demonstrated", "unexplained_vault_spend",
@@ -480,6 +494,37 @@ def asset_halt_lift(record, attesting_operators, evidence_hash, hour):
     new = dict(record, until_hour=hour, evidence_hash=evidence_hash)
     result.update(lifted=True, until_hour=hour)
     return new, result
+
+
+def oracle_staleness_decision(last_print_hour, hour):
+    """Whether a symbol's oracle is provably 90 days stale.
+
+    ``last_print_hour`` is the logical hour of the last verified
+    oracle print recorded for the symbol, or None if none was
+    ever recorded -- then staleness is unprovable and nothing
+    declares. Permissionless by design (the operators may be
+    the dead part); the engines scope it to the symbol, keep
+    exits open, and lift it on a fresh verified print.
+    """
+    if isinstance(hour, bool) or not isinstance(hour, int) \
+            or hour < 0:
+        raise ValueError("hour must be a non-negative integer")
+    if last_print_hour is not None and (
+            isinstance(last_print_hour, bool)
+            or not isinstance(last_print_hour, int)
+            or last_print_hour < 0):
+        raise ValueError("last print hour must be None or a "
+                         "non-negative integer")
+    stale_since = None if last_print_hour is None \
+        else last_print_hour + ORACLE_STALENESS_HOURS
+    declared = stale_since is not None and hour >= stale_since
+    return {"declared": declared,
+            "stale_since_hour": stale_since,
+            "halts": ORACLE_STALENESS_HALTS if declared else (),
+            "never_halts": ORACLE_STALENESS_NEVER_HALTS,
+            "reason": None if declared else
+            ("no recorded oracle print" if last_print_hour is None
+             else "oracle print is not 90 days stale")}
 
 
 def listing_bond_sats(asset_class, btc_usd_cents):

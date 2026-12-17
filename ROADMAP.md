@@ -4639,6 +4639,22 @@
   attestations, and a mint call without a logical hour cannot
   prove expiry, so it fails closed for that symbol only.
   4 new Python tests (1,010 total).
+- Oracle-staleness fallback decided and wired (2026-12-16,
+  tribunal adopting the emergency-closure round's remaining
+  recorded dissent, DECISIONS.md section 5): after 2,160
+  logical hours with no verified oracle print recorded for a
+  symbol, anyone may declare that symbol in staleness
+  settlement -- spot mints, perp opens and perp funding halt,
+  tier-mates keep going, exits never halt, nothing is
+  force-settled or distributed, and a fresh verified print
+  lifts it, so 90 days of oracle censorship cannot kill a
+  class or move funds. Caller-supplied prices never reset
+  the clock; no recorded print proves nothing; a fresh print
+  never lifts 9-of-11 closure or a 7-of-11 halt (spot
+  literals: print at hour 100, refused at 2,259, declared at
+  2,260, lifted at 2,263). Honest limit: verified-print
+  ingestion is modelled, attestation/freshness gates live in
+  the oracle layer. 4 new Python tests (1,014 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

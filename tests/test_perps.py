@@ -679,6 +679,37 @@ class DustTailReserve(unittest.TestCase):
         engine.conservation_check()
 
 
+class OracleStalenessFallback(unittest.TestCase):
+    """90-day dead oracle: opens/funding stop, exits open, print lifts."""
+
+    def test_staleness_scopes_to_symbol_funding_and_lift(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine)
+        engine.record_oracle_print("A", "mSPY", hour=0)
+        self.assertFalse(engine.declare_oracle_staleness_settlement(
+            "A", "mSPY", hour=2_159)["declared"])
+        out = engine.declare_oracle_staleness_settlement(
+            "A", "mSPY", hour=2_160)
+        self.assertTrue(out["declared"])
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, SPY, hour=2_161)
+        engine.open("carol", "mAAPL", "A", "long", VALUE, 2,
+                    BTC, SPY, hour=2_161)
+        with self.assertRaises(PerpError):
+            engine.settle_funding("mSPY", BTC, SPY, SPY, hour=2_168)
+        # Exits never halt.
+        engine.top_up(long_pid, Fraction(1, 100))
+        engine.close(long_pid, BTC, SPY, hour=2_169)
+        engine.close(short_pid, BTC, SPY, hour=2_169)
+        # Fresh verified print lifts; symbol opens again.
+        out = engine.record_oracle_print("A", "mSPY", hour=2_170)
+        self.assertTrue(out["staleness_settlement_lifted"])
+        engine.open("dave", "mSPY", "A", "long", VALUE, 2,
+                    BTC, SPY, hour=2_171)
+        engine.conservation_check()
+
+
 if __name__ == "__main__":
     unittest.main()
 
