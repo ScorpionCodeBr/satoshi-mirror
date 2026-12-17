@@ -9,8 +9,8 @@ would instantiate -- several ``amm.AmmPool`` instances behind
 one surface, with the cross-pool behaviour a single pool
 cannot express:
 
-- **Halt isolation.** The section 5.3 circuit breaker is
-  per-asset: any of its three triggers in mPETR4 (an
+- **Halt isolation, systemic BTC halt.** The section 5.3
+  circuit breaker is per-asset: any of its three triggers in mPETR4 (an
   uncorroborated >10% oracle move, oracle disagreement
   over 1%, or a settlement fix unpublished beyond its
   declared window) halts that pool's trading and
@@ -20,6 +20,13 @@ cannot express:
   oracle update never lifts it -- only two consecutive clean
   rounds (``report_oracle_round``) or a 7-of-11 vote after
   more than 1 hour (``lift_breaker_halt``) reopen that pool.
+  The one exception is the BTC/USD leg (ORACLE_SPEC section
+  7): every deployed pool shares the venue's systemic halt
+  state (the books' shared state may be passed to the
+  constructor), so a BTC trip reported through any pool
+  halts trading/deposits in all of them -- and in wired
+  books -- until two clean BTC rounds or a 7-of-11 vote
+  reported once to the venue; exits never halt.
 - **Atomic two-hop routing.** mSPY -> qBTC -> mAAPL executes
   both legs or neither: if the second leg refuses (halted,
   depeg guard, slippage, exhausted range) the first leg is
@@ -84,7 +91,7 @@ import copy
 from dataclasses import dataclass
 from fractions import Fraction
 
-from amm import AmmError, AmmPool
+from amm import AmmError, AmmPool, SystemicBtcHalt
 
 LAUNCH_SYMBOLS = ("mSPY", "mAAPL", "mPETR4")
 EXPANSION_SYMBOLS = ("mVALE3", "mMSFT", "mQQQ")
@@ -110,10 +117,29 @@ class CrossQuote:
 class AmmTestnet:
     """Registry of emulated mASSET/qBTC pools (one per symbol)."""
 
-    def __init__(self):
+    def __init__(self, systemic_btc_halt=None):
+        # One systemic BTC halt for the whole venue (ORACLE
+        # section 7), wired into every deployed pool; the
+        # caller may pass the books' shared state so a BTC
+        # trip halts pools and books together.
+        if systemic_btc_halt is None:
+            systemic_btc_halt = SystemicBtcHalt()
+        elif not isinstance(systemic_btc_halt, SystemicBtcHalt):
+            raise AmmError(
+                "systemic_btc_halt must be a "
+                "decisions.SystemicBtcHalt")
+        self._systemic_btc_halt = systemic_btc_halt
         self.pools = {}
         self._observations = {}   # symbol -> list[(tick, abs_dev_bps)]
         self._last_tick = None
+
+    @property
+    def systemic_btc_halt(self):
+        return self._systemic_btc_halt
+
+    def btc_breaker_halt(self):
+        record = self._systemic_btc_halt.record
+        return dict(record) if record is not None else None
 
     # -- deployment --------------------------------------------------
 
@@ -123,7 +149,8 @@ class AmmTestnet:
                 f"pool {symbol} already deployed; a second pool for "
                 "one asset would split depth and the depeg record")
         pool = AmmPool(symbol, oracle_price,
-                       concentration=concentration)
+                       concentration=concentration,
+                       systemic_btc_halt=self._systemic_btc_halt)
         self.pools[symbol] = pool
         self._observations[symbol] = []
         return pool
@@ -146,7 +173,8 @@ class AmmTestnet:
                 raise AmmError(f"pool {symbol} already deployed")
         # Construct all three first so a bad price deploys none.
         built = {s: AmmPool(s, oracle_prices[s],
-                            concentration=concentration)
+                            concentration=concentration,
+                            systemic_btc_halt=self._systemic_btc_halt)
                  for s in LAUNCH_SYMBOLS}
         for symbol, pool in built.items():
             self.pools[symbol] = pool
@@ -181,7 +209,8 @@ class AmmTestnet:
             if symbol in self.pools:
                 raise AmmError(f"pool {symbol} already deployed")
         built = {s: AmmPool(s, oracle_prices[s],
-                            concentration=concentration)
+                            concentration=concentration,
+                            systemic_btc_halt=self._systemic_btc_halt)
                  for s in symbols}
         for symbol, pool in built.items():
             self.pools[symbol] = pool
@@ -262,20 +291,30 @@ class AmmTestnet:
     def update_oracle(self, symbol, new_price, corroborated=False,
                       minute=None, oracle_spread_bps=None,
                       fix_delay_minutes=None,
-                      fix_window_minutes=None):
-        """Per-asset breaker: only this pool can halt.
+                      fix_window_minutes=None,
+                      btc_usd_cents=None, btc_corroborated=False,
+                      btc_spread_bps=None):
+        """Per-asset breaker for this pool; BTC leg for the venue.
 
         All three section 5.3 triggers pass through for
-        this pool alone. An accepted update never lifts a
-        latched halt; use ``report_oracle_round`` (two
-        consecutive clean rounds) or ``lift_breaker_halt``
-        (7-of-11 after more than 1 hour) for that pool alone.
+        this pool alone, while a BTC-leg trip (uncorroborated
+        >10% BTC/USD move from the pool's last accepted
+        print, or BTC disagreement over 1%) latches the
+        shared systemic halt and stops trading/deposits in
+        every pool (ORACLE_SPEC section 7); exits never
+        halt. An accepted update never lifts a latched halt;
+        use ``report_oracle_round`` / ``lift_breaker_halt``
+        for the symbol halt and ``report_btc_oracle_round``
+        / ``lift_btc_breaker_halt`` for the systemic one.
         """
         return self.pool(symbol).update_oracle(
             new_price, corroborated=corroborated, minute=minute,
             oracle_spread_bps=oracle_spread_bps,
             fix_delay_minutes=fix_delay_minutes,
-            fix_window_minutes=fix_window_minutes)
+            fix_window_minutes=fix_window_minutes,
+            btc_usd_cents=btc_usd_cents,
+            btc_corroborated=btc_corroborated,
+            btc_spread_bps=btc_spread_bps)
 
     def report_oracle_round(self, symbol, spread_bps, corroborated):
         """One oracle round against one pool's latched halt."""
@@ -286,6 +325,33 @@ class AmmTestnet:
         """7-of-11 vote lift for one pool's latched halt."""
         return self.pool(symbol).lift_breaker_halt(
             attesting_operators, minute)
+
+    def report_btc_oracle_round(self, spread_bps, corroborated):
+        """One BTC round against the venue-wide systemic halt.
+
+        Reported once to the shared state, however many
+        pools are deployed: two consecutive clean rounds
+        lift it for every pool.
+        """
+        try:
+            result = self._systemic_btc_halt.report_round(
+                spread_bps, corroborated)
+        except ValueError as exc:
+            raise AmmError(str(exc)) from exc
+        return {"kind": "btc_oracle_round",
+                "spread_bps": spread_bps,
+                "corroborated": corroborated, **result}
+
+    def lift_btc_breaker_halt(self, attesting_operators, minute):
+        """7-of-11 vote lift for the systemic halt, after >1h."""
+        try:
+            result = self._systemic_btc_halt.vote_lift(
+                attesting_operators, minute)
+        except ValueError as exc:
+            raise AmmError(str(exc)) from exc
+        return {"kind": "btc_breaker_halt_lift",
+                "attesting_operators": attesting_operators,
+                "minute": minute, **result}
 
     # -- atomic two-hop routing ---------------------------------------
 
@@ -322,6 +388,11 @@ class AmmTestnet:
                            f"got {min_out!r}")
         snapshot = (copy.deepcopy(src.__dict__),
                     copy.deepcopy(dst.__dict__))
+        # Rollback restores the same shared systemic halt
+        # object, never a deep copy that would decouple the
+        # pool from the venue/books (a swap cannot trip it).
+        snapshot[0]["_systemic_btc_halt"] = src.systemic_btc_halt
+        snapshot[1]["_systemic_btc_halt"] = dst.systemic_btc_halt
         try:
             leg1 = src.swap("m_to_q", amount_in)
             leg2 = dst.swap("q_to_m", leg1.amount_out,
@@ -429,6 +500,7 @@ class AmmTestnet:
                 "halted": pool.halted,
                 "halt_reason": pool.halt_reason,
                 "breaker_halt": pool.breaker_halt(),
+                "btc_breaker_halt": pool.btc_breaker_halt(),
                 "reserve_m": pool.reserve_m,
                 "reserve_q": pool.reserve_q,
                 "insurance_m": pool.insurance_m,
@@ -437,6 +509,7 @@ class AmmTestnet:
                                   if pool.total_shares else None),
             }
         return {"pools": pools,
+                "btc_breaker_halt": self.btc_breaker_halt(),
                 "waves": self.waves(),
                 "halted": sorted(s for s, p in self.pools.items()
                                  if p.halted)}

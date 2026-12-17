@@ -127,7 +127,9 @@ class TierRouter:
     def update_oracle(self, new_sqrt_price, corroborated=False,
                       minute=None, oracle_spread_bps=None,
                       fix_delay_minutes=None,
-                      fix_window_minutes=None):
+                      fix_window_minutes=None,
+                      btc_usd_cents=None, btc_corroborated=False,
+                      btc_spread_bps=None):
         """Broadcast an oracle update; returns {tier: accepted}.
 
         All three section 5.3 triggers broadcast with the
@@ -145,7 +147,10 @@ class TierRouter:
                 minute=minute,
                 oracle_spread_bps=oracle_spread_bps,
                 fix_delay_minutes=fix_delay_minutes,
-                fix_window_minutes=fix_window_minutes)
+                fix_window_minutes=fix_window_minutes,
+                btc_usd_cents=btc_usd_cents,
+                btc_corroborated=btc_corroborated,
+                btc_spread_bps=btc_spread_bps)
             for tier in self.tiers
         }
 
@@ -171,6 +176,36 @@ class TierRouter:
                 attesting_operators, minute)
             for tier in self.tiers
         }
+
+    def _broadcast_btc(self, method, *args):
+        # Tiers wired to one shared systemic halt must see
+        # one round/vote, not one per tier: a broadcast clean
+        # round counted per tier would lift the halt on a
+        # single round. Tiers sharing a state report the
+        # first tier's result.
+        results, seen = {}, {}
+        for tier in self.tiers:
+            pool = self._pools[tier]
+            key = id(pool.systemic_btc_halt)
+            if key not in seen:
+                seen[key] = getattr(pool, method)(*args)
+            results[tier] = seen[key]
+        return results
+
+    def report_btc_oracle_round(self, spread_bps, corroborated):
+        """Broadcast one BTC round; returns {tier: result}.
+
+        Deduplicated per shared systemic halt (see
+        ``_broadcast_btc``): two broadcasts of clean rounds
+        lift, never one broadcast counted per tier.
+        """
+        return self._broadcast_btc(
+            "report_btc_oracle_round", spread_bps, corroborated)
+
+    def lift_btc_breaker_halt(self, attesting_operators, minute):
+        """Broadcast a BTC 7-of-11 vote lift; {tier: result}."""
+        return self._broadcast_btc(
+            "lift_btc_breaker_halt", attesting_operators, minute)
 
     # -- quoting -----------------------------------------------------
 
@@ -301,6 +336,13 @@ class TierRouter:
                 f"min_out {min_out}")
         snapshots = {tier: copy.deepcopy(pool.__dict__)
                      for tier, pool in self._pools.items()}
+        # Rollback must not decouple a pool from the shared
+        # systemic halt state: restore the same object, not
+        # the deep copy (a swap never trips it, so its record
+        # cannot have moved during the route).
+        for tier, pool in self._pools.items():
+            snapshots[tier]["_systemic_btc_halt"] = \
+                pool.systemic_btc_halt
         try:
             for leg in route.legs:
                 executed = self._pools[leg.fee_tier_bps].swap(

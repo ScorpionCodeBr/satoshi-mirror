@@ -82,7 +82,16 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
   shared with the spot and perp books. Spread and fix
   inputs are caller inputs (``None`` = unreported), as in
   the books; malformed or half-reported inputs refuse
-  without latching or mutating anything.
+  without latching or mutating anything. The BTC/USD leg
+  reaches the pool the same way (``btc_usd_cents`` against
+  the last accepted print, ``btc_corroborated``,
+  ``btc_spread_bps``): a BTC trip latches the shared
+  system-wide halt (ORACLE_SPEC.md section 7,
+  ``systemic_btc_halt=`` constructor wiring, private when
+  unwired), halting trading/deposits in every wired pool
+  and book; ``report_btc_oracle_round`` /
+  ``lift_btc_breaker_halt`` lift it for all, symbol rounds
+  never do.
 - Router (ARCHITECTURE.md): ``quote_router`` compares the
   AMM quote against the mint/redeem backstop (0.10% fee at
   the oracle price) and names the better path with both
@@ -114,6 +123,9 @@ MINT_REDEEM_FEE_BPS = 10    # 0.10% backstop fee
 INSURANCE_SHARE_BPS = 2_000  # 20% of the swap fee
 BPS = 10_000
 CIRCUIT_BREAKER_BPS = D.CIRCUIT_BREAKER_BPS  # >10% uncorroborated
+# Shared system-wide BTC/USD halt state (ORACLE_SPEC section 7):
+# wire one instance into pools and books to halt them together.
+SystemicBtcHalt = D.SystemicBtcHalt
 DEFAULT_MAX_DEVIATION_BPS = 100  # 1% depeg success criterion
 _SYMBOL = re.compile(r"^m[A-Z0-9]{2,12}$")
 
@@ -168,42 +180,105 @@ class RouterQuote:
 
 
 class BreakerHaltMixin:
-    """Section 5.3 latched halt, shared by both pool shapes.
+    """Latched halts, shared by both pool shapes.
 
-    The halt record (trigger, since_minute, clean_rounds) is
-    the ``decisions.py`` record the spot and perp books use;
-    ``halted`` / ``halt_reason`` stay plain attributes for
-    router/testnet consumers. Exits never consult the halt.
+    Two scopes: the pool's own section 5.3 symbol halt, and
+    the system-wide BTC/USD halt (ORACLE_SPEC section 7) --
+    one ``decisions.SystemicBtcHalt`` the caller may wire
+    into every pool and book, so a BTC-leg trip anywhere
+    halts trading/deposits everywhere while exits never
+    consult either halt. Unwired pools get a private systemic
+    state. ``halted`` / ``halt_reason`` report either scope
+    for router/testnet consumers.
     """
 
-    def _init_breaker_halt(self):
+    def _init_breaker_halt(self, systemic_btc_halt=None):
+        if systemic_btc_halt is None:
+            systemic_btc_halt = D.SystemicBtcHalt()
+        elif not isinstance(systemic_btc_halt,
+                            D.SystemicBtcHalt):
+            raise AmmError(
+                "systemic_btc_halt must be a "
+                "decisions.SystemicBtcHalt")
+        self._systemic_btc_halt = systemic_btc_halt
         self._breaker_halt = None
-        self.halted = False
-        self.halt_reason = None
+        self._halt_reason = None
+        # Last accepted BTC/USD print (cents), the reference
+        # the >10% BTC-leg move is measured from, as in the
+        # books; None until a caller reports one.
+        self._breaker_btc_ref_cents = None
+
+    @property
+    def systemic_btc_halt(self):
+        """The shared section 7 halt state wired into this pool."""
+        return self._systemic_btc_halt
+
+    @property
+    def halted(self):
+        return (self._breaker_halt is not None
+                or self._systemic_btc_halt.halted)
+
+    @property
+    def halt_reason(self):
+        reasons = []
+        if self._halt_reason is not None:
+            reasons.append(self._halt_reason)
+        record = self._systemic_btc_halt.record
+        if record is not None:
+            reasons.append(
+                "system-wide BTC/USD circuit-breaker halt "
+                f"({record['trigger']}); trading halted for "
+                "every symbol until two consecutive clean BTC "
+                "oracle rounds or a 7-of-11 vote after 1 hour "
+                "(ORACLE_SPEC.md section 7)")
+        return "; also ".join(reasons) if reasons else None
 
     def breaker_halt(self):
-        """Latched section 5.3 halt record, or None."""
+        """Latched section 5.3 symbol halt record, or None."""
         if self._breaker_halt is None:
             return None
         return dict(self._breaker_halt)
 
+    def btc_breaker_halt(self):
+        """Latched section 7 systemic halt record, or None."""
+        record = self._systemic_btc_halt.record
+        return dict(record) if record is not None else None
+
     def _judge_oracle_update(self, move_bps, corroborated, minute,
                              oracle_spread_bps=None,
                              fix_delay_minutes=None,
-                             fix_window_minutes=None):
-        """Tripped section 5.3 triggers for one oracle update.
+                             fix_window_minutes=None,
+                             btc_usd_cents=None,
+                             btc_corroborated=False,
+                             btc_spread_bps=None):
+        """Tripped triggers for one oracle update, both scopes.
 
         Returns a list of ``(trigger, reason)`` in the books'
-        order (price move, disagreement, settlement fix); the
-        caller latches the first. Every input is validated
-        before any trigger is judged: a malformed or
-        half-reported input raises ``AmmError`` and must
-        never latch a halt or mutate state, even when another
-        input would have tripped. Corroboration overrides
-        only the price-move trigger.
+        order (asset price move, asset disagreement, BTC
+        disagreement, settlement fix, BTC price move); the
+        caller latches the first symbol trigger and the first
+        BTC trigger, so an update tripping both scopes
+        latches both. Every input is validated before any
+        trigger is judged: a malformed or half-reported input
+        raises ``AmmError`` and must never latch a halt or
+        mutate state, even when another input would have
+        tripped. Corroboration overrides only its own leg's
+        price-move trigger. BTC inputs are caller inputs like
+        the books' (``btc_usd_cents`` None = unreported; the
+        first reported print sets the reference and cannot
+        trip the move trigger).
         """
-        if not isinstance(corroborated, bool):
-            raise AmmError("corroborated must be a bool")
+        if not isinstance(corroborated, bool) \
+                or not isinstance(btc_corroborated, bool):
+            raise AmmError(
+                "corroborated and btc_corroborated must be bools")
+        if btc_usd_cents is not None and (
+                isinstance(btc_usd_cents, bool)
+                or not isinstance(btc_usd_cents, int)
+                or btc_usd_cents <= 0):
+            raise AmmError(
+                "btc_usd_cents must be None or a positive "
+                "integer number of cents")
         if minute is not None and (
                 isinstance(minute, bool)
                 or not isinstance(minute, int) or minute < 0):
@@ -215,6 +290,13 @@ class BreakerHaltMixin:
             try:
                 disagreement = D.oracle_disagreement_tripped(
                     oracle_spread_bps)
+            except ValueError as exc:
+                raise AmmError(str(exc)) from exc
+        btc_disagreement = False
+        if btc_spread_bps is not None:
+            try:
+                btc_disagreement = \
+                    D.oracle_disagreement_tripped(btc_spread_bps)
             except ValueError as exc:
                 raise AmmError(str(exc)) from exc
         if (fix_delay_minutes is None) != (fix_window_minutes is None):
@@ -240,6 +322,13 @@ class BreakerHaltMixin:
                 f"oracle disagreement {oracle_spread_bps} bps "
                 "exceeds 1%; circuit breaker halts trading, "
                 "exits open (WHITEPAPER.md section 5.3)"))
+        if btc_disagreement:
+            trips.append((
+                "btc_oracle_disagreement",
+                f"BTC/USD oracle disagreement {btc_spread_bps} "
+                "bps exceeds 1%; system-wide circuit breaker "
+                "halts trading for every symbol, exits open "
+                "(ORACLE_SPEC.md section 7)"))
         if fix_tripped:
             trips.append((
                 "settlement_fix",
@@ -247,7 +336,45 @@ class BreakerHaltMixin:
                 f"past due, beyond its {fix_window_minutes}-minute "
                 "publication window; circuit breaker halts "
                 "trading, exits open (WHITEPAPER.md section 5.3)"))
+        reference = self._breaker_btc_ref_cents
+        if (btc_usd_cents is not None and reference is not None
+                and not btc_corroborated
+                and D.circuit_breaker_tripped(reference,
+                                              btc_usd_cents)):
+            trips.append((
+                "btc_price_move",
+                f"BTC/USD print {btc_usd_cents} cents moved "
+                f"more than 10% from the last accepted print "
+                f"{reference} cents without corroboration; "
+                "system-wide circuit breaker halts trading for "
+                "every symbol, exits open "
+                "(ORACLE_SPEC.md section 7)"))
         return trips
+
+    def _latch_trips(self, trips, minute):
+        """Latch first symbol + first BTC trigger; return False.
+
+        The refused update is not taken (neither price), as
+        in the books: an attempt tripping both scopes
+        latches both, each lifting independently.
+        """
+        symbol_trips = [t for t in trips if not t[0].startswith(
+            "btc_")]
+        btc_trips = [t for t in trips if t[0].startswith("btc_")]
+        if symbol_trips:
+            self._trip_breaker_halt(
+                symbol_trips[0][0], symbol_trips[0][1], minute)
+        if btc_trips:
+            try:
+                self._systemic_btc_halt.trip(
+                    btc_trips[0][0], minute)
+            except ValueError as exc:
+                raise AmmError(str(exc)) from exc
+        return False
+
+    def _accept_btc_print(self, btc_usd_cents):
+        if btc_usd_cents is not None:
+            self._breaker_btc_ref_cents = btc_usd_cents
 
     def _trip_breaker_halt(self, trigger, reason, minute):
         """Latch (or re-trip) the halt; the price is not taken.
@@ -262,12 +389,11 @@ class BreakerHaltMixin:
         except ValueError as exc:
             raise AmmError(str(exc)) from exc
         if self._breaker_halt is None:
-            self.halt_reason = (
+            self._halt_reason = (
                 reason + "; halt latched until two consecutive "
                 "clean oracle rounds or a 7-of-11 vote after "
                 "1 hour (ORACLE_SPEC.md section 5)")
         self._breaker_halt = record
-        self.halted = True
         return False
 
     def report_oracle_round(self, spread_bps, corroborated):
@@ -290,8 +416,7 @@ class BreakerHaltMixin:
             raise AmmError(str(exc)) from exc
         self._breaker_halt = record
         if record is None:
-            self.halted = False
-            self.halt_reason = None
+            self._halt_reason = None
         return {"kind": "oracle_round", "symbol": self.symbol,
                 "spread_bps": spread_bps,
                 "corroborated": corroborated, **result}
@@ -312,9 +437,39 @@ class BreakerHaltMixin:
             raise AmmError(str(exc)) from exc
         self._breaker_halt = record
         if record is None:
-            self.halted = False
-            self.halt_reason = None
+            self._halt_reason = None
         return {"kind": "breaker_halt_lift", "symbol": self.symbol,
+                "attesting_operators": attesting_operators,
+                "minute": minute, **result}
+
+    def report_btc_oracle_round(self, spread_bps, corroborated):
+        """Report one BTC oracle round against the systemic halt.
+
+        Two consecutive clean rounds (spread strictly under
+        100 bps, second source corroborating) lift it for
+        every pool/book sharing the state; symbol rounds
+        never lift it and BTC rounds never lift a symbol
+        halt. Malformed inputs raise ``AmmError`` and mutate
+        nothing.
+        """
+        try:
+            result = self._systemic_btc_halt.report_round(
+                spread_bps, corroborated)
+        except ValueError as exc:
+            raise AmmError(str(exc)) from exc
+        return {"kind": "btc_oracle_round", "symbol": self.symbol,
+                "spread_bps": spread_bps,
+                "corroborated": corroborated, **result}
+
+    def lift_btc_breaker_halt(self, attesting_operators, minute):
+        """Lift the systemic halt by 7-of-11 vote after >1 hour."""
+        try:
+            result = self._systemic_btc_halt.vote_lift(
+                attesting_operators, minute)
+        except ValueError as exc:
+            raise AmmError(str(exc)) from exc
+        return {"kind": "btc_breaker_halt_lift",
+                "symbol": self.symbol,
                 "attesting_operators": attesting_operators,
                 "minute": minute, **result}
 
@@ -322,7 +477,8 @@ class BreakerHaltMixin:
 class AmmPool(BreakerHaltMixin):
     """One mASSET/qBTC pool. Amounts are integer minor units."""
 
-    def __init__(self, symbol, oracle_price, concentration=10):
+    def __init__(self, symbol, oracle_price, concentration=10,
+                 systemic_btc_halt=None):
         if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
             raise AmmError(f"bad asset symbol {symbol!r}")
         _require_int(concentration, "concentration")
@@ -339,7 +495,7 @@ class AmmPool(BreakerHaltMixin):
         self.shares = {}
         self.insurance_m = 0
         self.insurance_q = 0
-        self._init_breaker_halt()
+        self._init_breaker_halt(systemic_btc_halt)
 
     # -- views -------------------------------------------------------
 
@@ -448,7 +604,9 @@ class AmmPool(BreakerHaltMixin):
     def update_oracle(self, new_price, corroborated=False,
                       minute=None, oracle_spread_bps=None,
                       fix_delay_minutes=None,
-                      fix_window_minutes=None):
+                      fix_window_minutes=None,
+                      btc_usd_cents=None, btc_corroborated=False,
+                      btc_spread_bps=None):
         """Accept a TWAP update, or trip the circuit breaker.
 
         Any section 5.3 trigger latches the halt and keeps
@@ -484,10 +642,13 @@ class AmmPool(BreakerHaltMixin):
             move_bps, corroborated, minute,
             oracle_spread_bps=oracle_spread_bps,
             fix_delay_minutes=fix_delay_minutes,
-            fix_window_minutes=fix_window_minutes)
+            fix_window_minutes=fix_window_minutes,
+            btc_usd_cents=btc_usd_cents,
+            btc_corroborated=btc_corroborated,
+            btc_spread_bps=btc_spread_bps)
         if trips:
-            trigger, reason = trips[0]
-            return self._trip_breaker_halt(trigger, reason, minute)
+            return self._latch_trips(trips, minute)
+        self._accept_btc_print(btc_usd_cents)
         self.oracle_price = new_price
         if self.total_shares:
             try:

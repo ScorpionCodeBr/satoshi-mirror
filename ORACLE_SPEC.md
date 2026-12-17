@@ -290,8 +290,14 @@ spot and perp books, a BTC trip in either halts
 minting/opening in both, and rounds or a vote reported to
 either lift it for both -- the collateral leg is common to
 the system, not to one book. Unwired books keep a private
-halt (standalone emulation). The AMM pools still take no
-BTC/USD leg input -- the next named slice.
+halt (standalone emulation). The AMM pools take the same
+BTC/USD leg inputs on `update_oracle` (wired 2026-12-17):
+one shared state wired into pools and books halts trading,
+deposits, minting and opening together, exits never halt,
+and the tier router / emulated testnet deployment report
+each BTC round once per shared state, never once per pool.
+The Phase 2 driver does not yet feed a BTC leg or model a
+systemic-halt scenario -- the next named slice.
 
 The same halt-lifting rule binds both AMM pools
 (`prototype/amm.py`, `prototype/amm_ranges.py`, wired
@@ -371,7 +377,8 @@ share count and the NAV per share, never the price per share.
   collateral leg is common to every asset). This is the core residual
   risk, stated in WHITEPAPER.md §12 — which is why BTC/USD gets the
   strongest diversity requirement.
-  Wired in the emulated spot and perp books (2026-12-17): a
-  BTC-leg breaker trip latches the system-wide halt above,
-  and one shared halt state wired into both books halts
-  minting and opening together.
+  Wired in the emulated spot and perp books and both AMM
+  pool shapes (2026-12-17): a BTC-leg breaker trip latches
+  the system-wide halt above, and one shared halt state
+  wired into books and pools halts minting, opening,
+  trading and deposits together; exits never halt.

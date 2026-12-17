@@ -180,7 +180,8 @@ class RangePool(BreakerHaltMixin):
     """One mASSET/qBTC pool of per-LP range positions."""
 
     def __init__(self, symbol, oracle_sqrt_price,
-                 fee_tier_bps=SWAP_FEE_BPS):
+                 fee_tier_bps=SWAP_FEE_BPS,
+                 systemic_btc_halt=None):
         if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
             raise AmmError(f"bad asset symbol {symbol!r}")
         if isinstance(fee_tier_bps, bool) \
@@ -199,7 +200,7 @@ class RangePool(BreakerHaltMixin):
         self.reserve_q = 0
         self.insurance_m = 0
         self.insurance_q = 0
-        self._init_breaker_halt()
+        self._init_breaker_halt(systemic_btc_halt)
 
     # -- views -------------------------------------------------------
 
@@ -342,7 +343,9 @@ class RangePool(BreakerHaltMixin):
     def update_oracle(self, new_sqrt_price, corroborated=False,
                       minute=None, oracle_spread_bps=None,
                       fix_delay_minutes=None,
-                      fix_window_minutes=None):
+                      fix_window_minutes=None,
+                      btc_usd_cents=None, btc_corroborated=False,
+                      btc_spread_bps=None):
         """Accept an oracle update, or trip the circuit breaker.
 
         Any section 5.3 trigger latches the halt and keeps
@@ -377,10 +380,13 @@ class RangePool(BreakerHaltMixin):
             move_bps, corroborated, minute,
             oracle_spread_bps=oracle_spread_bps,
             fix_delay_minutes=fix_delay_minutes,
-            fix_window_minutes=fix_window_minutes)
+            fix_window_minutes=fix_window_minutes,
+            btc_usd_cents=btc_usd_cents,
+            btc_corroborated=btc_corroborated,
+            btc_spread_bps=btc_spread_bps)
         if trips:
-            trigger, reason = trips[0]
-            return self._trip_breaker_halt(trigger, reason, minute)
+            return self._latch_trips(trips, minute)
+        self._accept_btc_print(btc_usd_cents)
         self._oracle_sqrt = new_sqrt
         return True
 

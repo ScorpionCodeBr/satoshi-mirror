@@ -4941,6 +4941,32 @@
   limits: rounds, votes and the clock are caller inputs,
   and the AMM pools still take no BTC/USD leg input -- the
   next named slice. 8 new Python tests (1,129 total).
+- AMM pools wired into the systemic BTC halt (ORACLE_SPEC
+  section 7, 2026-12-17): the honest limit above. Both pool
+  shapes take the books' BTC/USD leg inputs on
+  `update_oracle` (`btc_usd_cents` against the pool's last
+  accepted print, `btc_corroborated`, `btc_spread_bps`;
+  exactly +10% and exactly 100 bps pass) and accept the
+  shared `decisions.SystemicBtcHalt` in their constructors,
+  so one state wired into pools, spot and perp halts
+  trading, deposits, minting and opening together while
+  exits never halt. An update tripping both scopes latches
+  both, each lifting independently (symbol rounds never
+  lift the BTC halt and vice versa); malformed BTC inputs
+  refuse without latching or mutating, even beside a
+  tripping asset move. The tier router broadcasts the BTC
+  inputs and deduplicates BTC rounds/votes per shared state
+  (one broadcast clean round is one round, never one per
+  tier); the emulated testnet deployment owns one venue-wide
+  state wired into every pool (the books' state may be
+  passed in) and reports it in `status()`. Rollback in
+  router/testnet restores the same shared halt object, not
+  a deep copy that would decouple the pool. Honest limits:
+  BTC prints, rounds, votes and the clock are caller inputs
+  (`None` = unreported; the first reported print only sets
+  the reference), and the Phase 2 driver does not yet feed
+  a BTC leg or model a systemic-halt scenario -- the next
+  named slice. 12 new Python tests (1,141 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
