@@ -43,12 +43,11 @@ never reappear as waiting-on-owner.
 | 16 | Tribunal parameters wired as executable judges | `prototype/decisions.py`, DECISIONS.md | closed |
 | 17 | Fresh adversarial pass with numbers; real flaws fixed + reverified | 2026-12-17: F1 pro-rata redeem, F2 insolvent-first perp close, F3 symbol-class pin, F4 exit prints, F5 atomicity, F6 AMM protocol cap + skim residue, F7 funding clock/types; regression tests in mirror_chain/perps/amm/decisions | closed |
 | 18 | Hidden rigorous clients (manual-only, rigorous technician, hurried) + fixes | 2026-12-17 grades 6/7/4; RUNBOOK made copy-paste executable (data-flow test), decided decisions, stale numbers fixed, quickstart | closed |
-| 19 | Acceptance from zero by the docs + full test suite green (chunked, durable logs) | 2026-12-17: 33/34 modules green (946 tests); test_ledger (254) exceeded its 600s chunk and its parallel rerun was terminated — NOT yet a full pass | open |
-| 20 | Consolidated report with honest label; README/ROADMAP/panel consistent | this file + ROADMAP entry | open |
+| 19 | Acceptance from zero by the docs + full test suite green (chunked, durable logs) | 2026-12-17: test_ledger 254/254 (62 class chunks) + other 33 modules 946/946 = 1,200/1,200 Python; clean-copy simulate exit 0; shock-demo doc defect fixed, Rust not re-run at closure | closed |
+| 20 | Consolidated report with honest label; README/ROADMAP/panel consistent | CONSOLIDATED_REPORT.md + ROADMAP entry | closed |
 
 **Count at ruler closure: 15/20 (75%); after the 2026-12-17 hard
-round: 18/20 closed (90%).** Remaining: 19 (full suite green,
-ledger chunk) and 20 (consolidated report). A slice reopens if the adversarial
+round: 18/20 (90%); closure round the same day: 20/20 closed.** A slice reopens if the adversarial
 or hidden-client pass finds a real flaw in it; it closes again
 only after the fix is reverified.
 

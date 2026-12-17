@@ -72,11 +72,15 @@ below and RUNBOOK.md section 6.
 ## Run
 
 Quickstart (from the repo root): `python3 simulate.py` (the
-math reference, seconds), `python3 prototype/wp6_shock_demo.py`
-(the WP6 shock demo, no Signet needed), and the operator
-sequence in [RUNBOOK.md](RUNBOOK.md). Verify:
+math reference, seconds, stdlib only), then the WP6 shock demo
+`python3 prototype/wp6_shock_demo.py` (no Signet needed, but it
+verifies a real ML-DSA-65 authorisation, so first build the Rust
+helper: `(cd prototype && cargo build --bin mirror-mldsa)`), and
+the operator sequence in [RUNBOOK.md](RUNBOOK.md). Verify (the
+cargo commands run in `prototype/`, where `Cargo.toml` lives):
 
 ```bash
+cd prototype
 cargo test            # 72 tests, all passing
 cargo clippy --all-targets
 cargo fmt --check

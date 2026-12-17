@@ -8,7 +8,7 @@ against bitcoin locked on Bitcoin L1. No underlying asset is bought or
 custodied. The synthetic tracks the public price, settles in bitcoin,
 and lives in your wallet.
 
-> **Status: Design v0.1 + working prototype — not deployed, not audited, no token exists, no real funds.**
+> **Status: v1.0 closed on its 20-slice ruler (2026-12-17, [report](CONSOLIDATED_REPORT.md)) — 100% of design/engine/simulations, NOT a product: not deployed, not audited, no token exists, no real funds, adoption zero.**
 > What exists today: a manifesto and paper (the design), a
 > verified simulation (`simulate.py`), a Phase 1 prototype
 > whose full mint/burn round trips ran on Bitcoin **Signet**
@@ -135,14 +135,19 @@ survival table in WHITEPAPER.md §3.4 shows exactly what each tier
 survives. There is no live deployment, no audit, and no guarantee the
 numbers hold in production. Supply is phased in per-asset caps —
 US$ 100k, then US$ 1M, then US$ 10M — only after audits and clean
-operating history, and only once the 5% insurance fund is seeded.
+operating history, and only once that class's 5% insurance
+sub-fund is seeded (per asset class, DECISIONS.md §5).
 See [WHITEPAPER.md](WHITEPAPER.md) §12 and [RISKS.md](RISKS.md).
 
 ## Run it (quickstart)
 
 ```bash
-python3 simulate.py                  # math reference, seconds
-python3 prototype/wp6_shock_demo.py  # shock demo, no Signet needed
+python3 simulate.py                  # math reference, seconds, stdlib only
+# Shock demo (no Signet needed, but it verifies a real ML-DSA-65
+# authorisation, so build the Rust helper first — Rust/cargo via
+# https://rustup.rs; see prototype/RUNBOOK.md section 1):
+(cd prototype && cargo build --bin mirror-mldsa)
+python3 prototype/wp6_shock_demo.py
 # Smoke tests (about a minute or less):
 python3 -m unittest tests.test_runbook tests.test_simulate
 # Full suite: over a thousand tests and SLOW (crypto/ledger
@@ -177,6 +182,7 @@ covering a gap to CR 95% exactly on a US$ 1M supply, and the AMM swap
 | [RISKS.md](RISKS.md) | Full risk register |
 | [ROADMAP.md](ROADMAP.md) | Phases 0–5 and hard gates |
 | [V1_RULER.md](V1_RULER.md) | Closed v1.0 ruler: 20 named slices, evidence, honest label |
+| [CONSOLIDATED_REPORT.md](CONSOLIDATED_REPORT.md) | v1.0 closure report (20/20 on the closed ruler, not a product): evidence, who pays, honest comparison, post-v1.0 observation |
 | [PHASE1_PLAN.md](PHASE1_PLAN.md) | Phase 1 qBTC prototype plan: Signet, mSPY + mAAPL, demo-sized mints, P2WSH variant |
 | [README.md](README.md) | This file |
 | [simulate.py](simulate.py) | Collateral + mint + cost simulation (verified) |

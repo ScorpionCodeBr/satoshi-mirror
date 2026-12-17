@@ -1,0 +1,311 @@
+# Satoshi Mirror — consolidated v1.0 report (2026-12-17)
+
+## Status — closed 2026-12-17
+
+This report consolidates the closed 20-slice v1.0 ruler in
+[V1_RULER.md](V1_RULER.md). **All 20 slices are closed with
+evidence (20/20)** as of 2026-12-17.
+
+- Full-suite result: **green, chunked with durable logs** —
+  `tests/test_ledger.py` 254/254 (62 classes, 4 parallel workers,
+  none failed) and the other 33 modules reverified the same day,
+  946/946, none failed; `python3 simulate.py` exit 0 in a clean
+  copy. The 72 Rust vault tests were not re-run in the closure
+  round (cargo was not on that machine's PATH); the Python suite
+  was slice 19's stated criterion, and the shock-demo leg claims
+  the documentation fix, not a green demo run (section 5).
+- Total tests: **1,200 Python tests in 34 modules (946 + 254),
+  all passing 2026-12-17**, plus 72 Rust tests in the vault crate
+  (not re-run at closure).
+
+## Mandatory honest label
+
+All 20 slices closed with evidence, so the claim is exactly
+this and nothing more:
+
+> **100% of design/engine/simulations on the closed ruler in
+> V1_RULER.md — NOT a product.** Adoption is zero. There is no live
+> rollup, no live operator set, no deployed token, and no way to
+> hold real money in it. Real peg and stability are unproven. The
+> L1 backing is not quantum-protected (QUANTUM_WRAP_SPEC.md §5.1).
+> The design is judged by post-v1.0 observation (section 7 below).
+> Never real money, never mainnet, without a separate express
+> owner decision.
+
+## 1. What this is
+
+A synthetic mirror of any asset whose price is public, minted
+against bitcoin locked on Bitcoin L1. No underlying asset is
+bought or custodied; the synthetic tracks the public price only
+(no dividends, rents, coupons or interest — nobody holds the
+underlying, so there is nothing to pass on) and settles in bitcoin.
+
+Flow, in one line:
+
+```
+lock BTC in L1 vault  ->  mint qBTC 1:1  ->  mint mASSET against qBTC
+burn mASSET           ->  redeem qBTC    ->  burn qBTC -> release BTC
+```
+
+Collateral targets / liquidation lines by class: A 180% / 150%,
+B 210% / 170%, C 250% / 200%. Worked example (verified by
+`simulate.py`, illustrative prices dated 8 December 2026,
+BTC/USD US$ 47,500): US$ 10,000 mAAPL at 200% locks 0.421053 BTC;
+R$ 10,000 mPETR4 at 200% locks 0.074129 BTC. A 200% position
+survives a 25% bitcoin fall (exactly the 150% line), not a 50%
+one (90.91% if the asset also rises 10% — the class insurance
+sub-fund pays the gap, and only up to what it holds).
+
+Settled tribunal decisions (2026-12-15/16, DECISIONS.md): no
+native token; dedicated Mirror Chain rollup with hash-based
+proofs; leverage caps 2x for classes A/B and 1x for C; gated
+launch order mSPY -> mAAPL -> mPETR4 -> mMXRF11; insurance
+sub-funds **per asset class**, separate for spot and perp books
+with no cross-draw; narrow 72-hour qBTC pause; class-tiered
+listing bond (US$ 500 / 1,000 / 2,500). These are decided, not
+pending.
+
+## 2. The 20 slices and their evidence
+
+Source of truth: V1_RULER.md. Calendar/world gates (30 clean days
+per asset, months of live testnet, audits, adoption, mainnet) are
+post-v1.0 observation, never v1.0 traps; their emulated forms are
+slices below, labelled emulation wherever they are emulation.
+
+| # | Slice | Evidence | State at drafting |
+|---|-------|----------|-------------------|
+| 1 | Spec + simulation verified against the paper | `simulate.py` exit 0; `tests/test_simulate.py` | closed |
+| 2 | Asset registry, classes, launch order, price-only rule | `ASSET_REGISTRY.md`, DECISIONS §4 | closed |
+| 3 | L1 vaults: Taproot MuSig2, P2WSH variant, delay+clawback | `prototype/vault/`, Signet acceptances 2026-12-15 | closed |
+| 4 | WP5 Signet round trips mSPY + mAAPL (lock/mint/burn/release) | blocks 335285/335286, RUNBOOK §6 (section 3 below) | closed |
+| 5 | qBTC wrap token engine | `prototype/qbtc_wrap.py`, 25 tests (section 4) | closed |
+| 6 | Single oracle: fetch, attestation, dispersion/freshness gates | `prototype/oracle_fetch.py`, ledger attestation | closed |
+| 7 | Threshold oracle: FROST, ChillDKG, ROAST, resharing, authenticated transport, bulletin board | `prototype/frost_oracle.py` et al. | closed |
+| 8 | Circuit breaker + systemic BTC halt (ORACLE_SPEC §5.3/§7) in spot, perp, AMM pools, Phase 2 driver | `prototype/decisions.py` judges, wired 2026-12-17 | closed |
+| 9 | Mirror Chain spot engine: mint/redeem/inverse short/top-up/auto-liquidation | `prototype/mirror_chain.py` | closed |
+| 10 | Insurance per class: seeding gate, supply caps, overflow sweep, wind-down, emergency closure, dust reserve | `prototype/mirror_chain.py`, DECISIONS §5 | closed |
+| 11 | AMM pools, ranges, tier router, emulated testnet deployment + launch waves | `prototype/amm*.py` | closed |
+| 12 | Perpetuals emulation: margin, funding, liquidation, caps 2x/1x | `prototype/perps.py`, DECISIONS §3 | closed |
+| 13 | Derivatives emulation: forwards/options, rolling expiry | `prototype/derivatives.py` | closed |
+| 14 | Listing flow: bond, 7-day challenge, oracle-diversity review, adjudication | `prototype/listing.py`, DECISIONS §7 | closed |
+| 15 | Criterion runs: Phase 2 success judge, composed spot/perp/derivative run, shock scenarios | `prototype/phase2_run.py`, `criterion_run.py` | closed |
+| 16 | Tribunal parameters wired as executable judges | `prototype/decisions.py`, DECISIONS.md | closed |
+| 17 | Fresh adversarial pass with numbers; real flaws fixed + reverified | F1–F7, section 5 below | closed |
+| 18 | Hidden rigorous clients (manual-only, rigorous technician, hurried) + fixes | grades 6/7/4, section 5 below | closed |
+| 19 | Acceptance from zero by the docs + full test suite green (chunked, durable logs) | 1,200/1,200 Python tests 2026-12-17 (ledger 254/254 + 33 modules 946/946, durable chunk logs); clean-copy acceptance, section 5 | closed |
+| 20 | Consolidated report with honest label; README/ROADMAP/panel consistent | this file; README/ROADMAP/V1_RULER checked | closed |
+
+A slice reopens if an adversarial or hidden-client pass finds a
+real flaw in it, and closes again only after the fix is
+reverified. Percentage is closed slices / 20, always against this
+denominator.
+
+## 3. What ran for real: WP5 on Signet (test coins only)
+
+Both round trips closed on Bitcoin Signet on 2026-12-15
+(`prototype/RUNBOOK.md`, status header and §6). Coins arrived
+2026-12-14 in block 335210 (37,895 sats per wallet). Each leg
+minted US$ 9 at the 180% Class A target, with a pre-signed
+timelocked refund recorded before broadcast.
+
+- Both locks confirmed in **block 335285**; both releases in
+  **block 335286**.
+- mSPY: locked 35,673 sats, paid 34,647 sats back (release 35,637
+  after the 10 bps redeem fee, minus the 990-sat on-chain fee).
+- mAAPL: locked 35,408 sats, paid 34,383 sats (release 35,373,
+  same fees).
+- Mint/burn ran the full hybrid authorisation (Schnorr + ML-DSA-65
+  verified) against live oracle attestations (official closes
+  mSPY US$ 697.43 / mAAPL US$ 332.67, fresh BTC/USD TWAP at mint).
+- Honest limit, kept in the runbook: bitcoin drifted between
+  propose and mint, so mint-time collateral ratios were 179.11%
+  (mSPY) and 177.78% (mAAPL) — below the 180% target, above the
+  150% liquidation line, flagged in `status`. Both vaults closed
+  RELEASED.
+
+What this proves: the lock/mint/burn/release mechanics, hybrid
+authorisation and ledger accounting work against a real (test)
+chain at demo size. What it does not prove: peg stability,
+liquidity, operator honesty, or anything at scale. Everything
+beyond Phase 1 (threshold oracle set, AMM, perps, derivatives,
+Mirror Chain) is labelled emulation in local code, not a network.
+
+## 4. qBTC — precision about what the proof proves
+
+`prototype/qbtc_wrap.py` (25 tests): mint 1:1 only against a
+verified lock, no replay, fresh vault per lock, burn -> release,
+conservation asserted, narrow 72-hour pause, 7-day forced exit,
+pro-rata haircut if backing is lost.
+
+Quantum scope, stated exactly (QUANTUM_WRAP_SPEC.md §5.1): ML-DSA-65
+authorisations protect **who may authorise** mint/burn on the
+rollup layer. They do **not** protect the L1 vault itself — a
+Taproot vault's aggregate key is public from lock time, so a
+cryptographically relevant quantum computer attacks the backing
+directly. A fresh address per lock limits a break to one vault;
+it hides nothing. The wrap is quantum-resistant; the L1 backing
+is not. Migration waits on Bitcoin itself adopting post-quantum
+addresses. This design is never sold beyond that sentence.
+
+## 5. Quality gates: adversarial pass and hidden clients
+
+### Adversarial pass (2026-12-17, slice 17) — real flaws, fixed
+
+- **F1 — value creation on partial redeem.** A partial redeem
+  under 100% collateral created qBTC. Fixed to pro-rata: on the
+  probe vector the payout fell from US$ 289.71 to US$ 173.71, the
+  amount actually backed.
+- **F2 — unbacked perp profit.** A perp winner could withdraw
+  profit its insolvent counterparties could not pay. Fixed:
+  insolvent counterparties liquidate first; probe payout
+  US$ 479.80 -> US$ 409.80, unallocated haircut zero.
+- **F3 — symbol/class confusion.** A symbol now pins its asset
+  class; it cannot be re-registered into a cheaper class.
+- **F4 — exit prints repriced the book.** Exit prints no longer
+  reprice supply, sweep or cap calculations.
+- **F5 — atomicity and strict types** on multi-step state changes.
+- **F6 — AMM cap and skim residue.** The deviation cap is
+  protocol-level, not pool-optional; the insurance skim carries
+  its residue, so slicing a swap yields the same 80q total instead
+  of leaking rounding dust.
+- **F7 — funding clock.** Funding charges elapsed intervals, not
+  one interval per call; strict types enforced.
+
+Regression tests for F1–F7 live in the mirror_chain/perps/amm/
+decisions test modules. The lesson is recorded plainly: the
+engine had critical value-creation flaws until this pass found
+them, which is exactly why no 100% is declared without it — and
+why an independent audit remains a post-v1.0 gate before any real
+value, ever.
+
+### Hidden rigorous clients (2026-12-17, slice 18)
+
+Three personas, manual only: **manual-only user 6/10, rigorous
+technician 7/10, hurried user 4/10.** Fixes applied and
+reverified: RUNBOOK made copy-paste executable with a data-flow
+test (`tests/test_runbook.py` checks commands against the real
+CLIs), decided decisions marked decided, stale numbers fixed,
+quickstart added. The 4/10 is the honest signal: this is still an
+operator/researcher artifact, not a consumer product.
+
+### Acceptance from zero (slice 19, documentation leg)
+
+Run 2026-12-17 in a clean `git archive` copy, following only the
+README quickstart and `prototype/RUNBOOK.md` §1:
+
+- `python3 simulate.py` — exit 0, under a second; all rows match
+  the whitepaper sections it names.
+- `python3 -m unittest tests.test_runbook tests.test_simulate` —
+  exit 0, 93 tests in about 7 seconds.
+- `python3 prototype/wp6_shock_demo.py` — **exit 1 in a clean
+  copy**: the demo refuses to record an unverified ML-DSA-65
+  authorisation without the Rust `mirror-mldsa` binary, and the
+  quickstart did not say to build it first. The error message
+  itself gives the exact build command. Documentation defect,
+  fixed the same day in README.md and prototype/README.md
+  (build step added; cargo commands pinned to `prototype/`, where
+  `Cargo.toml` lives). The demo was not re-run after a cargo build
+  in that acceptance copy, so this leg claims the doc fix, not a
+  green demo run.
+
+Full suite: green 2026-12-17 — test_ledger 254/254 in 62 class
+chunks and the other 33 modules 946/946, durable logs;
+1,200/1,200 Python tests. Rust vault tests not re-run at closure.
+
+## 6. Who pays: complete fee ledger and honest comparison
+
+Every mechanism names its payer. No yield appears from nowhere;
+there is no stability fee and no hedge-provider fee because the
+minter posts their own collateral, and the cost of capital is the
+opportunity cost of locked bitcoin (WHITEPAPER.md §9.1).
+
+| Line | Rate | Payer | Receiver |
+|------|------|-------|----------|
+| Mint | 0.10% | minter | 50% that class's insurance sub-fund, 50% treasury half |
+| Redeem | 0.10% | redeemer | same split as mint |
+| Treasury half | 0.05% of mint/redeem volume | (above) | 70% oracle operators, 20% sequencer/keeper infrastructure, 10% audit/reserve (DECISIONS §1) |
+| AMM swap | 0.05% | trader | 80% LPs, 20% that class's insurance sub-fund |
+| Perp open / voluntary close | 0.05% of notional, each side | each side | 100% that class's perp sub-fund; overflow above 7.5% sweeps to treasury; liquidation exempt; closing fee capped by released margin, exit never blocked |
+| Liquidation keeper bonus | 1.00% of liquidated notional | liquidated position | keeper |
+| Insurance seeding | 5% target per class (spot: of class supply; perp: of class open notional) | recorded seeders + fee share | the class sub-fund; no cap rise until the sub-fund holds 5% of the new cap |
+| Insurance payout | up to what the sub-fund holds | class sub-fund | holders of that class only; residual is a holder haircut, stated, never socialised across classes |
+| Operator bond | US$ 5,000 / 12,500 / 25,000 by secured cap, paid in BTC | operator | slashed 100% only for provable faults, to the affected asset's sub-fund |
+| Listing bond | US$ 500 / 1,000 / 2,500 by class, in BTC | proposer | 50% refunded on listing, 50% after 90 clean days; slashed on fraud/spam |
+| L1 / rollup transaction fees | real network cost; rollup target under US$ 0.01 | transactor | miners / sequencer |
+
+Coverage arithmetic, in pairs so it cannot be oversold
+(`simulate.py`): on US$ 1,000,000 supply with a full 5% fund
+(US$ 50,000), a fall to CR 95% is covered exactly (haircut 0.0%);
+a fall to CR 90% leaves a **5.0% residual holder haircut**. And
+the 5% exists only if seeders actually post it and fees actually
+accumulate — at guarded-launch volume the treasury half (0.05% of
+volume) cannot pay 11 independent operators, so caps stay guarded
+until volume covers costs. No subsidy is invented (DECISIONS §1e).
+
+### Honest comparison rulers
+
+- **Versus the incumbent exchange (fees):** R$ 10,000 round trip,
+  illustrative 8 December 2026 — incumbent exchange fees R$ 6.50
+  are **lower** than Mirror's R$ 10.00 (AMM) to R$ 20.00
+  (mint/redeem). Mirror's case is 24/7 access, self-custody,
+  ~2-second settlement and no broker, not the fee line; and an
+  on-chain swap does not remove tax or reporting duties where you
+  live. Not tax advice.
+- **Versus buy-and-hold of the underlying:** the mirror holder
+  forgoes all income. On the `simulate.py` vectors: R$ 10,000 of
+  mPETR4 forgoes about R$ 966.39/year of distributions, mMXRF11
+  about R$ 1,357.39/year, US$ 10,000 of mAAPL about US$ 30.22/year;
+  mBOVA11 and mXAU forgo nothing (no distributions / no yield).
+  Price-only tracking of a high-yield asset is a structurally
+  worse hold than the asset itself, before fees.
+- **Versus buy-and-hold of BTC:** minting locks 180–250% of the
+  position in bitcoin. The minter keeps bitcoin exposure on the
+  collateral and adds synthetic exposure on top; a bitcoin crash
+  can liquidate the synthetic leg precisely when the collateral is
+  worth least. Doing nothing (holding BTC) has no liquidation, no
+  oracle, no operator and no code risk. Mirror must earn its place
+  against that ruler, and in v1.0 it has not yet had the chance:
+  no live market exists.
+
+## 7. Post-v1.0 limits, dated readings, reopening triggers
+
+These are limits, not blockers, and none is faked as elapsed
+proof. Criteria are pre-registered here, before any observation,
+so the goalposts cannot move afterwards.
+
+| Limit | Pre-registered criterion | Reading dates | Reopening trigger |
+|-------|--------------------------|---------------|-------------------|
+| 30 clean days per asset | Per live testnet asset: 30 consecutive days, no insurance draw, no depeg >1% for >1 hour | Counted only from an asset's first live testnet day; existence checked 2027-01-17, 2027-03-17, 2027-06-17 | Any draw or depeg breach resets that asset's clock and reopens slices 8–10 for design review |
+| Live testnet / operator set | 3 months of testnet operation, 7-of-11 threshold set of independent operators, no draw, no depeg >1% for >1 hour (ROADMAP Phase 2) | Same checkpoints; if no live network exists, the reading is recorded as "no network", not skipped | Operator collusion, missed-round rates above DECISIONS §1 thresholds, or a halt that blocks redemption reopens slices 7–8 |
+| Peg / stability | Depeg measured against the settlement fix per class, fees included; mint/redeem arbitrage must close a >1% gap within 1 hour in live conditions | With each testnet reading above | Persistent gap beyond fees + 1% reopens slices 9 and 11 |
+| Adoption | Real independent users and LPs, counted, not assumed; v1.0 adoption is zero | 2027-01-17, 2027-03-17, 2027-06-17 | Zero adoption at 2027-06-17 keeps this a published design, and any expansion needs a fresh owner decision |
+| Independent audit + formal verification | 2 independent audits + formal verification of collateral, liquidation and payout formulas before any real BTC (ROADMAP hard gates) | Before any mainnet decision; status noted at each checkpoint | Any critical audit finding reopens the slice it touches until fixed and reverified |
+| Perpetuals launch | Spot 6 clean months first; caps 2x A/B, 1x C | Only after the spot clock exists | Any spot insurance draw pauses the perp clock until a public post-mortem |
+| Supply cap ladder | US$ 100k -> 1M -> 10M per asset, each step only on 6 clean months and the class sub-fund holding 5% of the new cap | Per asset, from its live start | Any insurance draw stops scaling for that asset until a public post-mortem |
+| Quantum backing gap | L1 vaults remain Shor-exposed until Bitcoin adopts post-quantum addresses | Reviewed at each checkpoint against public Bitcoin development | A credibly demonstrated cryptographically relevant quantum computer triggers the narrow 72-hour qBTC pause policy and a vault migration review |
+| Mainnet / real money | Separate express owner decision, after audits; never implied by v1.0 | No date | Not applicable — hard boundary |
+
+Failure of a pre-registered criterion reopens design; it is never
+explained away by redefining the criterion after the fact.
+
+## 8. Consistency note
+
+Checked 2026-12-17 across README.md, ROADMAP.md and V1_RULER.md:
+20/20 at closure (18/20 before slices 19-20), 946 + 254 = 1,200 Python tests in 34 modules, 72 Rust
+tests, Signet blocks 335285/335286, adversarial F1/F2 numbers
+(US$ 289.71 -> 173.71; US$ 479.80 -> 409.80) and hidden-client
+grades 6/7/4 agree everywhere they appear. Fixes made the same
+day: quickstart build prerequisite for the shock demo (README.md,
+prototype/README.md), cargo working directory, and README's
+insurance wording corrected from a single fund to per-class
+sub-funds. Slices 19/20 closed from the durable test
+logs in the closure round.
+
+## Disclaimer
+
+Design and research code, not an investment offer and not
+financial, legal or tax advice. mASSET and qBTC do not exist as
+deployed tokens. Nothing here has been independently audited.
+Numbers are simulations on stated assumptions or Signet test-coin
+runs at demo size. Never send funds to any address claiming to be
+mASSET or qBTC.

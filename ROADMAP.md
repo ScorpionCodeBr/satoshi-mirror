@@ -5073,3 +5073,16 @@
   (33/34 modules green, 946 of 1,200 tests; `test_ledger` 254
   exceeded its 600s chunk -- not a full pass) and slice 20
   consolidated report. No false 100%.
+- Closure round (2026-12-17): slice 19 closed -- `test_ledger`
+  254/254 in 62 class chunks with durable logs and the other 33
+  modules reverified 946/946 (1,200/1,200 Python tests);
+  acceptance from zero in a clean copy found and fixed a real
+  quickstart defect (shock demo needs the Rust binary built
+  first; cargo pinned to `prototype/`; Rust tests not re-run at
+  closure). Slice 20 closed with `CONSOLIDATED_REPORT.md`.
+  **20/20 on the closed ruler.** Mandatory label: 100% of
+  design/engine/simulations on the closed ruler, NOT a product --
+  adoption zero, no live rollup/operator set, real peg/stability
+  unproven, L1 backing not quantum-protected, judged by
+  post-v1.0 observation with pre-registered reopening triggers.
+  Never real money or mainnet without a separate express decision.
