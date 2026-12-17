@@ -123,10 +123,24 @@ the events themselves, under the decided parameters
   first mint has no reference and is accepted (its print is
   the oracle layer's attestation problem, not the breaker's).
   Honest limits: the 5-minute window and corroboration are
-  caller inputs, as in ``amm.py``; the BTC/USD leg has no
-  breaker here (its diversity requirement lives in the oracle
-  layer, section 5.1); the perp book's mirror is the next
-  named slice.
+  caller inputs, as in ``amm.py``.
+- BTC/USD circuit breaker (same section 5.3, the collateral
+  leg): the asset print is only half the mint price -- an
+  inflated BTC/USD print shrinks the qBTC collateral a mint
+  posts for the same USD debt, opening undercollateralised
+  against the section 3 target. A mint (long or short) whose
+  BTC/USD print moved strictly more than 10% from the last
+  accepted mint's BTC print (one global reference, not per
+  symbol) is refused unless the caller corroborates the BTC
+  leg itself (``btc_corroborated=True``: a second independent
+  source or the window elapsed -- section 5.1's exchange set).
+  Asset corroboration (e.g. an ex-date drop) never corroborates
+  the BTC leg, and vice versa. The reference moves only on an
+  accepted mint, never on redeem/liquidation; exits are never
+  breaker-blocked; a refused mint mutates nothing; the first
+  mint has no reference. Honest limits: window/corroboration
+  are caller inputs; the perp book's BTC leg is the next named
+  slice.
 - Per-class supply caps with the seeding gate (DECISIONS.md
   section 5): a mint (long or short) that would take the class's
   open debt at current prices above its cap is refused with state
@@ -227,6 +241,9 @@ class MirrorChain:
         # Circuit-breaker reference: symbol -> last accepted mint
         # print. Exits never move it (see module docstring).
         self._breaker_ref_cents = {}
+        # BTC/USD breaker reference: last accepted mint's BTC
+        # print, global across symbols. Exits never move it.
+        self._breaker_btc_ref_cents = None
         # Logical hour the class last became empty, or None while
         # live / never opened / unknown (emptied without an hour):
         # wind-down needs proof, as in the perp book.
@@ -752,22 +769,24 @@ class MirrorChain:
     # -- lifecycle ------------------------------------------------
     def mint(self, owner, symbol, asset_class, value_cents,
              btc_usd_cents, asset_usd_cents, hour=None,
-             corroborated=False):
+             corroborated=False, btc_corroborated=False):
         """Lock target-CR collateral, pay the mint fee, open a long.
 
         ``value_cents`` is the mASSET notional minted. The minter
         supplies collateral plus fee from outside; both are booked
         as inflow. ``corroborated`` is the section 5.3 breaker
-        input (second independent source / window elapsed /
-        ex-date drop). Returns the new position id.
+        input for the asset leg (second independent source /
+        window elapsed / ex-date drop); ``btc_corroborated`` is
+        the same input for the BTC/USD collateral leg. Returns
+        the new position id.
         """
         return self._mint(owner, symbol, asset_class, value_cents,
                           btc_usd_cents, asset_usd_cents, "long", hour,
-                          corroborated)
+                          corroborated, btc_corroborated)
 
     def mint_short(self, owner, symbol, asset_class, value_cents,
                    btc_usd_cents, asset_usd_cents, hour=None,
-                   corroborated=False):
+                   corroborated=False, btc_corroborated=False):
         """Inverse mint (section 7.3): open a 1x short position.
 
         Same collateral, fee and tiers as a long; the position's
@@ -777,11 +796,11 @@ class MirrorChain:
         """
         return self._mint(owner, symbol, asset_class, value_cents,
                           btc_usd_cents, asset_usd_cents, "short", hour,
-                          corroborated)
+                          corroborated, btc_corroborated)
 
     def _mint(self, owner, symbol, asset_class, value_cents,
               btc_usd_cents, asset_usd_cents, side, hour=None,
-              corroborated=False):
+              corroborated=False, btc_corroborated=False):
         D._check_class(asset_class)
         self._check_hour(hour)
         if asset_class in self._closed_classes:
@@ -815,6 +834,20 @@ class MirrorChain:
                 f"{reference} cents without corroboration; "
                 "circuit breaker halts minting, exits open "
                 "(WHITEPAPER.md section 5.3)")
+        if not isinstance(corroborated, bool) \
+                or not isinstance(btc_corroborated, bool):
+            raise MirrorChainError(
+                "corroborated and btc_corroborated must be bools")
+        btc_reference = self._breaker_btc_ref_cents
+        if btc_reference is not None and not btc_corroborated \
+                and D.circuit_breaker_tripped(btc_reference,
+                                              btc_usd_cents):
+            raise MirrorChainError(
+                f"BTC/USD print {btc_usd_cents} cents moved more "
+                f"than 10% from the last accepted mint print "
+                f"{btc_reference} cents without corroboration; "
+                "circuit breaker halts minting, exits open "
+                "(WHITEPAPER.md section 5.3)")
         if self.paused:
             raise MirrorChainError("minting halted by emergency pause")
         if value_cents <= 0:
@@ -841,6 +874,7 @@ class MirrorChain:
         self._in += collateral + fee
         self._last_asset_cents[symbol] = asset_usd_cents
         self._breaker_ref_cents[symbol] = asset_usd_cents
+        self._breaker_btc_ref_cents = btc_usd_cents
         pid = self._next_pid
         self._next_pid += 1
         self.positions[pid] = Position(

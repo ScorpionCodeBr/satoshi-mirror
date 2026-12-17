@@ -430,8 +430,16 @@ a refused open cannot settle the existing book's variation
 margin at the suspect print either. The reference print moves
 only on an accepted mint/open, never on an exit — a dust redeem
 or close at a manipulated print must not reset the reference and
-unlock a large mint or open there. The 5-minute window and
-corroboration are caller inputs in the emulation.
+unlock a large mint or open there. The BTC/USD collateral leg
+carries the same breaker in the spot book: a mint whose BTC/USD
+print moved more than 10% from the last accepted mint's BTC
+print (one global reference) is refused unless the BTC leg
+itself is corroborated — an inflated BTC print would otherwise
+shrink the qBTC collateral posted for the same USD debt and
+open undercollateralised, and asset corroboration (an ex-date
+drop) never corroborates the BTC leg. The perp book's BTC leg
+is the next named slice. The 5-minute window and corroboration
+are caller inputs in the emulation.
 
 ### 5.4 Corporate actions: price only — no income
 

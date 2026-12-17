@@ -868,3 +868,83 @@ class CircuitBreaker(unittest.TestCase):
         # A different symbol has its own (empty) reference.
         self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, 999_999)
         self.chain.conservation_check()
+
+
+class BtcCircuitBreaker(unittest.TestCase):
+    """WHITEPAPER.md section 5.3 on the BTC/USD collateral leg.
+
+    Hand literals: seed BTC print US$ 47,500.00 (4,750,000
+    cents). Exactly +10% is 5,225,000 and exactly -10% is
+    4,275,000; one cent beyond either trips. Asset print held
+    at SPY throughout, so only the BTC leg can refuse.
+    """
+
+    def setUp(self):
+        self.chain = MirrorChain()
+        self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+
+    def test_exactly_ten_percent_mints_one_cent_beyond_refused(self):
+        self.chain.mint("bob", "mSPY", "A", VALUE, 5_225_000, SPY)
+        # Reference now 5,225,000; -10% exactly is 4,702,500.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("carol", "mSPY", "A", VALUE,
+                            4_702_499, SPY)
+        self.chain.mint("carol", "mSPY", "A", VALUE, 4_702_500,
+                        SPY)
+        self.chain.conservation_check()
+
+    def test_inflated_btc_print_refused_and_mutates_nothing(self):
+        # +20% BTC print would post 1/1.2 of the target-CR qBTC.
+        before = (len(self.chain.positions), self.chain.treasury,
+                  self.chain.insurance["A"], len(self.chain.events))
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("mallory", "mSPY", "A", VALUE,
+                            5_700_000, SPY)
+        after = (len(self.chain.positions), self.chain.treasury,
+                 self.chain.insurance["A"], len(self.chain.events))
+        self.assertEqual(before, after)
+        # Reference still 4,750,000: exactly +10% mints.
+        self.chain.mint("bob", "mSPY", "A", VALUE, 5_225_000, SPY)
+        self.chain.conservation_check()
+
+    def test_asset_corroboration_never_corroborates_btc_leg(self):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
+                            SPY, corroborated=True)
+        # The BTC leg's own corroboration accepts and resets:
+        # -10% exactly from 5,700,000 is 5,130,000.
+        self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000, SPY,
+                        btc_corroborated=True)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("carol", "mSPY", "A", VALUE,
+                            5_129_999, SPY)
+        self.chain.mint("carol", "mSPY", "A", VALUE, 5_130_000,
+                        SPY)
+        self.chain.conservation_check()
+
+    def test_short_gated_and_reference_is_global(self):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint_short("bob", "mSPY", "A", VALUE,
+                                  4_274_999, SPY)
+        # A tier-mate with no asset reference is still judged
+        # against the global BTC reference.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mAAPL", "A", VALUE, 5_700_000,
+                            999_999)
+        self.chain.conservation_check()
+
+    def test_exit_at_manipulated_btc_print_never_resets(self):
+        pid = next(iter(self.chain.positions))
+        self.chain.redeem(pid, 100, 5_700_000, SPY)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("mallory", "mSPY", "A", VALUE,
+                            5_700_000, SPY)
+        self.chain.conservation_check()
+
+    def test_non_bool_corroboration_refused(self):
+        for kwargs in ({"corroborated": 1},
+                       {"btc_corroborated": "yes"}):
+            with self.assertRaises(MirrorChainError):
+                self.chain.mint("bob", "mSPY", "A", VALUE, BTC,
+                                SPY, **kwargs)
+        self.chain.conservation_check()

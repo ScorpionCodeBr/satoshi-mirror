@@ -4740,6 +4740,25 @@
   reference, the BTC/USD leg has no breaker here, funding's
   mark premium keeps its own proposed clamp. 6 new Python
   tests (1,047 total).
+- Spot BTC/USD circuit breaker wired (2026-12-17): the asset
+  print is only half the mint price -- an inflated BTC/USD
+  print shrinks the qBTC collateral a mint posts for the same
+  USD debt, opening undercollateralised against the section 3
+  target, and neither spot nor perp breaker judged that leg.
+  Now a spot mint (long or short) whose BTC/USD print moved
+  strictly more than 10% from the last accepted mint's BTC
+  print (one global reference, not per symbol) is refused with
+  state unchanged unless the caller corroborates the BTC leg
+  itself (`btc_corroborated=True`); asset corroboration never
+  corroborates the BTC leg and vice versa. Exactly +/-10%
+  mints, one cent beyond trips (reference US$ 47,500.00:
+  5,225,000 mints, 5,225,001 refused, 4,275,000 mints,
+  4,274,999 refused). The reference moves only on an accepted
+  mint, never on redeem/liquidation; exits are never
+  breaker-blocked; non-bool corroboration inputs are refused.
+  Honest limits: window/corroboration are caller inputs, the
+  first mint has no reference, and the perp book's BTC leg is
+  the next named slice. 6 new Python tests (1,053 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
