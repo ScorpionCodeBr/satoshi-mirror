@@ -4926,6 +4926,21 @@
   BTC halt does not halt the perp book; cross-book wiring
   is a launch integration), and the AMM pools take no
   BTC/USD leg input. 10 new Python tests (1,121 total).
+- Cross-book systemic BTC halt wired (2026-12-17): the
+  honest limit above. The system-wide BTC halt is now one
+  shared state (`decisions.SystemicBtcHalt`): wiring the
+  same instance into the spot and perp books (constructor
+  `systemic_btc_halt=`, exposed as `book.systemic_btc_halt`)
+  makes a BTC-leg trip in either book halt minting/opening
+  in both, and clean BTC rounds or a 7-of-11 vote reported
+  to either book lift it for both; transitions reuse the
+  same judges, so the rules cannot drift between books.
+  Symbol halts stay per book, unwired books keep a private
+  halt, malformed wiring is refused by both constructors,
+  and the shared state rejects asset-leg triggers. Honest
+  limits: rounds, votes and the clock are caller inputs,
+  and the AMM pools still take no BTC/USD leg input -- the
+  next named slice. 8 new Python tests (1,129 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

@@ -195,9 +195,13 @@ the events themselves, under the decided parameters
   Judges in ``decisions.py``
   (``breaker_halt_trip`` / ``breaker_halt_round`` /
   ``breaker_halt_vote_lift``). Honest limits: rounds, votes
-  and the clock are caller inputs; halts are per book (a
-  spot halt, system-wide BTC included, does not halt the
-  perp book -- cross-book wiring is a launch integration).
+  and the clock are caller inputs; symbol halts are per
+  book, while the system-wide BTC halt is one shared state
+  (``decisions.SystemicBtcHalt``) when the caller wires the
+  same instance into several books -- a BTC trip in any
+  wired book then halts minting/opening in all of them, and
+  rounds or a vote reported to any wired book lift it for
+  all. Unwired books keep a private halt.
 - Per-class supply caps with the seeding gate (DECISIONS.md
   section 5): a mint (long or short) that would take the class's
   open debt at current prices above its cap is refused with state
@@ -274,7 +278,19 @@ class Position:
 class MirrorChain:
     """One emulated chain: positions, per-class insurance, treasury."""
 
-    def __init__(self, supply_caps_cents=None):
+    def __init__(self, supply_caps_cents=None, systemic_btc_halt=None):
+        # System-wide BTC halt state (ORACLE_SPEC section 7):
+        # shared when the caller wires one instance into
+        # several books, private otherwise. A trip in any
+        # wired book halts minting/opening in all of them.
+        if systemic_btc_halt is None:
+            systemic_btc_halt = D.SystemicBtcHalt()
+        elif not isinstance(systemic_btc_halt,
+                            D.SystemicBtcHalt):
+            raise MirrorChainError(
+                "systemic_btc_halt must be a "
+                "decisions.SystemicBtcHalt")
+        self._systemic_btc_halt = systemic_btc_halt
         # Genesis per-class supply caps in cents; None = uncapped
         # (explicit emulation choice). Raises after genesis go
         # through set_supply_cap and its seeding gate.
@@ -310,7 +326,6 @@ class MirrorChain:
         # not the attempted symbol -- the collateral leg is
         # common to every asset, so every symbol's minting
         # stops until it lifts. Exits never consult it.
-        self._btc_breaker_halt = None
         # Logical hour the class last became empty, or None while
         # live / never opened / unknown (emptied without an hour):
         # wind-down needs proof, as in the perp book.
@@ -627,6 +642,23 @@ class MirrorChain:
             self.events.append(result)
         return result
 
+    @property
+    def systemic_btc_halt(self):
+        """The shared system-wide BTC halt state object.
+
+        Pass this to another book's constructor to wire both
+        books to one halt (ORACLE_SPEC section 7).
+        """
+        return self._systemic_btc_halt
+
+    @property
+    def _btc_breaker_halt(self):
+        return self._systemic_btc_halt.record
+
+    @_btc_breaker_halt.setter
+    def _btc_breaker_halt(self, record):
+        self._systemic_btc_halt.record = record
+
     def breaker_halt(self, symbol):
         """Latched section 5.3 halt record for a symbol, or None."""
         record = self._breaker_halts.get(symbol)
@@ -647,9 +679,7 @@ class MirrorChain:
         redundant halt for a collateral-leg fault.
         """
         if trigger in ("btc_price_move", "btc_oracle_disagreement"):
-            record, result = D.breaker_halt_trip(
-                self._btc_breaker_halt, trigger, minute)
-            self._btc_breaker_halt = record
+            result = self._systemic_btc_halt.trip(trigger, minute)
             self.events.append({"kind": "btc_breaker_halt",
                                 "symbol": symbol, **result})
         else:
@@ -684,13 +714,13 @@ class MirrorChain:
         halt. A symbol's rounds never lift it, and BTC rounds
         never lift a symbol halt. No active halt: no-op.
         """
+        was_halted = self._systemic_btc_halt.halted
         try:
-            record, result = D.breaker_halt_round(
-                self._btc_breaker_halt, spread_bps, corroborated)
+            result = self._systemic_btc_halt.report_round(
+                spread_bps, corroborated)
         except ValueError as exc:
             raise MirrorChainError(str(exc)) from exc
-        if self._btc_breaker_halt is not None:
-            self._btc_breaker_halt = record
+        if was_halted:
             self.events.append({"kind": "btc_oracle_round",
                                 "spread_bps": spread_bps,
                                 "corroborated": corroborated,
@@ -706,16 +736,14 @@ class MirrorChain:
         mutates nothing.
         """
         try:
-            record, result = D.breaker_halt_vote_lift(
-                self._btc_breaker_halt, attesting_operators,
-                minute)
+            result = self._systemic_btc_halt.vote_lift(
+                attesting_operators, minute)
         except ValueError as exc:
             raise MirrorChainError(str(exc)) from exc
         out = {"kind": "btc_breaker_halt_lift",
                "attesting_operators": attesting_operators,
                "minute": minute, **result}
         if result["lifted"]:
-            self._btc_breaker_halt = record
             self.events.append(out)
         return out
 

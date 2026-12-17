@@ -487,6 +487,50 @@ def breaker_halt_vote_lift(record, attesting_operators, minute):
     return None, result
 
 
+class SystemicBtcHalt:
+    """Shared system-wide BTC/USD halt state (ORACLE_SPEC section 7).
+
+    One instance is the single source of truth for every book
+    wired to it: a BTC-leg trip latched through the spot book
+    halts perp opening too (and vice versa), because the
+    collateral/margin leg is common to the whole system, not
+    to one book. Books constructed without one get a private
+    instance, preserving standalone-emulation behaviour. Only
+    BTC-leg triggers may latch it; asset-leg triggers stay
+    per symbol in each book. Transitions reuse the judges
+    above, so the clean-round and vote rules cannot drift
+    between books.
+    """
+
+    def __init__(self):
+        self.record = None
+
+    @property
+    def halted(self):
+        return self.record is not None
+
+    def trip(self, trigger, minute):
+        if trigger not in ("btc_price_move",
+                           "btc_oracle_disagreement"):
+            raise ValueError(
+                f"not a BTC-leg trigger: {trigger!r}")
+        self.record, result = breaker_halt_trip(
+            self.record, trigger, minute)
+        return result
+
+    def report_round(self, spread_bps, corroborated):
+        self.record, result = breaker_halt_round(
+            self.record, spread_bps, corroborated)
+        return result
+
+    def vote_lift(self, attesting_operators, minute):
+        record, result = breaker_halt_vote_lift(
+            self.record, attesting_operators, minute)
+        if result["lifted"]:
+            self.record = record
+        return result
+
+
 def insurance_overflow_cents(subfund_cents, asset_supply_cents):
     """Amount above 7.5% of supply that sweeps to the treasury split."""
     if subfund_cents < 0 or asset_supply_cents < 0:

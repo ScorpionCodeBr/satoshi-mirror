@@ -283,10 +283,15 @@ rounds never lift the BTC halt and BTC rounds never lift
 a symbol halt; an attempt tripping both scopes latches
 both, and each lifts independently. Exits never halt.
 Rounds, votes and the clock are caller inputs in the
-emulation, and each book latches separately (a spot-book
-BTC halt does not halt the perp book; cross-book wiring
-is a launch integration, and the AMM pools take no
-BTC/USD leg input).
+emulation. Symbol halts latch per book, but the system-wide
+BTC halt is one shared state (`decisions.SystemicBtcHalt`,
+wired 2026-12-17): when the same instance is wired into the
+spot and perp books, a BTC trip in either halts
+minting/opening in both, and rounds or a vote reported to
+either lift it for both -- the collateral leg is common to
+the system, not to one book. Unwired books keep a private
+halt (standalone emulation). The AMM pools still take no
+BTC/USD leg input -- the next named slice.
 
 The same halt-lifting rule binds both AMM pools
 (`prototype/amm.py`, `prototype/amm_ranges.py`, wired
@@ -367,4 +372,6 @@ share count and the NAV per share, never the price per share.
   risk, stated in WHITEPAPER.md §12 — which is why BTC/USD gets the
   strongest diversity requirement.
   Wired in the emulated spot and perp books (2026-12-17): a
-  BTC-leg breaker trip latches the system-wide halt above.
+  BTC-leg breaker trip latches the system-wide halt above,
+  and one shared halt state wired into both books halts
+  minting and opening together.
