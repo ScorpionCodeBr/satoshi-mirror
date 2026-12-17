@@ -108,6 +108,25 @@ the events themselves, under the decided parameters
 - Emergency pause (``decisions.pause_decision``): a qualifying
   trigger with >= 7 of 11 attestations halts minting only
   (long and short); redeem, top-up and liquidation keep running.
+- Circuit breaker (WHITEPAPER.md section 5.3, mirroring the AMM
+  pool's guard): a mint (long or short) whose asset print moved
+  strictly more than 10% from the symbol's last accepted mint
+  print is refused unless the caller corroborates it
+  (``corroborated=True``: a second independent source, the
+  5-minute window elapsed, or an ex-date distribution drop,
+  which section 5.4 says must never trip the breaker). The
+  reference print moves only on an accepted mint -- never on
+  redeem/liquidation, or a dust exit at a manipulated print
+  would reset the reference and unlock a large mint at that
+  print. Exits are never breaker-blocked, a refused mint
+  mutates nothing, tier-mates are unaffected, and a symbol's
+  first mint has no reference and is accepted (its print is
+  the oracle layer's attestation problem, not the breaker's).
+  Honest limits: the 5-minute window and corroboration are
+  caller inputs, as in ``amm.py``; the BTC/USD leg has no
+  breaker here (its diversity requirement lives in the oracle
+  layer, section 5.1); the perp book's mirror is the next
+  named slice.
 - Per-class supply caps with the seeding gate (DECISIONS.md
   section 5): a mint (long or short) that would take the class's
   open debt at current prices above its cap is refused with state
@@ -205,6 +224,9 @@ class MirrorChain:
         self.paused = False
         self.events = []        # dicts: kind, symbol, class, amounts
         self._last_asset_cents = {}  # symbol -> last known price
+        # Circuit-breaker reference: symbol -> last accepted mint
+        # print. Exits never move it (see module docstring).
+        self._breaker_ref_cents = {}
         # Logical hour the class last became empty, or None while
         # live / never opened / unknown (emptied without an hour):
         # wind-down needs proof, as in the perp book.
@@ -729,18 +751,23 @@ class MirrorChain:
 
     # -- lifecycle ------------------------------------------------
     def mint(self, owner, symbol, asset_class, value_cents,
-             btc_usd_cents, asset_usd_cents, hour=None):
+             btc_usd_cents, asset_usd_cents, hour=None,
+             corroborated=False):
         """Lock target-CR collateral, pay the mint fee, open a long.
 
         ``value_cents`` is the mASSET notional minted. The minter
         supplies collateral plus fee from outside; both are booked
-        as inflow. Returns the new position id.
+        as inflow. ``corroborated`` is the section 5.3 breaker
+        input (second independent source / window elapsed /
+        ex-date drop). Returns the new position id.
         """
         return self._mint(owner, symbol, asset_class, value_cents,
-                          btc_usd_cents, asset_usd_cents, "long", hour)
+                          btc_usd_cents, asset_usd_cents, "long", hour,
+                          corroborated)
 
     def mint_short(self, owner, symbol, asset_class, value_cents,
-                   btc_usd_cents, asset_usd_cents, hour=None):
+                   btc_usd_cents, asset_usd_cents, hour=None,
+                   corroborated=False):
         """Inverse mint (section 7.3): open a 1x short position.
 
         Same collateral, fee and tiers as a long; the position's
@@ -749,10 +776,12 @@ class MirrorChain:
         Returns the new position id.
         """
         return self._mint(owner, symbol, asset_class, value_cents,
-                          btc_usd_cents, asset_usd_cents, "short", hour)
+                          btc_usd_cents, asset_usd_cents, "short", hour,
+                          corroborated)
 
     def _mint(self, owner, symbol, asset_class, value_cents,
-              btc_usd_cents, asset_usd_cents, side, hour=None):
+              btc_usd_cents, asset_usd_cents, side, hour=None,
+              corroborated=False):
         D._check_class(asset_class)
         self._check_hour(hour)
         if asset_class in self._closed_classes:
@@ -776,6 +805,16 @@ class MirrorChain:
                 "minting halted until a fresh verified oracle "
                 "print, exits open")
         self._check_prices(btc_usd_cents, asset_usd_cents)
+        reference = self._breaker_ref_cents.get(symbol)
+        if reference is not None and not corroborated \
+                and D.circuit_breaker_tripped(reference,
+                                              asset_usd_cents):
+            raise MirrorChainError(
+                f"{symbol} print {asset_usd_cents} cents moved "
+                f"more than 10% from the last accepted mint print "
+                f"{reference} cents without corroboration; "
+                "circuit breaker halts minting, exits open "
+                "(WHITEPAPER.md section 5.3)")
         if self.paused:
             raise MirrorChainError("minting halted by emergency pause")
         if value_cents <= 0:
@@ -801,6 +840,7 @@ class MirrorChain:
         fee = Fraction(value_cents) * MINT_FEE_BPS / D.BPS / btc_usd_cents
         self._in += collateral + fee
         self._last_asset_cents[symbol] = asset_usd_cents
+        self._breaker_ref_cents[symbol] = asset_usd_cents
         pid = self._next_pid
         self._next_pid += 1
         self.positions[pid] = Position(

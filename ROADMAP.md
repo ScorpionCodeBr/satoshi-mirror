@@ -4700,6 +4700,25 @@
   more), cap removal refused. Honest limits unchanged: genesis
   caps are deployment parameters, uncapped classes an explicit
   emulation choice. 7 new Python tests, plus a settle-on-open fix the cap scenario exposed (opening at a new print now settles the existing book first, so a newcomer never shares prior variation margin; conservation regression test) -- 8 new tests (1,035 total).
+- Spot circuit breaker wired (2026-12-17): the section 5.3
+  breaker existed only in the AMM pool, so the spot engine
+  minted at any print, however far from the last one. Now a
+  mint (long or short) whose asset print moved strictly more
+  than 10% from the symbol's last accepted mint print is
+  refused with state unchanged unless the caller corroborates
+  it (second independent source, 5-minute window elapsed, or
+  an ex-date distribution drop, which section 5.4 says must
+  never trip the breaker); exactly +/-10% mints, one cent
+  beyond trips (reference US$ 500.00: 55,000 mints, 55,001
+  refused, 45,000 mints, 44,999 refused). The reference moves
+  only on an accepted mint, never on redeem/liquidation, so a
+  dust exit at a manipulated print cannot reset it and unlock
+  a large mint there; exits are never breaker-blocked and
+  tier-mates are unaffected. Honest limits: window and
+  corroboration are caller inputs as in `amm.py`, a symbol's
+  first mint has no reference, the BTC/USD leg has no breaker
+  here, and the perp book's mirror is the next named slice.
+  6 new Python tests (1,041 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

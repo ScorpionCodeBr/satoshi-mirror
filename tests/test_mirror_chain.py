@@ -770,7 +770,10 @@ class SupplyCapSeedingGate(unittest.TestCase):
         # Asset doubles: open debt is now US$ 20,000 against a
         # US$ 10,000 cap. No forced exit; new mints wait.
         with self.assertRaises(MirrorChainError):
-            chain.mint("bob", "mSPY", "A", 1, BTC, SPY * 2)
+            # Corroborated, so the refusal is the cap, not the
+            # section 5.3 circuit breaker.
+            chain.mint("bob", "mSPY", "A", 1, BTC, SPY * 2,
+                       corroborated=True)
         paid = chain.redeem(pid, VALUE, BTC, SPY * 2)
         self.assertGreater(paid, 0)
         chain.conservation_check()
@@ -789,3 +792,79 @@ class SupplyCapSeedingGate(unittest.TestCase):
         chain.set_supply_cap("A", VALUE, BTC)
         self.assertEqual(chain.supply_caps["A"], VALUE)
         chain.conservation_check()
+
+
+class CircuitBreaker(unittest.TestCase):
+    """WHITEPAPER.md section 5.3 wired into spot mint.
+
+    Hand literals: reference print US$ 500.00 (50,000 cents).
+    Exactly +10% is 55,000 and exactly -10% is 45,000; one cent
+    beyond either (55,001 / 44,999) is strictly more than 10%.
+    """
+
+    REF = 50_000
+
+    def setUp(self):
+        self.chain = MirrorChain()
+        self.chain.mint("alice", "mSPY", "A", VALUE, BTC, self.REF)
+
+    def test_judge_boundaries_are_exact(self):
+        self.assertFalse(D.circuit_breaker_tripped(50_000, 55_000))
+        self.assertTrue(D.circuit_breaker_tripped(50_000, 55_001))
+        self.assertFalse(D.circuit_breaker_tripped(50_000, 45_000))
+        self.assertTrue(D.circuit_breaker_tripped(50_000, 44_999))
+        self.assertFalse(D.circuit_breaker_tripped(50_000, 50_000))
+        for bad in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                D.circuit_breaker_tripped(bad, 50_000)
+            with self.assertRaises(ValueError):
+                D.circuit_breaker_tripped(50_000, bad)
+
+    def test_exactly_ten_percent_mints_one_cent_beyond_refused(self):
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, 55_000)
+        # Reference is now 55,000; +10% exactly is 60,500.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("carol", "mSPY", "A", VALUE, BTC, 60_501)
+        self.chain.mint("carol", "mSPY", "A", VALUE, BTC, 60_500)
+        self.chain.conservation_check()
+
+    def test_refused_mint_mutates_nothing_and_reference_holds(self):
+        before = (len(self.chain.positions), self.chain.treasury,
+                  self.chain.insurance["A"], len(self.chain.events))
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, 60_000)
+        after = (len(self.chain.positions), self.chain.treasury,
+                 self.chain.insurance["A"], len(self.chain.events))
+        self.assertEqual(before, after)
+        # Still judged against 50,000, not the refused 60,000:
+        # 55,000 is exactly +10% and mints.
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, 55_000)
+        self.chain.conservation_check()
+
+    def test_corroborated_move_mints_and_resets_reference(self):
+        # +20% with a second source: accepted, reference 60,000.
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, 60_000,
+                        corroborated=True)
+        # -10% exactly from 60,000 is 54,000; one cent below trips.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("carol", "mSPY", "A", VALUE, BTC, 53_999)
+        self.chain.mint("carol", "mSPY", "A", VALUE, BTC, 54_000)
+        self.chain.conservation_check()
+
+    def test_exit_at_manipulated_print_never_resets_reference(self):
+        # Dust redeem at +20% (exit never halted) must not unlock
+        # a large mint at that print.
+        pid = next(iter(self.chain.positions))
+        self.chain.redeem(pid, 100, BTC, 60_000)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("mallory", "mSPY", "A", VALUE, BTC,
+                            60_000)
+        self.chain.conservation_check()
+
+    def test_short_mint_gated_and_tier_mate_unaffected(self):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint_short("bob", "mSPY", "A", VALUE, BTC,
+                                  44_999)
+        # A different symbol has its own (empty) reference.
+        self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, 999_999)
+        self.chain.conservation_check()

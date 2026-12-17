@@ -44,6 +44,10 @@ INSURANCE_SCOPE = "per_class"    # one sub-fund per asset class A/B/C
 INSURANCE_BOOKS = ("spot", "perp")
 INSURANCE_SHARING = "separate_per_book_per_class"  # six sub-funds, no cross-draw
 INSURANCE_TARGET_BPS = 500       # 5% of class supply (spot) / open notional (perp)
+# Circuit breaker (WHITEPAPER.md section 5.3): a price move of more
+# than 10% without corroboration from a second independent source
+# halts minting/trading for that asset; redemption never halts.
+CIRCUIT_BREAKER_BPS = 1_000      # strictly more than 10% trips
 INSURANCE_OVERFLOW_BPS = 750     # sweep above 7.5% to treasury
 # Perp replenishment (tribunal 2026-12-16, DECISIONS.md section 5):
 # 0.05% on opening and on voluntary closing notional, each side
@@ -266,6 +270,30 @@ def max_supported_cap_cents(subfund_cents):
     """
     _check_nonneg_cents("subfund_cents", subfund_cents)
     return subfund_cents * BPS // INSURANCE_TARGET_BPS
+
+
+def circuit_breaker_tripped(reference_cents, new_cents):
+    """Section 5.3 breaker judge, exact integer arithmetic.
+
+    True iff ``new_cents`` moved strictly more than 10% from the
+    last accepted reference print: exactly +10% / -10% does not
+    trip ("more than 10%"), one cent beyond does. Corroboration
+    is the caller's input (a second independent source, or an
+    ex-date distribution drop the oracle reports, which section
+    5.4 says must never trip the breaker); this judge only
+    measures the move.
+    """
+    if isinstance(reference_cents, bool) \
+            or not isinstance(reference_cents, int) \
+            or reference_cents <= 0:
+        raise ValueError("reference_cents must be a positive "
+                         "integer number of cents")
+    if isinstance(new_cents, bool) \
+            or not isinstance(new_cents, int) or new_cents <= 0:
+        raise ValueError("new_cents must be a positive integer "
+                         "number of cents")
+    return (abs(new_cents - reference_cents) * BPS
+            > CIRCUIT_BREAKER_BPS * reference_cents)
 
 
 def insurance_overflow_cents(subfund_cents, asset_supply_cents):

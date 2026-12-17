@@ -419,6 +419,16 @@ exit at the last good TWAP, minus the redeem fee. Halting mint while
 keeping redeem open is the asymmetry that protects holders without
 trapping them.
 
+Emulated so far: the AMM pool halts trading on an uncorroborated
+>10% oracle move (`prototype/amm.py`), and spot mint (long and short)
+refuses a print more than 10% from the symbol's last accepted mint
+print unless corroborated (`prototype/mirror_chain.py`, judge in
+`prototype/decisions.py`). The reference print moves only on an
+accepted mint, never on an exit — a dust redeem at a manipulated
+print must not reset the reference and unlock a large mint there.
+The 5-minute window and corroboration are caller inputs in the
+emulation; the perp book's mirror is the next named slice.
+
 ### 5.4 Corporate actions: price only — no income
 
 This is the rule Álesson asked to be stated plainly, because the
