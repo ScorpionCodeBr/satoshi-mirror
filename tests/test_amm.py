@@ -111,19 +111,17 @@ class TestSwaps(unittest.TestCase):
 
     def test_round_trip_costs_about_two_fees(self):
         pool = make_pool()
-        bought = pool.swap("q_to_m", 100_000,
-                           max_deviation_bps=10_000).amount_out
-        back = pool.swap("m_to_q", bought,
-                         max_deviation_bps=10_000).amount_out
-        # Two 0.05% fees on 100,000 is ~100; impact adds a little.
-        self.assertLess(back, 100_000)
-        self.assertGreater(back, 99_800)
+        bought = pool.swap("q_to_m", 90_000).amount_out
+        back = pool.swap("m_to_q", bought).amount_out
+        # Two 0.05% fees on 90,000 is ~90; impact adds a little.
+        self.assertLess(back, 90_000)
+        self.assertGreater(back, 89_800)
 
     def test_lp_fees_accrue_to_shares_not_insurance(self):
         pool = make_pool()
         for _ in range(10):
-            pool.swap("q_to_m", 50_000, max_deviation_bps=10_000)
-            pool.swap("m_to_q", 25_000, max_deviation_bps=10_000)
+            pool.swap("q_to_m", 50_000)
+            pool.swap("m_to_q", 25_000)
         insurance_m, insurance_q = pool.collect_insurance()
         self.assertGreater(insurance_m + insurance_q, 0)
         self.assertEqual(pool.collect_insurance(), (0, 0))
@@ -138,17 +136,56 @@ class TestDepegGuardAndBreaker(unittest.TestCase):
         pool = make_pool(concentration=1)
         with self.assertRaises(AmmError):
             pool.swap("q_to_m", 200_000)  # pushes price far off oracle
-        # Same trade with an explicit wider limit goes through.
-        pool.swap("q_to_m", 200_000, max_deviation_bps=10_000)
-        self.assertGreater(abs(pool.deviation_bps()), 100)
+        # An inflated caller limit cannot loosen the protocol
+        # cap: the same trade is still refused, state unchanged.
+        before = (pool.reserve_m, pool.reserve_q, pool.insurance_q)
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 200_000, max_deviation_bps=10 ** 9)
+        self.assertEqual(
+            (pool.reserve_m, pool.reserve_q, pool.insurance_q), before)
+        self.assertEqual(pool.deviation_bps(), 0)
+
+    def test_caller_limit_can_only_tighten_protocol_cap(self):
+        # 75,000 in moves the deep pool ~75 bps: inside the
+        # 100 bps protocol cap, outside a tightened 50 bps
+        # caller limit.
+        pool = make_pool()
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 75_000, max_deviation_bps=50)
+        pool.swap("q_to_m", 75_000, max_deviation_bps=10 ** 9)
+        self.assertLessEqual(abs(pool.deviation_bps()), 100)
+        self.assertGreater(abs(pool.deviation_bps()), 50)
 
     def test_guard_allows_corrective_arbitrage(self):
         pool = make_pool(concentration=1)
-        pool.swap("q_to_m", 200_000, max_deviation_bps=10_000)
+        # Corroborated oracle halving is beyond the recentring
+        # range, so the spot stays at 2 against oracle 1
+        # (+10,000 bps) -- an off-peg pool no swap created.
+        self.assertTrue(
+            pool.update_oracle(Fraction(1), corroborated=True))
         self.assertGreater(pool.deviation_bps(), 100)
-        # Selling m back moves price toward the oracle: allowed
+        # Selling m moves price toward the oracle: allowed
         # even though the pool is still >1% out afterwards.
         pool.swap("m_to_q", 10_000)
+        self.assertGreater(pool.deviation_bps(), 100)
+
+    def test_insurance_skim_not_avoidable_by_slicing(self):
+        # 800,000 q total: exact skim is 20% of 0.05% = 80 q
+        # however sliced; the carried residue stops each
+        # slice flooring to zero. Fee conservation is exact
+        # and reserves + insurance == deposits + input.
+        for count, size in ((1, 800_000), (100, 8_000),
+                            (1_000, 800)):
+            pool = AmmPool("mSPY", Fraction(1), concentration=10)
+            pool.add_liquidity("lp", 100_000_000, 100_000_000)
+            for _ in range(count):
+                quote = pool.swap("q_to_m", size)
+                self.assertEqual(
+                    quote.fee,
+                    quote.insurance_fee + quote.lp_fee)
+            self.assertEqual(pool.insurance_q, 80)
+            self.assertEqual(pool.reserve_q + pool.insurance_q,
+                             100_000_000 + 800_000)
 
     def test_uncorroborated_jump_halts_but_exit_stays_open(self):
         pool = make_pool()

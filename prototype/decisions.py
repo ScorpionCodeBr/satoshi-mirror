@@ -193,15 +193,31 @@ def _check_nonneg_cents(name, value):
                          f"of cents, got {value!r}")
 
 
+def _check_int(name, value, minimum=None, maximum=None):
+    """Strict int (bool/float/Fraction refused) within bounds."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {value}")
+    return value
+
+
+def _check_operators(attesting_operators):
+    return _check_int("attesting operators", attesting_operators,
+                      minimum=0, maximum=11)
+
+
 def _cents_to_sats(cents, btc_usd_cents):
-    if cents < 0 or btc_usd_cents <= 0:
-        raise ValueError("cents must be >= 0 and BTC price > 0")
+    _check_nonneg_cents("cents", cents)
+    _check_int("btc_usd_cents", btc_usd_cents, minimum=1)
     return -(-cents * 100_000_000 // btc_usd_cents)  # ceil: bond never short
 
 
 def operator_bond_cents(total_supply_cap_cents):
-    if total_supply_cap_cents < 0:
-        raise ValueError("cap must be >= 0")
+    _check_nonneg_cents("total_supply_cap_cents",
+                        total_supply_cap_cents)
     for cap, bond in OPERATOR_BOND_TIERS:
         if cap is None or total_supply_cap_cents <= cap:
             return bond
@@ -214,8 +230,12 @@ def operator_pay(treasury_cents, valid_rounds):
     Returns dict with infrastructure/audit shares and per-operator cents.
     Rounding remainder goes to audit_reserve so cents are conserved.
     """
-    if treasury_cents < 0 or any(v < 0 for v in valid_rounds.values()):
-        raise ValueError("amounts and rounds must be >= 0")
+    _check_nonneg_cents("treasury_cents", treasury_cents)
+    if not isinstance(valid_rounds, dict):
+        raise ValueError("valid_rounds must be a dict of "
+                         "operator -> valid round count")
+    for operator, rounds in valid_rounds.items():
+        _check_int(f"valid_rounds[{operator!r}]", rounds, minimum=0)
     pool = treasury_cents * TREASURY_SPLIT_BPS["operators"] // BPS
     infra = treasury_cents * TREASURY_SPLIT_BPS["infrastructure"] // BPS
     total_rounds = sum(valid_rounds.values())
@@ -227,7 +247,9 @@ def operator_pay(treasury_cents, valid_rounds):
 
 
 def operator_month_status(missed_rounds, total_rounds):
-    if total_rounds <= 0 or not 0 <= missed_rounds <= total_rounds:
+    _check_int("missed_rounds", missed_rounds, minimum=0)
+    _check_int("total_rounds", total_rounds, minimum=1)
+    if missed_rounds > total_rounds:
         raise ValueError("invalid round counts")
     missed_bps = missed_rounds * BPS // total_rounds
     if missed_bps > 2_500:
@@ -247,25 +269,27 @@ def leverage_cap(asset_class):
     return LEVERAGE_CAP[asset_class]
 
 
-def perp_margin_cents(notional_cents, asset_class, leverage):
+def _check_perp_inputs(notional_cents, asset_class, leverage):
     _check_class(asset_class)
-    if notional_cents < 0 or not 1 <= leverage <= LEVERAGE_CAP[asset_class]:
-        raise ValueError("leverage above cap for class")
+    _check_nonneg_cents("notional_cents", notional_cents)
+    _check_int("leverage", leverage, minimum=1,
+               maximum=LEVERAGE_CAP[asset_class])
+
+
+def perp_margin_cents(notional_cents, asset_class, leverage):
+    _check_perp_inputs(notional_cents, asset_class, leverage)
     return -(-notional_cents * CR_TARGET_BPS[asset_class]
              // (BPS * leverage))
 
 
 def perp_liquidation_level_cents(notional_cents, asset_class, leverage):
-    _check_class(asset_class)
-    if notional_cents < 0 or not 1 <= leverage <= LEVERAGE_CAP[asset_class]:
-        raise ValueError("leverage above cap for class")
+    _check_perp_inputs(notional_cents, asset_class, leverage)
     return (notional_cents * CR_LIQUIDATION_BPS[asset_class]
             // (BPS * leverage))
 
 
 def insurance_target_cents(asset_supply_cents):
-    if asset_supply_cents < 0:
-        raise ValueError("supply must be >= 0")
+    _check_nonneg_cents("asset_supply_cents", asset_supply_cents)
     return -(-asset_supply_cents * INSURANCE_TARGET_BPS // BPS)
 
 
@@ -532,9 +556,20 @@ class SystemicBtcHalt:
 
 
 def insurance_overflow_cents(subfund_cents, asset_supply_cents):
-    """Amount above 7.5% of supply that sweeps to the treasury split."""
-    if subfund_cents < 0 or asset_supply_cents < 0:
-        raise ValueError("amounts must be >= 0")
+    """Amount above 7.5% of supply that sweeps to the treasury split.
+
+    Zero supply sweeps nothing (dormant-book guard, as in the
+    perp book): a zero ceiling would strip the whole sub-fund
+    exactly when the class is dormant, destroying the cover
+    the next mint relies on. The sweep resumes against the
+    then-current supply once supply is non-zero; releasing a
+    permanently closed class's balance is the wind-down
+    rule's job, never this helper's.
+    """
+    _check_nonneg_cents("subfund_cents", subfund_cents)
+    _check_nonneg_cents("asset_supply_cents", asset_supply_cents)
+    if asset_supply_cents == 0:
+        return 0
     ceiling = asset_supply_cents * INSURANCE_OVERFLOW_BPS // BPS
     return max(0, subfund_cents - ceiling)
 
@@ -545,8 +580,8 @@ def insurance_draw(subfund_cents, shortfall_cents):
     Returns (paid, residual_haircut) in cents; the residual is shared
     pro-rata by that asset's holders only.
     """
-    if subfund_cents < 0 or shortfall_cents < 0:
-        raise ValueError("amounts must be >= 0")
+    _check_nonneg_cents("subfund_cents", subfund_cents)
+    _check_nonneg_cents("shortfall_cents", shortfall_cents)
     paid = min(subfund_cents, shortfall_cents)
     return paid, shortfall_cents - paid
 
@@ -569,16 +604,17 @@ def book_insurance_overflow_cents(book, subfund_cents, base_cents):
     Spot base is class supply, perp base is class matched open
     notional (matched interest counted once). The ceiling is floored
     to whole cents, as in ``insurance_overflow_cents``, so the
-    sub-fund never retains above 7.5%; spot behaviour is identical
-    to that helper, zero supply included. Perp with zero matched
-    open notional sweeps nothing: a zero ceiling would strip the
-    whole sub-fund exactly when the book is dormant, destroying the
-    cover (and the 5%-of-new-cap seeding) the next opening relies
-    on. The sweep resumes, against the then-current matched
-    notional, on the next fee credit with matched interest open;
-    a permanently closed book's fee layer is released by the
-    wind-down rule (180 dormant days, fee layer only --
-    ``PERP_WIND_DOWN_DORMANT_HOURS``), never by this sweep.
+    sub-fund never retains above 7.5%. A zero base sweeps
+    nothing in either book (spot zero supply included, as in
+    ``insurance_overflow_cents``): a zero ceiling would strip
+    the whole sub-fund exactly when the book is dormant,
+    destroying the cover (and the 5%-of-new-cap seeding) the
+    next mint/opening relies on. The sweep resumes, against
+    the then-current base, on the next fee credit with a
+    non-zero base; a permanently closed book's fee layer is
+    released by the wind-down rule (180 dormant days, fee
+    layer only -- ``PERP_WIND_DOWN_DORMANT_HOURS`` /
+    ``SPOT_WIND_DOWN_DORMANT_HOURS``), never by this sweep.
     Exact ``Fraction`` cents are accepted (the perp engine's
     unit) and returned exactly; floats, bools and negatives are
     refused.
@@ -586,7 +622,7 @@ def book_insurance_overflow_cents(book, subfund_cents, base_cents):
     _check_book(book)
     _check_nonneg_exact_cents("subfund_cents", subfund_cents)
     _check_nonneg_exact_cents("base_cents", base_cents)
-    if book == "perp" and base_cents == 0:
+    if base_cents == 0:
         return subfund_cents * 0
     ceiling = base_cents * INSURANCE_OVERFLOW_BPS // BPS
     return max(subfund_cents * 0, subfund_cents - ceiling)
@@ -638,11 +674,19 @@ def insurance_draw_from_subfunds(subfunds, book, asset_class,
 
 
 def pause_decision(trigger, attesting_operators):
-    """Whether a trigger halts minting; exits are never halted."""
+    """Whether a trigger halts minting; exits are never halted.
+
+    Strict inputs: ``attesting_operators`` must be an int in
+    0..11 (7.5, True and "7" are refused, never rounded or
+    coerced) and ``trigger`` must be a qualifying pause
+    trigger -- an unknown trigger raises ``ValueError``
+    instead of silently returning "not paused", so a typo'd
+    trigger can never masquerade as a judged non-event, and
+    operator validation is never skipped.
+    """
+    _check_operators(attesting_operators)
     if trigger not in PAUSE_TRIGGERS:
-        return {"paused": False, "halts": (), "never_halts": PAUSE_NEVER_HALTS}
-    if not 0 <= attesting_operators <= 11:
-        raise ValueError("attesting operators must be 0..11")
+        raise ValueError(f"unknown pause trigger: {trigger!r}")
     paused = attesting_operators >= PAUSE_ATTEST_THRESHOLD
     return {"paused": paused,
             "halts": PAUSE_HALTS if paused else (),

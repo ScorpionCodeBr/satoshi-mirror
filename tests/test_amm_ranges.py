@@ -85,7 +85,11 @@ class TestSwapsAndFees(unittest.TestCase):
         narrow, _, _ = pool.add_position("narrow", *NARROW, LIQ)
         far, _, _ = pool.add_position(
             "far", Fraction(3), Fraction(4), LIQ)
-        quote = pool.swap("q_to_m", 10_000, max_deviation_bps=1_000)
+        # Oracle corroborated up first: the 10,000 swap
+        # (~100.2 bps of impact) is then corrective, not a
+        # depeg-guard breach.
+        pool.update_oracle(Fraction(21, 10), corroborated=True)
+        quote = pool.swap("q_to_m", 10_000)
         self.assertEqual(quote.fee, 5)
         self.assertEqual(quote.insurance_fee, 1)
         self.assertEqual(pool.positions[narrow].fees_owed_q, 4)
@@ -112,11 +116,14 @@ class TestSwapsAndFees(unittest.TestCase):
         narrow, _, _ = pool.add_position("narrow", *NARROW, LIQ)
         pool.add_position("wide", *WIDE, LIQ)
         # Push spot above the narrow upper bound (sqrt 2.1).
-        pool.swap("q_to_m", 500_000, max_deviation_bps=100_000)
+        # Oracle corroborated up first so the push is
+        # corrective arbitrage, inside the protocol guard.
+        pool.update_oracle(Fraction(5, 2), corroborated=True)
+        pool.swap("q_to_m", 500_000)
         self.assertGreater(pool.sqrt_price, NARROW[1])
         self.assertEqual(pool.active_liquidity(), LIQ)  # wide only
         fees_before = pool.positions[narrow].fees_owed_q
-        pool.swap("q_to_m", 10_000, max_deviation_bps=100_000)
+        pool.swap("q_to_m", 10_000)  # still corrective vs oracle
         # Out of range: earns exactly nothing further.
         self.assertEqual(pool.positions[narrow].fees_owed_q, fees_before)
         out_m, out_q = pool.remove_position("narrow", narrow)
@@ -128,11 +135,13 @@ class TestSwapsAndFees(unittest.TestCase):
         pool = make_pool()
         narrow, _, _ = pool.add_position("narrow", *NARROW, LIQ)
         pool.add_position("wide", *WIDE, LIQ)
-        pool.swap("m_to_q", 200_000, max_deviation_bps=100_000)
+        pool.update_oracle(Fraction(3, 2), corroborated=True)
+        pool.swap("m_to_q", 200_000)
         self.assertLess(pool.sqrt_price, NARROW[0])
         # Buying back up re-enters the narrow range; the exact
         # boundary is active going up, exhausted coming down.
-        pool.swap("q_to_m", 500_000, max_deviation_bps=100_000)
+        pool.update_oracle(Fraction(5, 2), corroborated=True)
+        pool.swap("q_to_m", 500_000)
         self.assertGreater(pool.positions[narrow].fees_owed_q, 0)
         assert_reserves_cover(self, pool)
 
@@ -140,7 +149,8 @@ class TestSwapsAndFees(unittest.TestCase):
         pool = make_pool()
         pool.add_position("narrow", *NARROW, LIQ)
         pool.add_position("far", Fraction(3), Fraction(4), LIQ)
-        quote = pool.swap("q_to_m", 150_000, max_deviation_bps=100_000)
+        pool.update_oracle(Fraction(4), corroborated=True)
+        quote = pool.swap("q_to_m", 150_000)
         self.assertGreaterEqual(quote.boundaries_crossed, 2)
         # Spot jumped the empty 2.1..3.0 stretch for free and
         # traded inside the far range.
@@ -152,7 +162,7 @@ class TestSwapsAndFees(unittest.TestCase):
         pool.add_position("narrow", *NARROW, LIQ)
         before = (pool.reserve_m, pool.reserve_q, pool.sqrt_price)
         with self.assertRaises(AmmError):
-            pool.swap("q_to_m", 10 ** 9, max_deviation_bps=100_000)
+            pool.swap("q_to_m", 10 ** 9)
         self.assertEqual(
             (pool.reserve_m, pool.reserve_q, pool.sqrt_price), before)
         with self.assertRaises(AmmError):
@@ -174,9 +184,34 @@ class TestGuardBreakerRouter(unittest.TestCase):
         pool.add_position("narrow", *NARROW, LIQ)
         with self.assertRaises(AmmError):
             pool.swap("q_to_m", 50_000)  # pushes price >1% off oracle
-        pool.swap("q_to_m", 50_000, max_deviation_bps=100_000)
+        # An inflated caller limit cannot loosen the 100 bps
+        # protocol cap.
+        before = (pool.reserve_m, pool.reserve_q, pool.sqrt_price)
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 50_000, max_deviation_bps=100_000)
+        self.assertEqual(
+            (pool.reserve_m, pool.reserve_q, pool.sqrt_price), before)
+        # Corrective arbitrage is always allowed: oracle
+        # corroborated down leaves spot >1% above it, and
+        # selling m moves the spot back toward the oracle.
+        pool.update_oracle(Fraction(19, 10), corroborated=True)
         self.assertGreater(pool.deviation_bps(), 100)
-        pool.swap("m_to_q", 5_000)  # corrective: always allowed
+        pool.swap("m_to_q", 5_000)
+
+    def test_insurance_skim_not_avoidable_by_slicing(self):
+        # Same invariant as amm.py: 800,000 q in, exact skim
+        # 80 q however sliced (residue carried per token).
+        for count, size in ((1, 800_000), (100, 8_000),
+                            (1_000, 800)):
+            pool = RangePool("mSPY", Fraction(1))
+            pool.add_position("lp", Fraction(1, 2), Fraction(2),
+                              10_000_000_000)
+            for _ in range(count):
+                quote = pool.swap("q_to_m", size)
+                self.assertEqual(
+                    quote.fee,
+                    quote.insurance_fee + quote.lp_fee)
+            self.assertEqual(pool.insurance_q, 80)
 
     def test_breaker_halts_but_exit_stays_open(self):
         pool = make_pool()
@@ -423,7 +458,8 @@ class TestFeeTiersAndTickGrid(unittest.TestCase):
         self.assertEqual(pool.tick_spacing, 10)
         self.assertEqual(pool.grid_step, Fraction(1, 1000))
         pool.add_position("lp", *NARROW, LIQ)
-        quote = pool.swap("q_to_m", 10_000, max_deviation_bps=1_000)
+        pool.update_oracle(Fraction(21, 10), corroborated=True)
+        quote = pool.swap("q_to_m", 10_000)
         self.assertEqual((quote.fee, quote.fee_tier_bps), (5, 5))
 
     def test_unknown_tier_refused(self):

@@ -62,6 +62,58 @@ class TestRunbookCommandsExist(unittest.TestCase):
         self.assertIn("mldsa.py mint-digest", RUNBOOK)
 
 
+class TestRunbookDataFlow(unittest.TestCase):
+    """Copy-paste executability: every shell variable a bash
+    block uses must be assigned by an earlier documented
+    command, and every *-tx.hex file a later command reads
+    must be created by an earlier redirect. Command existence
+    alone let the 2026-12-17 hidden-client run fail at
+    section 2 (unassigned $USER_PK) and section 3 step 8
+    (release-tx.hex never created)."""
+
+    ENV_VARS = {"HOME", "PATH"}  # provided by the shell itself
+
+    def bash_lines(self):
+        blocks = re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S)
+        self.assertTrue(blocks, "runbook has no bash blocks")
+        lines = []
+        for block in blocks:
+            # Join backslash continuations into one logical line.
+            lines.extend(block.replace("\\\n", " ").splitlines())
+        return lines
+
+    def test_every_variable_assigned_before_use(self):
+        assigned = set(self.ENV_VARS)
+        for line in self.bash_lines():
+            code = line.split("#", 1)[0]
+            for name in re.findall(r"\$(?:\{)?([A-Z][A-Z0-9_]*)", code):
+                self.assertIn(
+                    name, assigned,
+                    f"${name} used before any documented "
+                    f"assignment: {line.strip()!r}")
+            m = re.match(r"\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=", code)
+            if m:
+                assigned.add(m.group(1))
+
+    def test_tx_hex_files_created_before_read(self):
+        created = set()
+        for line in self.bash_lines():
+            code = line.split("#", 1)[0]
+            for name in re.findall(r"([\w-]*-tx\.hex)\b", code):
+                if re.search(r">\s*" + re.escape(name) + r"\b", code):
+                    created.add(name)
+                else:
+                    self.assertIn(
+                        name, created,
+                        f"{name} read before any documented "
+                        f"redirect creates it: {line.strip()!r}")
+
+    def test_release_sign_output_redirected(self):
+        self.assertIn("> release-sign.out", RUNBOOK)
+        self.assertIn("head -1 release-sign.out > release-tx.hex",
+                      RUNBOOK)
+
+
 class TestRunbookAmounts(unittest.TestCase):
     def test_reference_amounts_match_ledger_math(self):
         locked = L.lock_sats(1000, L.CLASS_A_TARGET_CR_BPS, 4_750_000)

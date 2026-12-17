@@ -57,9 +57,13 @@ asset launches at is not decided here.
 
 Rules carried over unchanged from ``amm.py``: swap fee
 rounded up, split 80% to (active) LPs / 20% to the insurance
-accumulator; the 1% depeg guard refuses trades that push
-the price further from the oracle while always allowing
-corrective arbitrage; the section 5.3 circuit breaker
+accumulator (the skim is 20% of the exact pre-ceil fee with
+the sub-unit residue carried per input token, so slicing a
+swap cannot floor the insurance share to zero); the 1%
+depeg guard is a protocol cap -- the caller's
+``max_deviation_bps`` may only tighten it, never loosen it
+-- refusing trades that push the price further from the
+oracle while always allowing corrective arbitrage; the section 5.3 circuit breaker
 latches a halt on any of its three triggers -- an
 uncorroborated >10% oracle move, oracle disagreement
 over 1% (exactly 100 bps passes), or a settlement fix
@@ -103,11 +107,13 @@ from amm import (
     BPS,
     CIRCUIT_BREAKER_BPS,
     DEFAULT_MAX_DEVIATION_BPS,
-    INSURANCE_SHARE_BPS,
+    PROTOCOL_MAX_DEVIATION_BPS,
     SWAP_FEE_BPS,
     AmmError,
     BreakerHaltMixin,
     _deviation_bps,
+    _effective_max_deviation_bps,
+    _insurance_skim,
     _require_int,
     _require_price,
 )
@@ -171,6 +177,7 @@ class RangeQuote:
     fee_tier_bps: int = SWAP_FEE_BPS
     # Internal execution plan: (sqrt_after, net_consumed,
     # active position ids) per step, for fee attribution.
+    insurance_residue_after: Fraction = Fraction(0)
     _steps: tuple = field(default=(), repr=False, compare=False)
     _sqrt_after: Fraction = field(default=Fraction(0), repr=False,
                                    compare=False)
@@ -200,6 +207,8 @@ class RangePool(BreakerHaltMixin):
         self.reserve_q = 0
         self.insurance_m = 0
         self.insurance_q = 0
+        self._insurance_residue_m = Fraction(0)
+        self._insurance_residue_q = Fraction(0)
         self._init_breaker_halt(systemic_btc_halt)
 
     # -- views -------------------------------------------------------
@@ -333,6 +342,7 @@ class RangePool(BreakerHaltMixin):
         return out_m, out_q
 
     def collect_insurance(self):
+        # Carried sub-unit skim residue stays owed to insurance.
         collected = (self.insurance_m, self.insurance_q)
         self.insurance_m = 0
         self.insurance_q = 0
@@ -400,7 +410,10 @@ class RangePool(BreakerHaltMixin):
         if not self.positions:
             raise AmmError("empty pool cannot quote")
         fee = -(-amount_in * self.fee_tier_bps // BPS)  # ceil
-        insurance_fee = fee * INSURANCE_SHARE_BPS // BPS
+        residue = (self._insurance_residue_q if direction == "q_to_m"
+                   else self._insurance_residue_m)
+        insurance_fee, residue_after = _insurance_skim(
+            amount_in, self.fee_tier_bps, residue)
         lp_fee = fee - insurance_fee
         net_in = Fraction(amount_in - fee)
         if net_in <= 0:
@@ -479,6 +492,7 @@ class RangePool(BreakerHaltMixin):
                 price_after, self.oracle_price),
             boundaries_crossed=crossed,
             fee_tier_bps=self.fee_tier_bps,
+            insurance_residue_after=residue_after,
             _steps=tuple(steps), _sqrt_after=s)
 
     def swap(self, direction, amount_in, min_out=1,
@@ -486,7 +500,7 @@ class RangePool(BreakerHaltMixin):
         if self.halted:
             raise AmmError(f"pool halted: {self.halt_reason}")
         _require_int(min_out, "min_out")
-        _require_int(max_deviation_bps, "max_deviation_bps", minimum=0)
+        limit_bps = _effective_max_deviation_bps(max_deviation_bps)
         quote = self.quote(direction, amount_in)
         if quote.amount_out < min_out:
             raise AmmError(
@@ -494,11 +508,14 @@ class RangePool(BreakerHaltMixin):
                 f"min_out {min_out}")
         before = abs(self.deviation_bps())
         after = abs(quote.deviation_after_bps)
-        if after > max_deviation_bps and after > before:
+        if after > limit_bps and after > before:
             raise AmmError(
                 f"depeg guard: post-trade deviation "
                 f"{float(after):.1f} bps exceeds "
-                f"{max_deviation_bps} bps and worsens the peg; "
+                f"{limit_bps} bps (protocol cap "
+                f"{PROTOCOL_MAX_DEVIATION_BPS} bps; caller limit "
+                f"{max_deviation_bps} bps can only tighten it) "
+                "and worsens the peg; "
                 "use the mint/redeem backstop or a smaller size")
         # Attribute the LP fee over steps pro-rata by net input
         # consumed, within a step pro-rata by active liquidity:
@@ -519,9 +536,11 @@ class RangePool(BreakerHaltMixin):
             self.reserve_q += amount_in - quote.insurance_fee
             self.reserve_m -= quote.amount_out
             self.insurance_q += quote.insurance_fee
+            self._insurance_residue_q = quote.insurance_residue_after
         else:
             self.reserve_m += amount_in - quote.insurance_fee
             self.reserve_q -= quote.amount_out
             self.insurance_m += quote.insurance_fee
+            self._insurance_residue_m = quote.insurance_residue_after
         self._sqrt_price = quote._sqrt_after
         return quote

@@ -1426,3 +1426,272 @@ class SystemicBtcHalt(unittest.TestCase):
         self.engine.open("carol", "mSPY", "A", "long", VALUE, 2,
                          BTC, SPY)
         self.engine.conservation_check()
+
+
+class AdversarialFixes20261217(unittest.TestCase):
+    """F2/F3/F5/F7 (adversarial probe 2026-12-17).
+
+    Hand-computed literals. The F2/F7 vectors use BTC
+    US$ 100,000 (10,000,000 cents) and a US$ 100.00 asset, as
+    in the probe; the rest reuse BTC/SPY/VALUE above.
+    """
+
+    BTC100K = 10_000_000
+
+    def f2_book(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(50_00, self.BTC100K),
+                              seeder="seed")
+        long_pid = engine.open("long", "mSPY", "A", "long",
+                               100_00, 1, self.BTC100K, 100_00)
+        short_pid = engine.open("short", "mSPY", "A", "short",
+                                100_00, 1, self.BTC100K, 100_00)
+        return engine, long_pid, short_pid
+
+    def test_f2_winner_closing_first_cannot_socialise_gap(self):
+        # Inflow: US$ 50.00 seed + 2 x US$ 180.00 margin +
+        # 2 x US$ 0.05 opening fees = US$ 410.10. Asset x4:
+        # long margin US$ 480.00, short margin -US$ 120.00.
+        # Closing the long liquidates the short first: draw
+        # US$ 50.00 (opening fees already swept to treasury as
+        # overflow), haircut US$ 70.00 to the long, margin
+        # US$ 410.00, closing fee US$ 0.20, paid US$ 409.80 --
+        # never the unbacked US$ 479.80 with a US$ 70.00
+        # unallocated haircut stranded behind it.
+        engine, long_pid, short_pid = self.f2_book()
+        paid = engine.close(long_pid, self.BTC100K, 400_00)
+        self.assertEqual(paid * self.BTC100K, 40_980)
+        self.assertTrue(engine.positions[short_pid].closed)
+        self.assertEqual(engine.events[-1]["adl_liquidated_pids"],
+                         [short_pid])
+        self.assertEqual(engine.insurance["A"] * self.BTC100K, 20)
+        self.assertEqual(engine.treasury * self.BTC100K, 10)
+        self.assertEqual(engine.unallocated_haircut, 0)
+        held = (paid + engine.insurance["A"] + engine.treasury)
+        self.assertEqual(held * self.BTC100K, 41_010)
+        engine.conservation_check()
+
+    def test_f2_exit_order_pays_exactly_the_same(self):
+        engine, long_pid, short_pid = self.f2_book()
+        result = engine.liquidate(short_pid, self.BTC100K, 400_00)
+        self.assertEqual(result["draw_cents"], 5_000)
+        self.assertEqual(result["haircut_cents"], 7_000)
+        self.assertEqual(result["haircut_allocated_cents"], 7_000)
+        self.assertEqual(result["haircut_unallocated_cents"], 0)
+        paid = engine.close(long_pid, self.BTC100K, 400_00)
+        self.assertEqual(paid * self.BTC100K, 40_980)
+        self.assertEqual(engine.unallocated_haircut, 0)
+        engine.conservation_check()
+
+    def test_f2_liquidation_payout_also_resolves_insolvent(self):
+        # Asset quadruples (settled at the original BTC price),
+        # then BTC falls 10x: the long is liquidatable on
+        # margin value, but its payout still resolves the
+        # insolvent short first. After the haircut (US$ 7.00
+        # at the fallen BTC price) its margin is worth
+        # US$ 41.00; keeper bonus US$ 1.00 (1% of the
+        # US$ 100.00 entry notional), owner US$ 40.00.
+        engine, long_pid, short_pid = self.f2_book()
+        engine.settle("mSPY", self.BTC100K, 400_00)
+        result = engine.liquidate(long_pid, self.BTC100K // 10,
+                                  400_00)
+        self.assertEqual(result["adl_liquidated_pids"], [short_pid])
+        self.assertEqual(result["keeper_cents"], 100)
+        self.assertEqual(result["owner_cents"], 4_000)
+        self.assertEqual(engine.unallocated_haircut, 0)
+        engine.conservation_check()
+
+    def test_f2_haircut_capped_at_winner_margin_waterfills(self):
+        # Margins set directly (as in the closing-fee cap test)
+        # to reach a winner whose pro-rata share exceeds its
+        # margin: alice long US$ 1.00, carol long US$ 9,000.00,
+        # bob short -US$ 5,000.00, sub-fund US$ 15.00 of opening
+        # fees. Haircut US$ 4,985.00: equal units would charge
+        # US$ 2,492.50 each, so alice floors at zero and carol
+        # absorbs the redistributed remainder, US$ 4,984.00.
+        engine = PerpEngine()
+        alice, bob = pair(engine)
+        carol = engine.open("carol", "mSPY", "A", "long",
+                            VALUE, 2, BTC, SPY)
+        engine.positions[alice].margin = Fraction(100, BTC)
+        engine.positions[carol].margin = Fraction(900_000, BTC)
+        engine.positions[bob].margin = Fraction(-500_000, BTC)
+        engine._in = Fraction(401_600, BTC)  # margins + sub-fund
+        result = engine.liquidate(bob, BTC, SPY)
+        self.assertEqual(result["draw_cents"], 1_500)
+        self.assertEqual(result["haircut_cents"], 498_500)
+        self.assertEqual(result["haircut_allocated_cents"], 498_500)
+        self.assertEqual(result["haircut_unallocated_cents"], 0)
+        self.assertEqual(engine.positions[alice].margin, 0)
+        self.assertEqual(engine.positions[carol].margin * BTC,
+                         401_600)
+        self.assertEqual(engine.unallocated_haircut, 0)
+        engine.conservation_check()
+
+    def test_f3_symbol_class_pinned_by_first_accepted_open(self):
+        # Probe vector: caps US$ 10.00 a class; the class C
+        # short that used to bypass the cap and socialise its
+        # haircut onto the class A long is now refused, state
+        # unchanged.
+        engine = PerpEngine(oi_caps_cents={"A": 10_00, "C": 10_00})
+        long_pid = engine.open("long", "mSPY", "A", "long",
+                               100_00, 2, self.BTC100K, 100_00)
+        events = len(engine.events)
+        with self.assertRaises(PerpError):
+            engine.open("short", "mSPY", "C", "short",
+                        100_00, 1, self.BTC100K, 100_00)
+        self.assertEqual(len(engine.positions), 1)
+        self.assertEqual(len(engine.events), events)
+        self.assertEqual(
+            engine.positions[long_pid].margin * self.BTC100K, 9_000)
+        # Symbol-scoped declarations cannot orphan another
+        # class's scope onto the pinned symbol either.
+        with self.assertRaises(PerpError):
+            engine.declare_asset_halt("C", "mSPY", "oracle_dead",
+                                      7, "a" * 64, hour=0)
+        # A different symbol in class C is unaffected.
+        engine.open("short", "mRISKY", "C", "short",
+                    100_00, 1, self.BTC100K, 100_00)
+        engine.conservation_check()
+
+    def test_f3_refused_first_open_pins_nothing(self):
+        engine = PerpEngine()
+        with self.assertRaises(PerpError):  # class C leverage cap
+            engine.open("a", "mSPY", "C", "long", VALUE, 2,
+                        BTC, SPY)
+        engine.open("a", "mSPY", "A", "long", VALUE, 2, BTC, SPY)
+        engine.conservation_check()
+
+    def test_f5_refused_open_moves_no_third_party_margin(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine)
+        snapshot = (len(engine.positions), len(engine.events),
+                    engine.positions[long_pid].margin,
+                    engine.positions[short_pid].margin,
+                    engine.insurance["A"])
+        bad_opens = [
+            # Float notional at a moved print: used to settle
+            # the pair (US$ 180 -> 230/130 in the probe) before
+            # the fee validation refused it.
+            (("c", "mSPY", "A", "long", 100.5, 1, BTC, SPY), {}),
+            (("c", "mSPY", "A", "long", VALUE, 1, float(BTC), SPY),
+             {}),
+            (("c", "mSPY", "A", "long", VALUE, 1, BTC, float(SPY)),
+             {}),
+            (("c", "mSPY", "A", "long", True, 1, BTC, SPY), {}),
+            (("c", "mSPY", "A", "long", VALUE, True, BTC, SPY), {}),
+            ((None, "mSPY", "A", "long", VALUE, 1, BTC, SPY), {}),
+            (("c", 123, "A", "long", VALUE, 1, BTC, SPY), {}),
+            (("c", "mSPY", "A", "long", VALUE, 1, BTC, SPY),
+             {"hour": "x"}),
+            (("c", "mSPY", "A", "long", VALUE, 1, BTC, SPY),
+             {"hour": -5}),
+            (("c", "mSPY", "A", "long", VALUE, 1, BTC, SPY),
+             {"hour": True}),
+        ]
+        for args, kwargs in bad_opens:
+            with self.assertRaises(PerpError):
+                engine.open(*args, **kwargs)
+            self.assertEqual(
+                (len(engine.positions), len(engine.events),
+                 engine.positions[long_pid].margin,
+                 engine.positions[short_pid].margin,
+                 engine.insurance["A"]), snapshot)
+        engine.conservation_check()
+
+    def test_f5_malformed_exit_and_inflow_inputs_mutate_nothing(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine)
+        margin = engine.positions[long_pid].margin
+        events = len(engine.events)
+        for call in (
+                lambda: engine.close(long_pid, float(BTC), SPY),
+                lambda: engine.close(long_pid, BTC, SPY, hour=-1),
+                lambda: engine.liquidate(long_pid, BTC, "680"),
+                lambda: engine.settle(123, BTC, SPY),
+                lambda: engine.settle("mSPY", BTC, float(SPY)),
+                lambda: engine.seed_insurance("A", 0.1),
+                lambda: engine.top_up(long_pid, 0.1),
+                lambda: engine.top_up(long_pid, "1"),
+                lambda: engine.close(True, BTC, SPY),
+        ):
+            with self.assertRaises(PerpError):
+                call()
+        self.assertFalse(engine.positions[long_pid].closed)
+        self.assertEqual(engine.positions[long_pid].margin, margin)
+        self.assertEqual(len(engine.events), events)
+        engine.conservation_check()
+
+    def test_f7_delayed_funding_charges_every_elapsed_interval(self):
+        # Probe vector: first settlement at hour 8,000 on a
+        # book opened at hour 0 charges 1,000 intervals at the
+        # 1% clamp on US$ 100.00 matched = US$ 1,000.00, not
+        # one interval's US$ 1.00. Delay is not free.
+        engine = PerpEngine()
+        engine.open("a", "mSPY", "A", "long", 100_00, 1,
+                    self.BTC100K, 100_00)
+        engine.open("b", "mSPY", "A", "short", 100_00, 1,
+                    self.BTC100K, 100_00)
+        result = engine.settle_funding("mSPY", self.BTC100K,
+                                       100_00, 101_00, hour=8_000)
+        self.assertEqual(result["intervals"], 1_000)
+        self.assertEqual(result["longs_pay_cents"], 100_000)
+        self.assertEqual(engine.funding_due_hour("mSPY"), 8_008)
+        engine.conservation_check()
+
+    def test_f7_anchor_remainder_keeps_its_phase(self):
+        # Mark 1% over oracle: US$ 100.00 an interval on the
+        # US$ 10,000 pair. Settling at hour 20 charges the two
+        # elapsed intervals and leaves the anchor at 16, so the
+        # next is due at 24, not 28.
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine)
+        result = engine.settle_funding("mSPY", BTC, SPY,
+                                       SPY * 101 // 100, hour=20)
+        self.assertEqual(result["intervals"], 2)
+        self.assertEqual(result["longs_pay_cents"], 20_000)
+        self.assertEqual(engine.funding_due_hour("mSPY"), 24)
+        with self.assertRaises(PerpError):
+            engine.settle_funding("mSPY", BTC, SPY, SPY, hour=23)
+        result = engine.settle_funding("mSPY", BTC, SPY,
+                                       SPY * 101 // 100, hour=24)
+        self.assertEqual(result["intervals"], 1)
+        self.assertEqual(
+            engine.positions[long_pid].margin * BTC, 870_000)
+        self.assertEqual(
+            engine.positions[short_pid].margin * BTC, 930_000)
+        engine.conservation_check()
+
+    def test_f7_no_interval_elapsed_and_bad_hours_refused(self):
+        engine = PerpEngine()
+        long_pid, _ = pair(engine)
+        margin = engine.positions[long_pid].margin
+        # A first settlement before one interval has elapsed is
+        # refused too: the anchor is the opening, not the
+        # first call.
+        for bad_hour in (7, -100, "8", 8.0, True):
+            with self.assertRaises(PerpError):
+                engine.settle_funding("mSPY", BTC, SPY, SPY,
+                                      hour=bad_hour)
+        self.assertEqual(engine.positions[long_pid].margin, margin)
+        self.assertEqual(engine.funding_due_hour("mSPY"), 8)
+        engine.conservation_check()
+
+    def test_f7_reopening_skips_empty_intervals(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine)
+        engine.close(long_pid, BTC, SPY, hour=10)
+        engine.close(short_pid, BTC, SPY, hour=10)
+        # Book empty from hour 10 to 100: the reopening anchors
+        # at the grid boundary 96, so one interval is due at
+        # 104 -- the empty hours never charge.
+        engine.open("a", "mSPY", "A", "long", VALUE, 2, BTC, SPY,
+                    hour=100)
+        engine.open("b", "mSPY", "A", "short", VALUE, 2, BTC, SPY,
+                    hour=100)
+        self.assertEqual(engine.funding_due_hour("mSPY"), 104)
+        result = engine.settle_funding("mSPY", BTC, SPY,
+                                       SPY * 101 // 100, hour=104)
+        self.assertEqual(result["intervals"], 1)
+        self.assertEqual(result["longs_pay_cents"], 10_000)
+        engine.conservation_check()

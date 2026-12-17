@@ -64,7 +64,8 @@ import copy
 from dataclasses import dataclass
 from itertools import combinations
 
-from amm import DEFAULT_MAX_DEVIATION_BPS, AmmError, _require_int
+from amm import (DEFAULT_MAX_DEVIATION_BPS, PROTOCOL_MAX_DEVIATION_BPS,
+                 AmmError, _require_int)
 from amm_ranges import RangePool
 
 
@@ -234,6 +235,10 @@ class TierRouter:
         _require_int(amount_in, "amount_in")
         _require_int(max_deviation_bps, "max_deviation_bps", minimum=0)
         _require_int(split_steps, "split_steps", minimum=2)
+        # Caller limit only tightens the protocol cap (amm.py); the
+        # quote must never promise a leg execution would refuse.
+        max_deviation_bps = min(max_deviation_bps,
+                                PROTOCOL_MAX_DEVIATION_BPS)
 
         candidates = []   # (legs tuple of RouteLeg)
         refused = {}

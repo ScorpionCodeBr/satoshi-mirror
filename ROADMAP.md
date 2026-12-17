@@ -5046,3 +5046,30 @@
 - No cap rise before the insurance fund holds its 5% target.
 - Any insurance-fund draw stops scaling for that asset until a public
   post-mortem.
+
+## Hard mode v1.0 (2026-12-17, owner order)
+
+- Closed ruler in `V1_RULER.md`: 20 named slices reachable with
+  only us and code; calendar/world gates (30 clean days, audits,
+  live operator set, adoption, mainnet) are post-v1.0 observation.
+  Ruler closure 15/20; WP5 Signet round trips were already closed
+  2026-12-15. This round closed slice 5 (qBTC wrap token engine,
+  `prototype/qbtc_wrap.py`: mint 1:1 vs verified lock, no replay,
+  fresh vault per lock, narrow 72h pause, 7-day forced exit,
+  pro-rata haircut on backing loss, conservation; 25 tests),
+  slice 17 (fresh adversarial pass found real critical flaws and
+  they were fixed + reverified: partial redeem under 100% CR
+  created qBTC -- now pro-rata, US$ 289.71 -> US$ 173.71 on the
+  probe vector; perp winner could withdraw unbacked profit --
+  insolvent counterparties liquidate first, US$ 479.80 ->
+  US$ 409.80, unallocated haircut zero; symbol pins its class;
+  exit prints no longer reprice supply/sweep/cap; atomicity and
+  strict types; AMM deviation cap is protocol, insurance skim
+  carries residue so slicing yields the same 80q; funding clock
+  charges elapsed intervals), and slice 18 (hidden clients 6/7/4;
+  RUNBOOK made copy-paste executable with a data-flow test,
+  decisions marked decided, stale numbers fixed, quickstart).
+  **18/20 closed (90%).** Open, honestly: slice 19 full suite
+  (33/34 modules green, 946 of 1,200 tests; `test_ledger` 254
+  exceeded its 600s chunk -- not a full pass) and slice 20
+  consolidated report. No false 100%.

@@ -31,9 +31,23 @@ is unsynced and knows no UTXOs.
 
 ## 1. Prerequisites
 
-- Python 3.12+, Rust/cargo (versions verified in PHASE1_PLAN.md
-  section 9), network access to a public Signet API and to the
-  Nasdaq historical-quote API (oracle closes). Chain evidence and
+- Python 3.12+, Rust/cargo (verified with Rust 1.100.1,
+  PHASE1_PLAN.md section 9; install via rustup from
+  <https://rustup.rs> if `cargo --version` fails — and note
+  rustup puts cargo in `~/.cargo/bin`, which a fresh shell may
+  not have on `PATH`: `export PATH="$HOME/.cargo/bin:$PATH"`),
+  `openssl` and `curl`, a bash shell (the snippets use
+  `mapfile` and process substitution; no `jq` needed — JSON
+  extraction is done with `python3`), network access to a
+  public Signet API and to the Nasdaq historical-quote API
+  (oracle closes). Run every snippet below in the **same**
+  bash session from the repo root: the variables each step
+  assigns (`USER_PK`, `VAULT_ID`, …) are how values flow
+  between steps, and they do not survive a new terminal. If
+  you must restart the shell, re-run the derivation/extraction
+  commands — key derivation is deterministic and every other
+  value is re-readable from the saved `*.out` / `*.json`
+  files named in its step. Chain evidence and
   broadcasts use one canonical Esplora-shaped base per command:
   `ledger.py` defaults to mempool.space; pass the global
   `--signet-api blockstream` (before the subcommand) to use
@@ -56,8 +70,15 @@ Build and verify before touching Signet:
 
 ```bash
 cd prototype && cargo build --bin mirror-vault --bin mirror-mldsa
-cd .. && python3 simulate.py
-python3 -m unittest discover -s tests   # all tests must pass
+cd ..
+python3 simulate.py                     # seconds
+# Smoke subset (about a minute or less):
+python3 -m unittest tests.test_runbook tests.test_simulate
+# Full suite: all tests must pass, but it is SLOW (over a
+# thousand tests; the crypto/ledger modules dominate — allow
+# tens of minutes on a loaded machine; dots with no failures
+# mean "still running", not "hung"):
+python3 -m unittest discover -s tests
 ```
 
 ## 2. Keys (fresh per vault, outside the repo)
@@ -80,21 +101,31 @@ openssl rand -hex 32 > ~/.config/satoshi-mirror-run/funding.key
 chmod 600 ~/.config/satoshi-mirror-run/*
 ```
 
-Derive the public values (each command prints one value per line):
+Derive the public values and capture them into shell
+variables (each `pubkey` prints three lines: compressed
+pubkey, x-only pubkey, Signet P2WPKH address; `address`
+prints four: aggregate, Taproot output key, Signet P2TR
+vault address, P2WSH address):
 
 ```bash
-# lines: compressed pubkey ($USER_PK, for propose), x-only
-# ($USER_XONLY, for mint/burn), Signet P2WPKH address ($USER_ADDR)
-prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/mspy-user.key
-# line 3 of the funding key is where faucet coins must land:
-prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/funding.key
-prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/mspy-hp.key
-# lines: aggregate, Taproot output key, Signet P2TR vault address, P2WSH address
-printf '%s\n%s\n' "$USER_PK" "$HP_PK" | prototype/target/debug/mirror-vault address
+# JSON field extractor used by later steps (no jq needed):
+json_get() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
+mapfile -t _user < <(prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/mspy-user.key)
+USER_PK=${_user[0]}        # compressed pubkey, for propose
+USER_XONLY=${_user[1]}     # x-only pubkey, for mint/burn
+USER_ADDR=${_user[2]}      # Signet P2WPKH payout address
+mapfile -t _hp < <(prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/mspy-hp.key)
+HP_PK=${_hp[0]}
+# Faucet/test coins must land at the funding address:
+mapfile -t _funding < <(prototype/target/debug/mirror-vault pubkey < ~/.config/satoshi-mirror-run/funding.key)
+FUNDING_ADDR=${_funding[2]}
+mapfile -t _vault < <(printf '%s\n%s\n' "$USER_PK" "$HP_PK" | prototype/target/debug/mirror-vault address)
+VAULT_ADDR=${_vault[2]}    # Signet P2TR vault address
 # ML-DSA-65 verifying key (bound to the vault at propose, step 2;
 # mint/burn refuse any other key)
 prototype/target/debug/mirror-mldsa pubkey < ~/.config/satoshi-mirror-run/mspy-mldsa.seed \
   > ~/.config/satoshi-mirror-run/mspy-mldsa.pub
+printf 'user %s\nvault %s\nfunding %s\n' "$USER_ADDR" "$VAULT_ADDR" "$FUNDING_ADDR"
 ```
 
 Use the P2TR (`tb1p...`) address as the vault address. The P2WSH
@@ -205,21 +236,34 @@ acceptance evidence.
    `oracle_fetch.py BTCUSD` run, not from memory (US$ 47,500 =
    `4750000` in the reference figures); the printed
    `required_lock_sats` is the amount to fund — 37,895 sats at
-   the reference price:
+   the reference price. Save the propose JSON and extract every
+   value later steps need from it:
 
    ```bash
-   python3 prototype/ledger.py propose mSPY 1000 4750000 "$USER_PK" "$HP_PK" \
-     ~/.config/satoshi-mirror-run/mspy-mldsa.pub
+   python3 prototype/oracle_fetch.py BTCUSD > /tmp/btc-propose-attestation.json
+   BTC_PRICE_CENTS=$(json_get /tmp/btc-propose-attestation.json price_usd_cents)
+   python3 prototype/ledger.py propose mSPY 1000 "$BTC_PRICE_CENTS" "$USER_PK" "$HP_PK" \
+     ~/.config/satoshi-mirror-run/mspy-mldsa.pub > propose-mspy.json
+   cat propose-mspy.json
+   VAULT_ID=$(json_get propose-mspy.json vault_id)
+   REQUIRED_LOCK_SATS=$(json_get propose-mspy.json required_lock_sats)
+   CR_BPS=$(json_get propose-mspy.json collateral_ratio_bps)
+   BTC_PRICE_CENTS=$(json_get propose-mspy.json btc_price_usd_cents_at_propose)
+   CREATED_AT_UNIX=$(json_get propose-mspy.json created_at_unix)
+   test "$(json_get propose-mspy.json vault_address)" = "$VAULT_ADDR" \
+     && echo "vault address matches section 2" \
+     || echo "STOP: vault address mismatch"
    ```
 
    The ML-DSA-65 verifying-key file is required here: its SHA-256
    fingerprint is bound to the vault (`mldsa_pubkey_sha256`), and
    `mint`/`burn` refuse any other key — a key supplied only with
    the signature would pin itself, and the post-quantum half
-   would add nothing over the Schnorr half. Record `vault_id`,
-   `required_lock_sats`, `collateral_ratio_bps`
-   (18000), `btc_price_usd_cents_at_propose` and `created_at_unix`
-   from the output — the mint authorisation binds all of them.
+   would add nothing over the Schnorr half. The extraction
+   commands above capture `vault_id`, `required_lock_sats`,
+   `collateral_ratio_bps` (18000), `btc_price_usd_cents_at_propose`
+   and `created_at_unix` — the mint authorisation binds all of
+   them, so they must come from this output, never be retyped.
    The ledger derives the vault address from both keys itself
    (BIP 327 MuSig2 + BIP 341 tweak) and binds it to the vault:
    the printed `vault_address` must equal the `tb1p...` address
@@ -234,9 +278,24 @@ acceptance evidence.
 
 3. **Build and sign the lock transaction** from the faucet UTXO
    sitting at the funding address. The shared node is unsynced
-   and knows no UTXOs, so name the UTXO explicitly — read its
-   txid/vout/value from the public Signet API
-   (`/signet/api/address/<funding-address>/utxo`). Output is raw
+   and knows no UTXOs, so name the UTXO explicitly — fetch the
+   funding address's UTXOs from the public Signet API and take
+   the largest confirmed one (if the balance is split across
+   UTXOs too small to fund the lock plus fee, consolidate
+   first; section 5):
+
+   ```bash
+   curl -fsS "https://mempool.space/signet/api/address/$FUNDING_ADDR/utxo" \
+     > funding-utxos.json
+   mapfile -t _utxo < <(python3 -c 'import json,sys; u=[x for x in json.load(open(sys.argv[1])) if x["status"]["confirmed"]]; u.sort(key=lambda x: -x["value"]); print(u[0]["txid"]); print(u[0]["vout"]); print(u[0]["value"])' funding-utxos.json)
+   UTXO_TXID=${_utxo[0]}
+   UTXO_VOUT=${_utxo[1]}
+   UTXO_SATS=${_utxo[2]}
+   printf 'funding UTXO %s:%s = %s sats (lock needs %s + fee)\n' \
+     "$UTXO_TXID" "$UTXO_VOUT" "$UTXO_SATS" "$REQUIRED_LOCK_SATS"
+   ```
+
+   Output of `lock-sign` is raw
    tx hex, txid, change, fee; at 10 sat/vB the signed shape is
    153 vB (fee 1,530 sats), change returns to the funding
    address, and dust change or an insufficient UTXO is refused
@@ -248,12 +307,18 @@ acceptance evidence.
        "$REQUIRED_LOCK_SATS" 10 \
      < ~/.config/satoshi-mirror-run/funding.key > lock-sign.out
    head -1 lock-sign.out > lock-tx.hex
+   LOCK_TXID=$(sed -n 2p lock-sign.out)
+   LOCK_VOUT=0
+   LOCKED_SATS=$REQUIRED_LOCK_SATS
    ```
 
    Exactly one vault output of exactly `required_lock_sats`:
    split locks are refused by design (the release spend is
-   1-input). Record `LOCK_TXID`/`LOCK_VOUT` from the output —
-   the txid is final before broadcast (it excludes the witness),
+   1-input). `lock-sign` prints raw hex, txid, change, fee —
+   line 2 is the txid, captured above; the vault output is
+   always vout 0 (change to the funding address is vout 1),
+   and the locked amount is exactly the required lock. The
+   txid is final before broadcast (it excludes the witness),
    which is what makes the next step possible.
 
 3b. **Pre-sign the timelocked refund — before broadcasting the
@@ -274,6 +339,7 @@ acceptance evidence.
          "$LOCK_TXID" "$LOCK_VOUT" "$REQUIRED_LOCK_SATS" "$USER_ADDR" 10 \
          "$REFUND_LOCKTIME_UNIX" > refund-sign.out
    head -1 refund-sign.out > refund-tx.hex
+   REFUND_TXID=$(sed -n 2p refund-sign.out)
    python3 prototype/ledger.py refund-record "$VAULT_ID" \
        "$LOCK_TXID" "$LOCK_VOUT" "$REQUIRED_LOCK_SATS" \
        "$USER_ADDR" "$REFUND_LOCKTIME_UNIX" refund-tx.hex
@@ -301,9 +367,11 @@ acceptance evidence.
 
    ```bash
    python3 prototype/ledger.py refund-broadcast "$VAULT_ID" "$USER_ADDR" refund-tx.hex --dry-run
-   python3 prototype/ledger.py refund-broadcast "$VAULT_ID" "$USER_ADDR" refund-tx.hex
-   # after at least 1 confirmation, with REFUND_TXID from the
-   # broadcast output (it is the recorded refund's txid):
+   python3 prototype/ledger.py refund-broadcast "$VAULT_ID" "$USER_ADDR" refund-tx.hex \
+     > refund-broadcast.out
+   # after at least 1 confirmation (REFUND_TXID was captured
+   # from refund-sign.out in step 3b; it is the recorded
+   # refund's txid):
    python3 prototype/ledger.py refund-chain "$VAULT_ID" "$REFUND_TXID" "$USER_ADDR"
    ```
 
@@ -378,7 +446,8 @@ acceptance evidence.
    ```bash
    prototype/target/debug/mirror-vault mint-sign "$VAULT_ID" mSPY 1000 \
        "$REQUIRED_LOCK_SATS" \
-     < ~/.config/satoshi-mirror-run/mspy-user.key
+     < ~/.config/satoshi-mirror-run/mspy-user.key > mint-sign.out
+   MINT_SCHNORR_SIG=$(sed -n 1p mint-sign.out)
    ```
 
    ML-DSA-65 half: digest over every term field, then sign it:
@@ -410,7 +479,9 @@ acceptance evidence.
 
    ```bash
    prototype/target/debug/mirror-vault burn-sign "$VAULT_ID" mSPY 1000 "$LOCKED_SATS" \
-     < ~/.config/satoshi-mirror-run/mspy-user.key
+     < ~/.config/satoshi-mirror-run/mspy-user.key > burn-sign.out
+   SCHNORR_SIG=$(sed -n 1p burn-sign.out)
+   RELEASE_SATS=$(sed -n 2p burn-sign.out)
    ```
 
    ML-DSA-65 half: digest, then sign it with the seed (seed and
@@ -447,7 +518,10 @@ acceptance evidence.
    ```bash
    cat ~/.config/satoshi-mirror-run/mspy-user.key ~/.config/satoshi-mirror-run/mspy-hp.key \
      | prototype/target/debug/mirror-vault release-sign \
-         "$LOCK_TXID" "$LOCK_VOUT" "$LOCKED_SATS" "$USER_ADDR" 10
+         "$LOCK_TXID" "$LOCK_VOUT" "$LOCKED_SATS" "$USER_ADDR" 10 \
+     > release-sign.out
+   head -1 release-sign.out > release-tx.hex
+   RELEASE_TXID=$(sed -n 2p release-sign.out)
    python3 prototype/ledger.py release-broadcast "$VAULT_ID" "$USER_ADDR" release-tx.hex --dry-run
    python3 prototype/ledger.py release-broadcast "$VAULT_ID" "$USER_ADDR" release-tx.hex
    ```
@@ -475,7 +549,12 @@ python3 prototype/wp6_shock_demo.py
 US$ 10,000 mSPY at 200%, fund at its 5% target, BTC −50% +
 mSPY +10% → CR 90.91%, fund draw US$ 499.50, haircut US$ 500.42,
 vault DEFAULTED. Crafted attestations and test keys; nothing
-here touches a chain.
+here touches a chain. The demo prints the full ledger status
+JSON before/after (long audit lists — that is the evidence,
+not an error); the three numbers above are in the after-mint
+shock summary. `synthetic_supply_cents: 999000` after the
+US$ 10,000 mint is the 0.10% mint fee netted out
+(US$ 10,000 − US$ 10 fee = US$ 9,990 of supply).
 
 ## 5. Known limitations (Phase 1, stated plainly)
 
@@ -608,11 +687,19 @@ crate (`prototype/vault/` — terms, MuSig2, Taproot, release,
 P2WSH, ML-DSA-65), the attestation format in
 `prototype/vault/src/oracle.rs` (a FROST signature verifies
 through the same code; only the pinned key changes), and
-`simulate.py` as the math reference. Open decisions that stay
-with the project owner, not the operator: rollup choice, perp leverage
-cap, launch asset order,
-qBTC emergency-pause trigger, listing-bond size, and the
-Taproot-vs-P2WSH default. Funding lesson: size any testnet mint
+`simulate.py` as the math reference. The 2026-12-15/16
+decision council already settled the operator-facing design
+choices — rollup (dedicated hash-based-proof Mirror Chain),
+perp leverage caps (2x Classes A/B, 1x Class C), launch order
+(mSPY -> mAAPL -> mPETR4 -> mMXRF11, gated), per-class
+insurance sub-funds (separate for spot and perp books, no
+cross-draw), the narrow qBTC emergency pause, and the
+class-tiered listing bond — see `../DECISIONS.md` (parameters
+in `decisions.py`); none of these is an open operator choice
+or a reason to stall. Genuinely still open, and the project
+owner's to decide: the Taproot-vs-P2WSH default vault
+(section 2) and the WP2c clawback delay length / watcher
+duty. Funding lesson: size any testnet mint
 to what its funding source can actually provide — the canonical
 US$ 10,000 mint (37,894,737 sats) is unfundable from a faucet,
 which is why this runbook mints US$ 10.

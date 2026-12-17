@@ -288,7 +288,10 @@ class ClassTiers(unittest.TestCase):
     def test_each_class_mints_at_its_target(self):
         chain = MirrorChain()
         for cls in D.CLASSES:
-            pid = chain.mint("alice", "mX", cls, VALUE, BTC, SPY)
+            # One symbol per class: a symbol's class is fixed by
+            # its first accepted mint (class-shopping guard), so
+            # the old single-"mX"-in-every-class form is refused.
+            pid = chain.mint("alice", f"mX{cls}", cls, VALUE, BTC, SPY)
             self.assertEqual(
                 chain.ratio_bps(chain.positions[pid], BTC, SPY),
                 D.CR_TARGET_BPS[cls])
@@ -1337,3 +1340,266 @@ class SystemicBtcHalt(unittest.TestCase):
         self.assertIsNotNone(self.chain.btc_breaker_halt())
         lift_btc_breaker(self.chain)
         self.chain.conservation_check()
+
+
+class AdversarialFixes20261217(unittest.TestCase):
+    """Findings F1/F3(spot)/F4/F5(mirror)/F7(mirror types).
+
+    Hand literals at BTC = US$ 100,000 (10,000,000 cents): a
+    US$ 100 class-A mint locks US$ 180 collateral against US$ 100
+    debt and credits 5 cents to the sub-fund (half the 10-cent
+    mint fee). Expected values below are pro-rata / reference-
+    print arithmetic done by hand, not the code's formulas.
+    """
+
+    BTC100K = 10_000_000
+
+    def _snapshot(self, chain):
+        return (len(chain.positions), len(chain.events),
+                dict(chain.insurance), chain.treasury,
+                {pid: (p.collateral, p.debt_units, p.closed)
+                 for pid, p in chain.positions.items()})
+
+    def test_f1_partial_redeem_underwater_is_pro_rata(self):
+        chain = MirrorChain()
+        pid = chain.mint("alice", "mSPY", "A", 100_00,
+                         self.BTC100K, 100_00)
+        # Asset triples: debt US$ 300, collateral US$ 180 (60%).
+        # Redeeming US$ 290 releases 180 x 290/300 = US$ 174.00
+        # pro-rata, less the 29-cent fee: US$ 173.71 paid (the
+        # old code paid US$ 289.71 and left collateral -US$ 110).
+        paid = chain.redeem(pid, 290_00, self.BTC100K, 300_00)
+        pos = chain.positions[pid]
+        self.assertEqual(paid * self.BTC100K, 17_371)
+        self.assertEqual(pos.collateral * self.BTC100K, 600)
+        self.assertEqual(chain.debt_cents(pos, 300_00), 1_000)
+        # Surviving ratio unchanged at 60%, never worsened.
+        self.assertEqual(chain.ratio_bps(pos, self.BTC100K, 300_00),
+                         6_000)
+        # Liquidation of the remainder: keeper takes the US$ 6
+        # that exists (never negative), draw is the sub-fund's
+        # 5 + 14.5 = 19.5 cents, haircut the rest of the gap.
+        result = chain.liquidate(pid, self.BTC100K, 300_00)
+        self.assertEqual(result["keeper_cents"], 600)
+        self.assertEqual(result["draw_cents"], Fraction(39, 2))
+        self.assertEqual(result["haircut_cents"], Fraction(761, 2))
+        chain.conservation_check()
+
+    def test_f1_first_exit_cannot_drain_underwater_position(self):
+        chain = MirrorChain()
+        pid = chain.mint("alice", "mSPY", "A", 100_00,
+                         self.BTC100K, 100_00)
+        # Debt US$ 300 / collateral US$ 180; redeeming US$ 170
+        # releases 170/300 x 180 = US$ 102.00 less 17-cent fee.
+        paid = chain.redeem(pid, 170_00, self.BTC100K, 300_00)
+        pos = chain.positions[pid]
+        self.assertEqual(paid * self.BTC100K, 10_183)
+        self.assertEqual(pos.collateral * self.BTC100K, 7_800)
+        self.assertEqual(chain.debt_cents(pos, 300_00), 13_000)
+        self.assertEqual(chain.ratio_bps(pos, self.BTC100K, 300_00),
+                         6_000)
+        chain.conservation_check()
+
+    def test_f1_short_partial_redeem_underwater_is_pro_rata(self):
+        chain = MirrorChain()
+        pid = chain.mint_short("alice", "mSPY", "A", 100_00,
+                               self.BTC100K, 100_00)
+        # Asset falls to US$ 5: inverse debt US$ 195 against
+        # US$ 180 collateral. Redeeming US$ 185 releases
+        # 180 x 185/195 = US$ 170.769... less the 18.5-cent fee
+        # (old code paid US$ 184.815, collateral -US$ 5).
+        paid = chain.redeem(pid, 185_00, self.BTC100K, 5_00)
+        pos = chain.positions[pid]
+        self.assertEqual(paid * self.BTC100K, Fraction(443_519, 26))
+        self.assertEqual(pos.collateral * self.BTC100K,
+                         Fraction(12_000, 13))
+        self.assertEqual(chain.debt_cents(pos, 5_00), 1_000)
+        chain.conservation_check()
+
+    def test_partial_redeem_at_exactly_100_percent_pays_par(self):
+        chain = MirrorChain()
+        pid = chain.mint("alice", "mSPY", "A", 100_00,
+                         self.BTC100K, 100_00)
+        # Asset at US$ 180: debt = collateral = US$ 180 exactly,
+        # so a US$ 50 partial redeem still releases par less fee.
+        paid = chain.redeem(pid, 50_00, self.BTC100K, 180_00)
+        pos = chain.positions[pid]
+        self.assertEqual(paid * self.BTC100K, 4_995)
+        self.assertEqual(pos.collateral * self.BTC100K, 13_000)
+        self.assertEqual(chain.debt_cents(pos, 180_00), 13_000)
+        chain.conservation_check()
+
+    def test_f3_symbol_class_fixed_by_first_accepted_mint(self):
+        chain = MirrorChain()
+        chain.mint("eve", "mRISKY", "C", 100_00, self.BTC100K, 100_00)
+        before = self._snapshot(chain)
+        # Class shopping: the same symbol at class-A terms (180%
+        # instead of 250%, draw on the A fund) is refused, long
+        # and short, mutating nothing -- even at a print that
+        # would trip the breaker, no halt latches.
+        for mint in (chain.mint, chain.mint_short):
+            with self.assertRaises(MirrorChainError):
+                mint("eve", "mRISKY", "A", 100_00, self.BTC100K,
+                     100_00)
+            with self.assertRaises(MirrorChainError):
+                mint("eve", "mRISKY", "A", 100_00, self.BTC100K,
+                     999_00)
+        self.assertEqual(self._snapshot(chain), before)
+        self.assertIsNone(chain.breaker_halt("mRISKY"))
+        # Same class still mints.
+        chain.mint("eve", "mRISKY", "C", 100_00, self.BTC100K, 100_00)
+        chain.conservation_check()
+
+    def test_f3_refused_first_mint_does_not_fix_class(self):
+        chain = MirrorChain()
+        chain.set_pause("unexplained_vault_spend", 7)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("eve", "mNEW", "C", 100_00, self.BTC100K,
+                       100_00)
+        chain.set_pause("unexplained_vault_spend", 6)
+        # The refused attempt squatted nothing: class A is free.
+        chain.mint("eve", "mNEW", "A", 100_00, self.BTC100K, 100_00)
+        chain.conservation_check()
+
+    def test_f4_dust_exit_print_cannot_drain_insurance(self):
+        chain = MirrorChain()
+        pid = chain.mint("a", "mAAA", "A", 100_000_00,
+                         self.BTC100K, 100_00)
+        # Sub-fund US$ 50 against US$ 100,000 supply (ceiling
+        # US$ 7,500): no sweep is due at reference prints.
+        self.assertEqual(chain.insurance["A"] * self.BTC100K, 5_000)
+        # Dust redeem of 1 cent at a 1-cent asset print: the
+        # exit settles, but supply stays measured at the mint
+        # print, so only the fee's half-cent share moves
+        # (old code swept the sub-fund US$ 50 -> US$ 0.74).
+        chain.redeem(pid, 1, self.BTC100K, 1)
+        self.assertEqual(chain.insurance["A"] * self.BTC100K,
+                         Fraction(10_000_001, 2_000))
+        self.assertEqual(chain.treasury * self.BTC100K,
+                         Fraction(10_000_001, 2_000))
+        self.assertFalse([e for e in chain.events
+                          if e["kind"] == "insurance_overflow_sweep"])
+        chain.conservation_check()
+
+    def test_f4_dust_exit_btc_print_cannot_drain_insurance(self):
+        chain = MirrorChain()
+        pid = chain.mint("a", "mAAA", "A", 100_000_00,
+                         self.BTC100K, 100_00)
+        # Same dust exit at a 1000x BTC print: the sweep still
+        # values cover at the last accepted mint's BTC print
+        # (old code swept US$ 50 -> US$ 7.50 at true prices).
+        chain.redeem(pid, 1, self.BTC100K * 1_000, 100_00)
+        self.assertEqual(chain.insurance["A"] * self.BTC100K,
+                         Fraction(10_000_000_001, 2_000_000))
+        self.assertFalse([e for e in chain.events
+                          if e["kind"] == "insurance_overflow_sweep"])
+        chain.conservation_check()
+
+    def test_f4_dust_exit_cannot_shrink_supply_under_cap(self):
+        chain = MirrorChain(supply_caps_cents={"A": 200_00})
+        first = chain.mint("a", "mAAA", "A", 100_00,
+                           self.BTC100K, 100_00)
+        chain.mint("b", "mBBB", "A", 100_00, self.BTC100K, 100_00)
+        # Dust redeem at a US$ 1 print burns 0.01 units; measured
+        # at the mint print supply is still US$ 199, so a third
+        # US$ 99 mint busts the US$ 200 cap and is refused.
+        chain.redeem(first, 1, self.BTC100K, 100)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("c", "mBBB", "A", 99_00, self.BTC100K, 100_00)
+        chain.conservation_check()
+
+    def test_f4_liquidation_print_cannot_shrink_supply_under_cap(self):
+        chain = MirrorChain(supply_caps_cents={"A": 200_00})
+        chain.mint("a", "mAAA", "A", 100_00, self.BTC100K, 100_00)
+        small = chain.mint("b", "mAAA", "A", 50_00,
+                           self.BTC100K, 100_00)
+        # Partial liquidation at a US$ 1 asset print (BTC print
+        # crashed to match): settles, but the surviving supply
+        # stays measured at the US$ 100 mint print, so the
+        # US$ 99 third mint still busts the cap.
+        result = chain.liquidate(small, 72_222, 100)
+        self.assertFalse(result["full"])
+        self.assertGreaterEqual(result["keeper_cents"], 0)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("c", "mBBB", "A", 99_00, self.BTC100K, 100_00)
+        chain.conservation_check()
+
+    def test_f5_full_redeem_collateral_below_fee_still_closes(self):
+        chain = MirrorChain()
+        pid = chain.mint("alice", "mSPY", "A", 100_00,
+                         self.BTC100K, 100_00)
+        # BTC falls 10,000x: collateral worth 1.8 cents against
+        # a 10-cent nominal fee. The fee is capped at the
+        # collateral, paid is zero, the position closes and
+        # conservation holds (old code raised after closing,
+        # stranding the collateral and breaking conservation).
+        paid = chain.redeem(pid, 100_00, self.BTC100K // 10_000,
+                            100_00)
+        self.assertEqual(paid, 0)
+        self.assertTrue(chain.positions[pid].closed)
+        # Mint fee half (5 cents at US$ 100k) plus half the
+        # capped redeem fee (0.0009 qBTC) on each side.
+        self.assertEqual(chain.insurance["A"],
+                         Fraction(1_801, 2_000_000))
+        self.assertEqual(chain.treasury, Fraction(1_801, 2_000_000))
+        chain.conservation_check()
+        # Retry cannot double-book: the position is closed and
+        # balances do not move again.
+        before = self._snapshot(chain)
+        with self.assertRaises(MirrorChainError):
+            chain.redeem(pid, 100_00, self.BTC100K // 10_000, 100_00)
+        self.assertEqual(self._snapshot(chain), before)
+        chain.conservation_check()
+
+    def test_f5_f7_malformed_mint_mutates_nothing(self):
+        chain = MirrorChain()
+        bad_calls = [
+            ("alice", "mSPY", "A", 100.5, self.BTC100K, 100_00),
+            ("alice", "mSPY", "A", True, self.BTC100K, 100_00),
+            ("alice", "mSPY", "A", 100_00, float(self.BTC100K), 100_00),
+            ("alice", "mSPY", "A", 100_00, self.BTC100K, 100.0),
+            ("alice", 123, "A", 100_00, self.BTC100K, 100_00),
+            (None, "mSPY", "A", 100_00, self.BTC100K, 100_00),
+            ("", "mSPY", "A", 100_00, self.BTC100K, 100_00),
+            ("alice", "", "A", 100_00, self.BTC100K, 100_00),
+        ]
+        for args in bad_calls:
+            for mint in (chain.mint, chain.mint_short):
+                with self.assertRaises(MirrorChainError):
+                    mint(*args)
+        self.assertEqual(self._snapshot(chain),
+                         (0, 0, {c: Fraction(0) for c in D.CLASSES},
+                          Fraction(0), {}))
+        self.assertIsNone(chain.breaker_halt("mSPY"))
+        self.assertIsNone(chain.btc_breaker_halt())
+        # A valid retry opens exactly one position.
+        chain.mint("alice", "mSPY", "A", 100_00, self.BTC100K, 100_00)
+        self.assertEqual(len(chain.positions), 1)
+        chain.conservation_check()
+
+    def test_f5_f7_malformed_exit_and_topup_mutate_nothing(self):
+        chain = MirrorChain()
+        pid = chain.mint("alice", "mSPY", "A", 100_00,
+                         self.BTC100K, 100_00)
+        before = self._snapshot(chain)
+        for bad in (0.1, True, "1", 0, -1, Fraction(0)):
+            with self.assertRaises(MirrorChainError):
+                chain.top_up(pid, bad)
+        for args in [(pid, 10.5, self.BTC100K, 100_00),
+                     (pid, True, self.BTC100K, 100_00),
+                     (pid, 10_00, float(self.BTC100K), 100_00),
+                     (pid, 10_00, self.BTC100K, "100"),
+                     (True, 10_00, self.BTC100K, 100_00),
+                     (1.0, 10_00, self.BTC100K, 100_00)]:
+            with self.assertRaises(MirrorChainError):
+                chain.redeem(*args)
+        with self.assertRaises(MirrorChainError):
+            chain.liquidate(pid, float(self.BTC100K), 100_00)
+        with self.assertRaises(MirrorChainError):
+            chain.liquidate_all({"mSPY": (float(self.BTC100K), 100_00)})
+        self.assertEqual(self._snapshot(chain), before)
+        # Exact int top-up is accepted and stays exact.
+        chain.top_up(pid, 1)
+        self.assertIsInstance(chain.positions[pid].collateral,
+                              Fraction)
+        chain.conservation_check()

@@ -63,7 +63,7 @@ class TestQuoting(unittest.TestCase):
         pools = [make_pool(5), make_pool(30)]
         router = TierRouter(pools)
         before = [state(p) for p in pools]
-        router.quote("q_to_m", 400_000, max_deviation_bps=100_000)
+        router.quote("q_to_m", 10_000)
         self.assertEqual([state(p) for p in pools], before)
 
     def test_split_beats_single_on_price_impact(self):
@@ -72,14 +72,13 @@ class TestQuoting(unittest.TestCase):
         # and the impact saved beats the dearer fee on part.
         router = TierRouter([make_pool(5, 10_000_000),
                              make_pool(30, 10_000_000)])
-        route = router.quote("q_to_m", 400_000,
-                             max_deviation_bps=100_000)
+        route = router.quote("q_to_m", 100_000)
         self.assertEqual(len(route.legs), 2)
         self.assertGreater(route.split_gain, 0)
         self.assertEqual(route.amount_out,
                          route.best_single_out + route.split_gain)
         self.assertEqual(sum(leg.amount_in for leg in route.legs),
-                         400_000)
+                         100_000)
         self.assertEqual(route.total_fee,
                          sum(leg.quote.fee for leg in route.legs))
 

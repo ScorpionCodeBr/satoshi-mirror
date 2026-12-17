@@ -98,17 +98,20 @@ class LaunchInsurancePauseBond(unittest.TestCase):
             D.book_insurance_overflow_cents(
                 "perp", Fraction(151, 2), 1_000), Fraction(1, 2))
 
-    def test_book_overflow_zero_base_spot_strips_perp_retains(self):
-        # Spot behaviour is unchanged: zero supply, whole sub-fund
-        # is overflow. Perp zero matched notional sweeps nothing,
-        # so a dormant book keeps its cover for reopening.
+    def test_book_overflow_zero_base_sweeps_nothing_either_book(self):
+        # Dormant-book guard in both books: zero spot supply /
+        # zero perp matched notional sweeps nothing, so the
+        # sub-fund keeps its cover for reopening instead of a
+        # zero ceiling stripping it whole.
         self.assertEqual(
-            D.book_insurance_overflow_cents("spot", 50_000_00, 0),
-            50_000_00)
+            D.book_insurance_overflow_cents("spot", 50_000_00, 0), 0)
+        self.assertEqual(
+            D.book_insurance_overflow_cents("spot", 100, 0), 0)
         self.assertEqual(
             D.book_insurance_overflow_cents("perp", 50_000_00, 0), 0)
         self.assertEqual(
             D.book_insurance_overflow_cents("perp", 0, 0), 0)
+        self.assertEqual(D.insurance_overflow_cents(100, 0), 0)
 
     def test_book_overflow_invalid_inputs_rejected(self):
         for bad in (-1, True, False, 1.0, 80_000_00.0, "100", None):
@@ -268,7 +271,44 @@ class LaunchInsurancePauseBond(unittest.TestCase):
             self.assertIn(action, out["never_halts"])
             self.assertNotIn(action, out["halts"])
         self.assertFalse(D.pause_decision("ec_break_demonstrated", 6)["paused"])
-        self.assertFalse(D.pause_decision("rumour", 11)["paused"])
+        # Unknown trigger is refused outright, never a silent
+        # "not paused" -- and operator validation is not
+        # skipped on the way there.
+        with self.assertRaises(ValueError):
+            D.pause_decision("rumour", 11)
+        with self.assertRaises(ValueError):
+            D.pause_decision("bogus", 999)
+
+    def test_strict_integer_types_no_bool_float_coercion(self):
+        # Operators: int 0..11 only (7.5 must not pause).
+        for bad in (7.5, 7.0, True, "7", None, -1, 12):
+            with self.assertRaises(ValueError):
+                D.pause_decision("ec_break_demonstrated", bad)
+        # Cents: int only, no bool/float, in margin/liquidation.
+        for bad in (100.5, 100.0, True, "100", None, -1):
+            with self.assertRaises(ValueError):
+                D.perp_margin_cents(bad, "A", 1)
+            with self.assertRaises(ValueError):
+                D.perp_liquidation_level_cents(bad, "A", 1)
+        # Leverage: int only, no bool/float.
+        for bad in (True, 1.0, 1.5, "1", None, 0):
+            with self.assertRaises(ValueError):
+                D.perp_margin_cents(100_00, "A", bad)
+        # Other cents helpers refuse bool/float too.
+        for call in (
+                lambda: D.insurance_target_cents(100.0),
+                lambda: D.insurance_target_cents(True),
+                lambda: D.insurance_overflow_cents(100.0, 1_000),
+                lambda: D.insurance_overflow_cents(100, True),
+                lambda: D.insurance_draw(100, 50.5),
+                lambda: D.operator_bond_cents(100.0),
+                lambda: D.operator_pay(100.0, {"op": 1}),
+                lambda: D.operator_pay(100, {"op": 1.5}),
+                lambda: D.operator_month_status(1.5, 100),
+                lambda: D.listing_bond_sats("A", 50_000_00.0),
+                lambda: D.listing_bond_sats("A", True)):
+            with self.assertRaises(ValueError):
+                call()
 
     def test_emergency_closure_needs_nine_and_evidence(self):
         evidence = "c" * 64

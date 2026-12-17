@@ -36,14 +36,25 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
 - Swap fee is 0.05% (5 bps) of the input, rounded up so a
   swap never trades for free. 80% of the fee stays in the
   reserves for LPs; 20% is skimmed to an insurance
-  accumulator in the input token (WHITEPAPER.md section 9.1;
-  integer rounding of the split favours LPs by <5 minor
-  units). Output is floored: rounding always favours the
-  pool, and ``k`` never decreases across a swap.
+  accumulator in the input token (WHITEPAPER.md section 9.1).
+  The skim is 20% of the *exact* (pre-ceil) fee, with the
+  sub-unit residue carried per input token across swaps:
+  slicing one swap into many therefore yields the same
+  insurance total (within the <1-unit residue still carried)
+  instead of flooring each slice's skim to zero, and the
+  ceil dust of the charged fee goes to LPs. ``fee ==
+  insurance_fee + lp_fee`` exactly on every swap; no unit
+  is created -- the residue is a claim on future fees, not
+  tokens held. Output is floored: rounding always favours
+  the pool, and ``k`` never decreases across a swap.
 - Depeg guard: a swap whose post-trade price would sit more
-  than ``max_deviation_bps`` (default 100 = the 1% Phase 2
-  success criterion) from the oracle *and* further from it
-  than before the trade is refused. A corrective arbitrage
+  than the protocol cap of 100 bps (the 1% Phase 2 success
+  criterion) from the oracle *and* further from it than
+  before the trade is refused. The caller's
+  ``max_deviation_bps`` may only tighten that cap, never
+  loosen it: the effective limit is
+  ``min(max_deviation_bps, 100)``, so an inflated parameter
+  cannot waive the peg guarantee. A corrective arbitrage
   trade that moves the price back toward the oracle is
   always allowed, however far out the pool starts -- the
   guard must never trap the peg it protects.
@@ -126,7 +137,8 @@ CIRCUIT_BREAKER_BPS = D.CIRCUIT_BREAKER_BPS  # >10% uncorroborated
 # Shared system-wide BTC/USD halt state (ORACLE_SPEC section 7):
 # wire one instance into pools and books to halt them together.
 SystemicBtcHalt = D.SystemicBtcHalt
-DEFAULT_MAX_DEVIATION_BPS = 100  # 1% depeg success criterion
+PROTOCOL_MAX_DEVIATION_BPS = 100  # 1% depeg criterion; hard cap
+DEFAULT_MAX_DEVIATION_BPS = PROTOCOL_MAX_DEVIATION_BPS
 _SYMBOL = re.compile(r"^m[A-Z0-9]{2,12}$")
 
 
@@ -158,6 +170,29 @@ def _deviation_bps(price, oracle):
     return (price - oracle) * BPS / oracle
 
 
+def _effective_max_deviation_bps(requested):
+    """Trader limit, tightened to the protocol cap (never loosened)."""
+    _require_int(requested, "max_deviation_bps", minimum=0)
+    return min(requested, PROTOCOL_MAX_DEVIATION_BPS)
+
+
+def _insurance_skim(amount_in, fee_bps, residue):
+    """(insurance_fee, new_residue) for one swap.
+
+    Exact skim is 20% of the exact fee
+    (``amount_in * fee_bps / BPS``); the carried sub-unit
+    ``residue`` (a Fraction in [0, 1)) makes the cumulative
+    integer skim slicing-invariant: splitting a swap cannot
+    floor the insurance share away. The integer part never
+    exceeds the ceil-rounded charged fee, so ``lp_fee``
+    stays non-negative.
+    """
+    due = residue + Fraction(
+        amount_in * fee_bps * INSURANCE_SHARE_BPS, BPS * BPS)
+    insurance_fee = due.numerator // due.denominator
+    return insurance_fee, due - insurance_fee
+
+
 @dataclass(frozen=True)
 class Quote:
     direction: str            # "q_to_m" or "m_to_q"
@@ -169,6 +204,9 @@ class Quote:
     price_before: Fraction    # qBTC per mASSET, marginal
     price_after: Fraction
     deviation_after_bps: Fraction
+    # Carried sub-unit skim residue after this swap executes
+    # (quote() itself mutates nothing).
+    insurance_residue_after: Fraction = Fraction(0)
 
 
 @dataclass(frozen=True)
@@ -506,6 +544,8 @@ class AmmPool(BreakerHaltMixin):
         self.shares = {}
         self.insurance_m = 0
         self.insurance_q = 0
+        self._insurance_residue_m = Fraction(0)
+        self._insurance_residue_q = Fraction(0)
         self._init_breaker_halt(systemic_btc_halt)
 
     # -- views -------------------------------------------------------
@@ -604,6 +644,8 @@ class AmmPool(BreakerHaltMixin):
 
         No authorisation model in the emulation: the caller is
         trusted to be the fund. LP withdrawal never touches this.
+        The carried sub-unit skim residue stays: it is owed to
+        insurance but is not yet a whole minor unit.
         """
         collected = (self.insurance_m, self.insurance_q)
         self.insurance_m = 0
@@ -715,7 +757,10 @@ class AmmPool(BreakerHaltMixin):
         if self.total_shares == 0:
             raise AmmError("empty pool cannot quote")
         fee = -(-amount_in * SWAP_FEE_BPS // BPS)  # ceil: never free
-        insurance_fee = fee * INSURANCE_SHARE_BPS // BPS
+        residue = (self._insurance_residue_q if direction == "q_to_m"
+                   else self._insurance_residue_m)
+        insurance_fee, residue_after = _insurance_skim(
+            amount_in, SWAP_FEE_BPS, residue)
         lp_fee = fee - insurance_fee
         net_in = amount_in - fee
         if net_in <= 0:
@@ -748,14 +793,15 @@ class AmmPool(BreakerHaltMixin):
             amount_out=amount_out, price_before=price_before,
             price_after=price_after,
             deviation_after_bps=_deviation_bps(
-                price_after, self.oracle_price))
+                price_after, self.oracle_price),
+            insurance_residue_after=residue_after)
 
     def swap(self, direction, amount_in, min_out=1,
              max_deviation_bps=DEFAULT_MAX_DEVIATION_BPS):
         if self.halted:
             raise AmmError(f"pool halted: {self.halt_reason}")
         _require_int(min_out, "min_out")
-        _require_int(max_deviation_bps, "max_deviation_bps", minimum=0)
+        limit_bps = _effective_max_deviation_bps(max_deviation_bps)
         quote = self.quote(direction, amount_in)
         if quote.amount_out < min_out:
             raise AmmError(
@@ -763,20 +809,25 @@ class AmmPool(BreakerHaltMixin):
                 f"min_out {min_out}")
         before = abs(self.deviation_bps())
         after = abs(quote.deviation_after_bps)
-        if after > max_deviation_bps and after > before:
+        if after > limit_bps and after > before:
             raise AmmError(
                 f"depeg guard: post-trade deviation "
                 f"{float(after):.1f} bps exceeds "
-                f"{max_deviation_bps} bps and worsens the peg; "
+                f"{limit_bps} bps (protocol cap "
+                f"{PROTOCOL_MAX_DEVIATION_BPS} bps; caller limit "
+                f"{max_deviation_bps} bps can only tighten it) "
+                "and worsens the peg; "
                 "use the mint/redeem backstop or a smaller size")
         if direction == "q_to_m":
             self.reserve_q += amount_in - quote.insurance_fee
             self.reserve_m -= quote.amount_out
             self.insurance_q += quote.insurance_fee
+            self._insurance_residue_q = quote.insurance_residue_after
         else:
             self.reserve_m += amount_in - quote.insurance_fee
             self.reserve_q -= quote.amount_out
             self.insurance_m += quote.insurance_fee
+            self._insurance_residue_m = quote.insurance_residue_after
         return quote
 
 

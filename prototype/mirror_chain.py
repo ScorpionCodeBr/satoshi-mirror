@@ -13,11 +13,28 @@ the events themselves, under the decided parameters
   B 210%, C 250%), pay the 0.10% mint fee (50% to the class
   insurance sub-fund, 50% treasury), receive V of mASSET debt.
 - ``redeem`` (partial or full close): burn debt worth V, release
-  qBTC worth V minus the 0.10% redeem fee (same split). Releasing
-  exactly V against V of debt can only raise the ratio, so a
-  partial close never endangers the position; a full close
-  releases all remaining collateral minus the fee. Redemption is
+  qBTC minus the 0.10% redeem fee (same split). At or above
+  100% collateralisation a partial close releases exactly V,
+  which can only raise the ratio. Below 100% a partial close
+  releases only the pro-rata share ``collateral x V / debt``:
+  releasing V at par there would pay the first exit more than
+  its share, worsen (or negate) the surviving collateral, and
+  drain later holders, so the surviving ratio is left exactly
+  unchanged instead. A full close releases all remaining
+  collateral. The fee is nominally 0.10% of V but capped at
+  the qBTC released, so a deeply underwater exit still closes
+  (paid may be zero) instead of trapping the position or
+  breaking conservation; collateral never goes negative and
+  a keeper is never paid a negative amount. Redemption is
   never halted by an emergency pause.
+- Symbol-to-class registry: a symbol's class is fixed by its
+  first *accepted* mint (long or short); a later mint of the
+  same symbol in another class is refused with state unchanged
+  (no cheaper tier, no other class's sub-fund -- "class
+  shopping"). A refused mint fixes nothing, so a symbol cannot
+  be squatted by an attempt that never opened. Which class a
+  symbol *should* list in remains listing governance outside
+  this module; this is defence in depth inside it.
 - ``top_up``: add collateral at any time, never halted.
 - ``liquidate``: permissionless, at or below the class liquidation
   line (inclusive, WHITEPAPER.md section 3.4). Partial by design:
@@ -45,9 +62,15 @@ the events themselves, under the decided parameters
   A short is never a borrowed asset: no borrow fee, no recall.
 - Insurance overflow sweep (DECISIONS.md section 5): each fee
   credit sweeps the class sub-fund's excess above 7.5% of current
-  class supply (open debt at each symbol's last known price) to
-  the treasury, exact qBTC, so fee income cannot hoard cover far
-  beyond the 5% target as supply shrinks. Zero class supply
+  class supply to the treasury, exact qBTC, so fee income cannot
+  hoard cover far beyond the 5% target as supply shrinks. Supply
+  and the sub-fund are both measured at reference prints -- each
+  symbol's last *accepted mint* asset print and the last accepted
+  mint's BTC print -- never at an exit print: a dust redeem or
+  liquidation at a manipulated print settles that exit at its
+  print but cannot reprice the class, drain the sub-fund through
+  the sweep, or shrink measured supply under a cap. Only an
+  accepted mint moves a reference print. Zero class supply
   sweeps nothing -- the same dormant-book guard as the perp
   book: a zero ceiling would strip the cover (and the
   5%-of-new-cap seeding) reopening relies on. Price moves alone
@@ -85,17 +108,18 @@ the events themselves, under the decided parameters
   and once the book is empty ``close_class`` runs immediately
   instead of waiting out 4,320 dormant hours. Dust-tail reserve
   (DECISIONS.md section 5): after 4,320 hours in class-wide
-  settlement, aggregate remaining debt at last known prices of
-  at most US$ 1,000 no longer strands the sub-fund -- closure
-  retains 100% of that dust debt in qBTC (at the closure BTC
+  settlement, aggregate remaining debt at reference (last
+  accepted mint) prices of at most US$ 1,000 no longer strands
+  the sub-fund -- closure retains 100% of that dust debt in
+  qBTC (at the closure BTC
   price, capped by the balance) claimable indefinitely, sweeps
   only the excess, and dust redeem/liquidation never halt; when
   the book finally empties, a further ``close_class`` releases
   the unspent reserve to the treasury. Honest limits: the
   declaration is irreversible (no resume path, unlike the
   pause), triggers are attestations the evidence hash makes
-  auditable but not true, the dust measure uses last known
-  prices (a dead oracle's print can understate the tail -- the
+  auditable but not true, the dust measure uses reference
+  prices (a dead oracle's last mint print can understate the tail -- the
   US$ 1,000 cap and 100% reserve bound, not eliminate, that),
   and a declaration recorded without an hour cannot prove the
   4,320-hour wait until re-declared with one.
@@ -218,11 +242,19 @@ the events themselves, under the decided parameters
   and redeem, top-up and liquidation are never cap-blocked.
 
 All amounts are exact ``Fraction`` qBTC units / mASSET units;
-prices enter as integer USD cents (BTC and asset). Every flow is
-booked so ``conservation_check`` can prove no qBTC is created or
-destroyed inside the emulation: collateral locked plus fees and
-top-ups in equals position collateral + insurance + treasury +
-everything paid out.
+prices and cent amounts enter as strict integer USD cents (BTC
+and asset; ``bool`` and ``float`` are refused, never coerced),
+owner and symbol as non-empty strings, and a top-up as an exact
+``Fraction``/``int`` of qBTC. Every entry point validates the
+types and values of all its inputs and computes its full result
+before mutating anything, so a refused call leaves the book
+exactly as it was (a well-formed circuit-breaker trip latching
+its halt is the one deliberate exception) and a retry cannot
+double-book. Every flow is booked so ``conservation_check``
+can prove no qBTC is created or destroyed inside the emulation:
+collateral locked plus fees and top-ups in equals position
+collateral + insurance + treasury + everything paid out, with
+no negative balance masking creation.
 
 Honest limits -- emulation only: no rollup, no L1 vault movement,
 no oracle attestation verification (prices are caller-supplied
@@ -232,7 +264,15 @@ perp mechanism, section 8 -- spot shorts here pay none), the
 inverse payoff is linear in the asset move from the entry price
 with no rebalancing, so a short held through a round trip back to
 entry is worth exactly its entry value and one held through a
-doubling is worth zero, logical calls not wall-clock. Nothing
+doubling is worth zero, logical calls not wall-clock. Reference
+prints are only as fresh as the last accepted mint, so sweep,
+cap and dust-tail measures can lag a genuine price move until
+the next accepted (or corroborated) mint recognises it -- the
+conservative direction for cover, but a real lag; an exit's own
+settlement still uses its exit print, which the oracle layer
+must attest. A pro-rata underwater redeem leaves the holder
+bearing the same shortfall share as everyone who stays; it
+creates no cover the insurance draw/haircut would not. Nothing
 here moves real money or touches mainnet.
 """
 
@@ -310,7 +350,13 @@ class MirrorChain:
         self.treasury = Fraction(0)                            # qBTC
         self.paused = False
         self.events = []        # dicts: kind, symbol, class, amounts
-        self._last_asset_cents = {}  # symbol -> last known price
+        # Symbol -> class, fixed by the first accepted mint;
+        # a divergent mint is refused (class shopping).
+        self._symbol_class = {}
+        # Reference print per symbol: last *accepted mint* asset
+        # price. Exits never move it, so a dust exit cannot
+        # reprice supply for the sweep, caps or the dust tail.
+        self._last_asset_cents = {}
         # Circuit-breaker reference: symbol -> last accepted mint
         # print. Exits never move it (see module docstring).
         self._breaker_ref_cents = {}
@@ -355,9 +401,29 @@ class MirrorChain:
 
     # -- prices ---------------------------------------------------
     @staticmethod
-    def _check_prices(btc_usd_cents, asset_usd_cents):
-        if btc_usd_cents <= 0 or asset_usd_cents <= 0:
-            raise MirrorChainError("prices must be positive cents")
+    def _check_cents(value, name, allow_zero=False):
+        """Strict integer cents: bool/float/str/Fraction refused.
+
+        Coercing a float price or value would silently break the
+        exact-Fraction accounting (and, before this check, could
+        raise deep inside the sweep after the book had mutated).
+        """
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < 0 or (value == 0 and not allow_zero):
+            raise MirrorChainError(
+                f"{name} must be a "
+                f"{'non-negative' if allow_zero else 'positive'} "
+                "integer of cents")
+
+    @staticmethod
+    def _check_name(value, name):
+        if not isinstance(value, str) or not value:
+            raise MirrorChainError(f"{name} must be a non-empty name")
+
+    @classmethod
+    def _check_prices(cls, btc_usd_cents, asset_usd_cents):
+        cls._check_cents(btc_usd_cents, "btc price")
+        cls._check_cents(asset_usd_cents, "asset price")
 
     @staticmethod
     def _check_cap(cap_cents, allow_none=False):
@@ -454,22 +520,32 @@ class MirrorChain:
         return ratio <= D.CR_LIQUIDATION_BPS[pos.asset_class]
 
     # -- fees -----------------------------------------------------
-    def _book_fee(self, asset_class, fee_qbtc, btc_usd_cents):
+    def _book_fee(self, asset_class, fee_qbtc, reference_btc_cents):
+        """Book a fee split, then sweep at reference prints.
+
+        ``reference_btc_cents`` is the last accepted mint's BTC
+        print (the mint's own print for a mint fee), never an
+        exit print, so a dust exit cannot inflate the sub-fund's
+        measured value and sweep it away.
+        """
         to_insurance = fee_qbtc * INSURANCE_FEE_SHARE_BPS / D.BPS
         self.insurance[asset_class] += to_insurance
         self.treasury += fee_qbtc - to_insurance
-        self._sweep_overflow(asset_class, btc_usd_cents)
+        self._sweep_overflow(asset_class, reference_btc_cents)
         return to_insurance
 
-    def _sweep_overflow(self, asset_class, btc_usd_cents):
+    def _sweep_overflow(self, asset_class, reference_btc_cents):
         """Sweep sub-fund excess above 7.5% of class supply.
 
-        Supply is open debt at last known prices (every open
-        position's symbol was priced at mint). Zero supply sweeps
+        Supply is open debt at each symbol's last accepted mint
+        print and the sub-fund is valued at the last accepted
+        mint's BTC print (every open position's symbol was priced
+        at mint; exits move neither reference). Zero supply sweeps
         nothing (dormant-book guard, module docstring). Frozen
         while the class is in emergency settlement: runoff must
         not sweep cover ahead of remaining holders.
         """
+        btc_usd_cents = reference_btc_cents
         if asset_class in self._settlement_classes:
             return Fraction(0)
         supply = self.class_supply_cents(asset_class,
@@ -911,7 +987,7 @@ class MirrorChain:
         the 9-of-11 declaration substitutes for the dormancy
         wait, never for emptiness. Dust-tail exception
         (DECISIONS.md section 5): after 4,320 hours in class-wide
-        settlement, aggregate remaining debt at last known
+        settlement, aggregate remaining debt at reference
         prices of at most US$ 1,000 closes with 100% of that
         debt retained in qBTC (converted at ``btc_usd_cents``,
         capped by the balance) as a reserve claimable
@@ -925,6 +1001,8 @@ class MirrorChain:
         again while dust remains open. Returns a result dict.
         """
         D._check_class(asset_class)
+        if btc_usd_cents is not None:
+            self._check_cents(btc_usd_cents, "btc price")
         if asset_class in self._closed_classes:
             self._check_hour(hour)
             if hour is None:
@@ -1062,8 +1140,21 @@ class MirrorChain:
               oracle_spread_bps=None, btc_spread_bps=None,
               fix_delay_minutes=None, fix_window_minutes=None,
               minute=None):
+        # Validate every input before judging any gate: a
+        # malformed or class-shopping mint mutates nothing and
+        # latches no halt.
         D._check_class(asset_class)
+        self._check_name(owner, "owner")
+        self._check_name(symbol, "symbol")
+        self._check_cents(value_cents, "mint value")
+        self._check_prices(btc_usd_cents, asset_usd_cents)
         self._check_hour(hour)
+        fixed_class = self._symbol_class.get(symbol)
+        if fixed_class is not None and fixed_class != asset_class:
+            raise MirrorChainError(
+                f"{symbol} is fixed to class {fixed_class} by its "
+                f"first accepted mint; minting it in class "
+                f"{asset_class} is refused")
         if asset_class in self._closed_classes:
             raise MirrorChainError(
                 f"class {asset_class} is formally closed")
@@ -1084,7 +1175,6 @@ class MirrorChain:
                 f"{symbol} is in oracle-staleness settlement; "
                 "minting halted until a fresh verified oracle "
                 "print, exits open")
-        self._check_prices(btc_usd_cents, asset_usd_cents)
         # Validate every breaker input before judging any
         # trigger: a malformed input refuses the mint but must
         # never latch a halt. A well-formed tripping input
@@ -1098,8 +1188,6 @@ class MirrorChain:
                                    or minute < 0):
             raise MirrorChainError(
                 "minute must be a non-negative integer")
-        if value_cents <= 0:
-            raise MirrorChainError("mint value must be positive")
         trip_minute = minute if minute is not None else (
             hour * 60 if hour is not None else None)
         trips = []
@@ -1184,10 +1272,11 @@ class MirrorChain:
             raise MirrorChainError("minting halted by emergency pause")
         cap = self.supply_caps[asset_class]
         if cap is not None:
-            # Open debt of the class at current prices (this
+            # Open debt of the class at reference prices (this
             # symbol repriced at the mint's print, tier-mates at
-            # their last known prints) plus the new debt, which
-            # is worth value_cents at entry on both sides.
+            # their last accepted mint prints -- never an exit
+            # print) plus the new debt, which is worth
+            # value_cents at entry on both sides.
             prices = dict(self._last_asset_cents)
             prices[symbol] = asset_usd_cents
             projected = self.class_supply_cents(
@@ -1202,6 +1291,9 @@ class MirrorChain:
         collateral = collateral_cents / btc_usd_cents
         fee = Fraction(value_cents) * MINT_FEE_BPS / D.BPS / btc_usd_cents
         self._in += collateral + fee
+        # Accepted: fix the symbol's class and move both
+        # reference prints. Refused mints above fixed neither.
+        self._symbol_class[symbol] = asset_class
         self._last_asset_cents[symbol] = asset_usd_cents
         self._breaker_ref_cents[symbol] = asset_usd_cents
         self._breaker_btc_ref_cents = btc_usd_cents
@@ -1219,9 +1311,14 @@ class MirrorChain:
         return pid
 
     def top_up(self, pid, qbtc):
+        # Exact qBTC only: a float top-up would poison the
+        # Fraction collateral (and conservation) silently.
+        if isinstance(qbtc, bool) \
+                or not isinstance(qbtc, (Fraction, int)) or qbtc <= 0:
+            raise MirrorChainError(
+                "top-up must be a positive exact Fraction/int of qBTC")
+        qbtc = Fraction(qbtc)
         pos = self._open(pid)
-        if qbtc <= 0:
-            raise MirrorChainError("top-up must be positive")
         pos.collateral += qbtc
         self._in += qbtc
         self.events.append({"kind": "top_up", "pid": pid,
@@ -1232,16 +1329,29 @@ class MirrorChain:
                hour=None):
         """Burn debt worth ``value_cents``; release collateral minus fee.
 
-        A partial close releases exactly the redeemed value (less
-        fee), which raises the surviving ratio. Redeeming the full
-        debt releases all remaining collateral (less fee) and
-        closes the position. Never halted by a pause. Returns the
-        qBTC paid to the owner.
+        A partial close at or above 100% collateralisation
+        releases exactly the redeemed value (less fee), which
+        raises the surviving ratio; below 100% it releases only
+        the pro-rata share ``collateral x value / debt``, leaving
+        the surviving ratio unchanged -- never more than the
+        collateral, never negative. Redeeming the full debt
+        releases all remaining collateral and closes the
+        position. The fee is 0.10% of the redeemed value capped
+        at the qBTC released, so an exit whose collateral is
+        worth less than the nominal fee still closes (paid may
+        be zero) with conservation intact. Never halted by a
+        pause; the exit print settles this exit only and moves
+        no reference print. Returns the qBTC paid to the owner.
         """
-        pos = self._open(pid)
-        self._check_hour(hour)
+        # Validate and compute everything before mutating: a
+        # refused redeem leaves the position exactly as it was.
+        self._check_cents(value_cents, "redeem value",
+                          allow_zero=True)
         self._check_prices(btc_usd_cents, asset_usd_cents)
+        self._check_hour(hour)
+        pos = self._open(pid)
         debt = self.debt_cents(pos, asset_usd_cents)
+        collateral_cents = self.collateral_cents(pos, btc_usd_cents)
         if debt == 0:
             # A short whose inverse claim floored at zero (asset
             # doubled from entry): nothing to burn, the collateral
@@ -1250,31 +1360,46 @@ class MirrorChain:
                 raise MirrorChainError(
                     "zero-debt position closes by redeeming 0")
             released = pos.collateral
-            fee = (released * btc_usd_cents * REDEEM_FEE_BPS / D.BPS
-                   / btc_usd_cents)
+            nominal_fee = released * REDEEM_FEE_BPS / D.BPS
+            closing = True
+        elif value_cents <= 0 or value_cents > debt:
+            raise MirrorChainError("redeem value outside (0, debt]")
+        elif value_cents == debt:
+            released = pos.collateral
+            nominal_fee = (Fraction(value_cents) * REDEEM_FEE_BPS
+                           / D.BPS / btc_usd_cents)
+            closing = True
+        else:
+            if collateral_cents >= debt:
+                released_cents = Fraction(value_cents)
+            else:
+                # Underwater: pro-rata only. At par the first
+                # exit would take more than its share and could
+                # drive the surviving collateral negative.
+                released_cents = (collateral_cents * value_cents
+                                  / debt)
+            released = released_cents / btc_usd_cents
+            nominal_fee = (Fraction(value_cents) * REDEEM_FEE_BPS
+                           / D.BPS / btc_usd_cents)
+            closing = False
+        # Fee capped at what is released: paid is never
+        # negative and the exit never traps.
+        fee = min(nominal_fee, released)
+        paid = released - fee
+        if closing:
             pos.collateral = Fraction(0)
             pos.debt_units = Fraction(0)
             pos.closed = True
-        elif value_cents <= 0 or value_cents > debt:
-            raise MirrorChainError("redeem value outside (0, debt]")
         else:
-            fee = (Fraction(value_cents) * REDEEM_FEE_BPS / D.BPS
-                   / btc_usd_cents)
-            if value_cents == debt:
-                released = pos.collateral
-                pos.collateral = Fraction(0)
-                pos.debt_units = Fraction(0)
-                pos.closed = True
-            else:
-                released = Fraction(value_cents) / btc_usd_cents
-                pos.collateral -= released
-                pos.debt_units -= Fraction(value_cents) / \
-                    self.unit_debt_cents(pos, asset_usd_cents)
-        if released < fee:
-            raise MirrorChainError("collateral does not cover redeem fee")
-        self._last_asset_cents[pos.symbol] = asset_usd_cents
-        self._book_fee(pos.asset_class, fee, btc_usd_cents)
-        paid = released - fee
+            pos.collateral -= released
+            pos.debt_units -= Fraction(value_cents) / \
+                self.unit_debt_cents(pos, asset_usd_cents)
+        # Sweep (inside the fee booking) measures supply and
+        # cover at reference prints, not this exit print.
+        reference_btc = self._breaker_btc_ref_cents
+        self._book_fee(pos.asset_class, fee,
+                       reference_btc if reference_btc is not None
+                       else btc_usd_cents)
         self._out += paid
         self._refresh_empty(pos.asset_class, hour)
         self.events.append({"kind": "redeem", "pid": pid,
@@ -1292,12 +1417,14 @@ class MirrorChain:
         sub-fund and reported in cents so the Phase 2 criterion
         judge can consume it as an observed event, not an injection.
         """
-        pos = self._open(pid)
-        self._check_hour(hour)
+        # Validate and compute everything before mutating; the
+        # exit print settles this liquidation only and moves no
+        # reference print (supply/sweep/cap stay mint-priced).
         self._check_prices(btc_usd_cents, asset_usd_cents)
+        self._check_hour(hour)
+        pos = self._open(pid)
         if not self.liquidatable(pos, btc_usd_cents, asset_usd_cents):
             raise MirrorChainError("position is above its liquidation line")
-        self._last_asset_cents[pos.symbol] = asset_usd_cents
         debt = self.debt_cents(pos, asset_usd_cents)          # cents
         coll = self.collateral_cents(pos, btc_usd_cents)      # cents
         target = Fraction(D.CR_TARGET_BPS[pos.asset_class], D.BPS)
@@ -1306,15 +1433,18 @@ class MirrorChain:
         x = (target * debt - coll) / (target - 1 - bonus)
         draw_cents = Fraction(0)
         haircut_cents = Fraction(0)
+        owner_return = Fraction(0)   # qBTC above debt+bonus
         if x < debt:
-            keeper_cents = x * (1 + bonus)
-            pos.collateral -= keeper_cents / btc_usd_cents
-            pos.debt_units -= x / self.unit_debt_cents(
-                pos, asset_usd_cents)
+            # Keeper is paid from collateral that exists, never
+            # a negative amount (the formula already keeps it
+            # inside the collateral; the clamp is defence).
+            keeper_cents = max(Fraction(0),
+                               min(x * (1 + bonus), coll))
             full = False
         else:
             x = debt
-            keeper_cents = min(coll, debt * (1 + bonus))
+            keeper_cents = max(Fraction(0),
+                               min(coll, debt * (1 + bonus)))
             shortfall = debt - coll
             if shortfall > 0:
                 fund_cents = self.insurance[pos.asset_class] * btc_usd_cents
@@ -1323,19 +1453,26 @@ class MirrorChain:
                 # the residual is this class's haircut.
                 draw_cents = min(fund_cents, shortfall)
                 haircut_cents = shortfall - draw_cents
+            # Any collateral above debt+bonus returns to the owner.
+            owner_return = max(Fraction(0),
+                               pos.collateral
+                               - keeper_cents / btc_usd_cents)
+            full = True
+        if full:
+            if draw_cents:
                 self.insurance[pos.asset_class] -= \
                     draw_cents / btc_usd_cents
                 # The draw makes redeemers whole: it leaves the
                 # chain to the holders of the burned debt.
                 self._out += draw_cents / btc_usd_cents
-            pos.collateral -= keeper_cents / btc_usd_cents
-            # Any collateral above debt+bonus returns to the owner.
-            if pos.collateral > 0:
-                self._out += pos.collateral
-                pos.collateral = Fraction(0)
+            pos.collateral = Fraction(0)
             pos.debt_units = Fraction(0)
             pos.closed = True
-            full = True
+            self._out += owner_return
+        else:
+            pos.collateral -= keeper_cents / btc_usd_cents
+            pos.debt_units -= x / self.unit_debt_cents(
+                pos, asset_usd_cents)
         self._out += keeper_cents / btc_usd_cents
         self._refresh_empty(pos.asset_class, hour)
         result = {"kind": "liquidation", "pid": pid, "symbol": pos.symbol,
@@ -1354,7 +1491,18 @@ class MirrorChain:
 
         ``prices`` maps symbol -> (btc_usd_cents, asset_usd_cents).
         Returns the list of liquidation results (possibly empty).
+        Every price is validated before any liquidation runs, so
+        a malformed entry cannot leave a half-liquidated book.
         """
+        if not isinstance(prices, dict):
+            raise MirrorChainError(
+                "prices must map symbol to (btc, asset) cents")
+        for symbol, pair in prices.items():
+            self._check_name(symbol, "symbol")
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise MirrorChainError(
+                    "prices must map symbol to (btc, asset) cents")
+            self._check_prices(pair[0], pair[1])
         results = []
         for pid in sorted(self.positions):
             pos = self.positions[pid]
@@ -1373,6 +1521,9 @@ class MirrorChain:
 
     # -- accounting -----------------------------------------------
     def _open(self, pid):
+        # Strict pid: True/1.0 would otherwise alias position 1.
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            raise MirrorChainError(f"no open position {pid!r}")
         pos = self.positions.get(pid)
         if pos is None or pos.closed:
             raise MirrorChainError(f"no open position {pid}")
@@ -1394,7 +1545,18 @@ class MirrorChain:
         return self.insurance[asset_class] * btc_usd_cents >= target_cents
 
     def conservation_check(self):
-        """Inflow == held + outflow, exactly. Raises if not."""
+        """Inflow == held + outflow, exactly. Raises if not.
+
+        A negative balance is creation masked by algebra (a
+        negative collateral once let an over-redeem balance the
+        books), so it fails here even if the totals agree.
+        """
+        if self.treasury < 0 \
+                or any(v < 0 for v in self.insurance.values()) \
+                or any(p.collateral < 0
+                       for p in self.positions.values()):
+            raise MirrorChainError(
+                "conservation broken: negative balance held")
         held = (sum((p.collateral for p in self.positions.values()),
                     Fraction(0))
                 + sum(self.insurance.values(), Fraction(0))

@@ -31,21 +31,78 @@ Mechanics modelled:
   side, net zero across the book. The rate is clamped to
   +/-1.00% per interval -- an emulation parameter proposed here,
   not an owner decision -- so one manipulated mark print cannot
-  drain a margin account in a single interval. Settling funding
-  before 8 hours have elapsed since the symbol's last settlement
-  is refused.
+  drain a margin account in a single interval. The clock is
+  anchored, never reset by delay: a symbol's accrual anchor is
+  the 8-hour grid boundary at or before the first open of a live
+  episode (the standard funding-timestamp convention, so a
+  first interval may be partly held), each settlement charges
+  every whole interval elapsed since the anchor at the current
+  premium and advances the anchor by exactly those intervals
+  (the remainder keeps its phase), and settling with no whole
+  interval elapsed on a live book is refused. Delaying a
+  settlement is therefore never free: a first settlement at
+  hour 8,000 on a book opened at hour 0 charges 1,000 intervals,
+  not one. Reopening after the book emptied skips the empty
+  intervals (anchor jumps to the grid boundary at or before the
+  reopening hour, never backwards). Honest limit: the current
+  premium and current book composition are applied to all
+  elapsed intervals; past premiums and departed positions are
+  not reconstructed.
 - Liquidation. Permissionless, at or below the liquidation level
   (inclusive, as in the spot engine): prices settle first, then
   the keeper takes the 1.00% bonus on entry notional from the
   remaining margin and the owner keeps the rest. A gap through
   zero margin is a modelled draw on that class's insurance
   sub-fund only (per-class, owner decision 2026-12-16); the
-  residual is that class's haircut, never socialised. In a gap
+  residual is that class's haircut, never socialised across
+  classes. The haircut is charged to the opposite side of the
+  same symbol and class pro rata by units, capped at each
+  winner's margin with the remainder redistributed to winners
+  still holding margin (water-filling): a haircut never pushes
+  a winner below zero, and only a residual no winner's margin
+  can absorb stays as named ``unallocated_haircut``. In a gap
   the keeper bonus is capped by what exists (zero when margin is
   negative), mirroring the spot engine.
 - Close releases the margin balance after settling at the
   current price; a negative-margin position cannot close
   voluntarily, it must be liquidated. Top-up is always allowed.
+  No payout leaves ahead of an insolvent counterparty: before a
+  close (or a liquidation payout) releases anything, every
+  other negative-margin position in the same symbol and class
+  is liquidated first at the same print -- insurance draw, then
+  haircut on the winners including the exiting position -- so
+  closing first cannot socialise a gap the haircut would have
+  allocated. Worked vector (BTC US$ 100,000): seed US$ 50.00,
+  long and short US$ 100.00 notional at 1x post US$ 180.00
+  margin each plus US$ 0.05 opening fees, inflow US$ 410.10;
+  the asset quadruples, long margin US$ 480.00, short margin
+  -US$ 120.00. Closing the long first liquidates the short:
+  draw US$ 50.00 (the seed; both opening fees were already
+  swept to the treasury as overflow above the 7.5% ceiling),
+  haircut US$ 70.00 charged to the long, margin US$ 410.00,
+  closing fee US$ 0.20, paid US$ 409.80, sub-fund left holding
+  the US$ 0.20 closing fee and treasury the US$ 0.10 swept
+  fees, ``unallocated_haircut`` zero -- paid plus held equals
+  the US$ 410.10 that entered, where paying the winner first
+  would have released US$ 479.80 against that inflow and
+  stranded a US$ 70.00 unallocated haircut. Liquidating the
+  short first and then closing pays exactly the same.
+- Symbol/class binding and input contract. A symbol's class is
+  fixed by its first accepted open; a later open (or a
+  symbol-scoped halt/closure/oracle print) naming a different
+  class is refused with state unchanged, and settlement,
+  funding and haircuts only ever group positions of the pinned
+  class -- the class is never the caller's per-call choice, so
+  caps and per-class insurance cannot be shopped between
+  classes. Every input is type-checked before any mutation
+  (integer cents and hours, bool never an integer, qBTC amounts
+  exact ``Fraction``/int, names non-empty strings): a refused
+  open/close/liquidation/funding/top-up/seed moves no margin,
+  including third parties' margin via settle-on-open. The one
+  deliberate exception is the section 5.3 breaker: a
+  well-formed tripping open latches its halt (audit event)
+  while refusing, as documented below; malformed inputs never
+  latch.
 - Overflow sweep. Each opening/closing fee credit is followed
   immediately by a sweep of whatever that class's perp sub-fund
   holds above 7.5% of the class's current matched open notional
@@ -348,7 +405,13 @@ class PerpEngine:
         self._staleness_settlement_symbols = set()
         self._dust_reserve = {c: Fraction(0) for c in D.CLASSES}
         self.events = []
-        self._last_funding_hour = {}   # symbol -> logical hour
+        # Symbol -> class, fixed by the first accepted open;
+        # a divergent class is refused with state unchanged.
+        self._symbol_class = {}
+        # Symbol -> funding accrual anchor (logical hour, on
+        # the 8-hour grid): the last settled boundary, or the
+        # boundary at/before the live episode's first open.
+        self._funding_anchor_hour = {}
         self._last_asset_cents = {}    # symbol -> last known price
         # Circuit-breaker reference: symbol -> last accepted open
         # print. Exits/settlement never move it (module docstring).
@@ -370,20 +433,80 @@ class PerpEngine:
         self._out = Fraction(0)
 
     # -- helpers --------------------------------------------------
+    # Every public entry point validates all inputs through
+    # these before any mutation: integer cents/hours (bool is
+    # never an integer), exact Fraction/int qBTC, non-empty
+    # string names. A refused call moves no margin at all.
+    @staticmethod
+    def _check_int(name, value, minimum=None):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise PerpError(f"{name} must be an integer")
+        if minimum is not None and value < minimum:
+            raise PerpError(f"{name} must be at least {minimum}")
+        return value
+
     @staticmethod
     def _check_prices(*prices):
-        if any(p <= 0 for p in prices):
+        if any(isinstance(p, bool) or not isinstance(p, int)
+               or p <= 0 for p in prices):
             raise PerpError("prices must be positive cents")
 
+    @staticmethod
+    def _check_hour(hour, allow_none=False):
+        if hour is None and allow_none:
+            return hour
+        if isinstance(hour, bool) or not isinstance(hour, int) \
+                or hour < 0:
+            raise PerpError("hour must be a non-negative integer")
+        return hour
+
+    @staticmethod
+    def _check_name(name, value):
+        if not isinstance(value, str) or not value:
+            raise PerpError(f"{name} must be a non-empty name")
+        return value
+
+    @staticmethod
+    def _check_qbtc(name, value):
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, Fraction)) \
+                or value <= 0:
+            raise PerpError(
+                f"{name} must be a positive exact Fraction/int "
+                "qBTC amount")
+        return Fraction(value)
+
+    def _check_symbol_class(self, symbol, asset_class):
+        """Refuse a class diverging from the symbol's pinned one."""
+        pinned = self._symbol_class.get(symbol)
+        if pinned is not None and pinned != asset_class:
+            raise PerpError(
+                f"{symbol} is pinned to class {pinned} by its "
+                f"first open; class {asset_class} refused")
+
     def _open(self, pid):
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            raise PerpError("position id must be an integer")
         pos = self.positions.get(pid)
         if pos is None or pos.closed:
             raise PerpError(f"no open position {pid}")
         return pos
 
-    def _book(self, symbol):
+    def _book(self, symbol, asset_class=None):
         return [p for p in self.positions.values()
-                if not p.closed and p.symbol == symbol]
+                if not p.closed and p.symbol == symbol
+                and (asset_class is None
+                     or p.asset_class == asset_class)]
+
+    def _pinned_book(self, symbol):
+        """Open positions of a symbol, pinned class only.
+
+        Settlement, funding and haircuts group through here so
+        classes can never mix even if a position somehow exists
+        outside the pin.
+        """
+        return self._book(symbol,
+                          self._symbol_class.get(symbol))
 
     def matched_open_notional_cents(self, asset_class):
         """Class matched open notional, counted once, in cents.
@@ -570,6 +693,8 @@ class PerpEngine:
         if symbol is not None and (not isinstance(symbol, str)
                                    or not symbol):
             raise PerpError("symbol must be a non-empty name")
+        if symbol is not None:
+            self._check_symbol_class(symbol, asset_class)
         if asset_class in self._closed_classes:
             raise PerpError(f"class {asset_class} is formally closed")
         try:
@@ -626,6 +751,7 @@ class PerpEngine:
         D._check_class(asset_class)
         if not isinstance(symbol, str) or not symbol:
             raise PerpError("symbol must be a non-empty name")
+        self._check_symbol_class(symbol, asset_class)
         if asset_class in self._closed_classes:
             raise PerpError(f"class {asset_class} is formally closed")
         key = (asset_class, symbol)
@@ -651,6 +777,7 @@ class PerpEngine:
         D._check_class(asset_class)
         if not isinstance(symbol, str) or not symbol:
             raise PerpError("symbol must be a non-empty name")
+        self._check_symbol_class(symbol, asset_class)
         key = (asset_class, symbol)
         try:
             record, decision = D.asset_halt_lift(
@@ -846,6 +973,7 @@ class PerpEngine:
         D._check_class(asset_class)
         if not isinstance(symbol, str) or not symbol:
             raise PerpError("symbol must be a non-empty name")
+        self._check_symbol_class(symbol, asset_class)
         if isinstance(hour, bool) or not isinstance(hour, int) \
                 or hour < 0:
             raise PerpError("hour must be a non-negative integer")
@@ -882,6 +1010,7 @@ class PerpEngine:
         D._check_class(asset_class)
         if not isinstance(symbol, str) or not symbol:
             raise PerpError("symbol must be a non-empty name")
+        self._check_symbol_class(symbol, asset_class)
         if asset_class in self._closed_classes:
             raise PerpError(f"class {asset_class} is formally closed")
         key = (asset_class, symbol)
@@ -1118,8 +1247,39 @@ class PerpEngine:
         breaker. ``minute`` is the logical minute a tripped
         breaker latches its halt at (else ``hour`` x 60).
         Returns the new position id.
+
+        Every input is validated before any mutation -- a
+        refused open never settles the existing book, never
+        latches a halt on a malformed input and never pins a
+        symbol's class; the first accepted open pins it.
         """
+        # Validate everything first: types, names, hour, fee.
+        self._check_name("owner", owner)
+        self._check_name("symbol", symbol)
         D._check_class(asset_class)
+        if side not in ("long", "short"):
+            raise PerpError(f"unknown side: {side!r}")
+        self._check_int("notional_cents", notional_cents,
+                        minimum=1)
+        self._check_int("leverage", leverage)
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        self._check_hour(hour)
+        if not isinstance(corroborated, bool) \
+                or not isinstance(btc_corroborated, bool):
+            raise PerpError(
+                "corroborated and btc_corroborated must be bools")
+        if minute is not None:
+            self._check_int("minute", minute, minimum=0)
+        try:
+            margin_cents = D.perp_margin_cents(
+                notional_cents, asset_class, leverage)
+            fee_cents = D.perp_fee_cents(notional_cents)
+        except ValueError as exc:
+            raise PerpError(str(exc)) from exc
+        # Class pinning precedes every halt/breaker judgement:
+        # a divergent class refuses with state unchanged and
+        # must not latch a halt either.
+        self._check_symbol_class(symbol, asset_class)
         if asset_class in self._closed_classes:
             raise PerpError(f"class {asset_class} is formally closed")
         if asset_class in self._settlement_classes \
@@ -1139,35 +1299,13 @@ class PerpEngine:
                 f"{symbol} is in oracle-staleness settlement; "
                 "opening halted until a fresh verified oracle "
                 "print, exits open")
-        self._check_prices(btc_usd_cents, asset_usd_cents)
-        # Validate every breaker input (and the order itself)
-        # before judging any trigger: a malformed input refuses
-        # the open but must never latch a halt. A well-formed
-        # tripping input latches the symbol's halt
-        # (ORACLE_SPEC section 5), before settle-on-open.
-        if not isinstance(corroborated, bool) \
-                or not isinstance(btc_corroborated, bool):
-            raise PerpError(
-                "corroborated and btc_corroborated must be bools")
-        if minute is not None and (isinstance(minute, bool)
-                                   or not isinstance(minute, int)
-                                   or minute < 0):
-            raise PerpError(
-                "minute must be a non-negative integer")
-        if side not in ("long", "short"):
-            raise PerpError(f"unknown side: {side!r}")
-        if notional_cents <= 0:
-            raise PerpError("notional must be positive")
-        if not isinstance(leverage, int) or isinstance(leverage, bool):
-            raise PerpError("leverage must be an integer")
-        try:
-            margin_cents = D.perp_margin_cents(
-                notional_cents, asset_class, leverage)
-        except ValueError as exc:
-            raise PerpError(str(exc)) from exc
-        trip_minute = minute if minute is not None else (
-            hour * 60 if isinstance(hour, int)
-            and not isinstance(hour, bool) and hour >= 0 else None)
+        # Breaker inputs were validated above; judging triggers
+        # now: a malformed spread/fix input refuses the open
+        # but must never latch a halt (trips latch only after
+        # every trigger is judged). A well-formed tripping
+        # input latches the symbol's halt (ORACLE_SPEC
+        # section 5), before settle-on-open.
+        trip_minute = minute if minute is not None else hour * 60
         trips = []
         for trigger, label, spread in (
                 ("oracle_disagreement", "oracle",
@@ -1276,15 +1414,18 @@ class PerpEngine:
         # position joins it: otherwise the newcomer would share
         # variation margin from before it existed and the last
         # known price would jump unsettled (conservation break
-        # reproduced 2026-12-17). After the cap check, so a
-        # refused open still mutates nothing.
-        if self._book(symbol):
+        # reproduced 2026-12-17). After every refusal check
+        # (validation, pin, halts, breaker, cap), so a refused
+        # open still mutates nothing.
+        book_was_empty = not self._book(symbol, asset_class)
+        if not book_was_empty:
             self.settle(symbol, btc_usd_cents, asset_usd_cents)
         margin = Fraction(margin_cents) / btc_usd_cents
         # Opening fee (0.05% of notional) is paid on top of margin,
         # never counted toward it, and credited in full to this
         # class's perp sub-fund -- the replenishment stream.
-        fee_cents = D.perp_fee_cents(notional_cents)
+        # fee_cents was computed during validation, before any
+        # mutation, so it cannot fail here after settle-on-open.
         fee_qbtc = Fraction(fee_cents) / btc_usd_cents
         self.insurance[asset_class] += fee_qbtc
         self._fees_credited[asset_class] += fee_qbtc
@@ -1299,6 +1440,18 @@ class PerpEngine:
         self._last_asset_cents[symbol] = asset_usd_cents
         self._breaker_ref_cents[symbol] = asset_usd_cents
         self._breaker_btc_ref_cents = btc_usd_cents
+        # Accepted open pins the symbol's class (a refused open
+        # pins nothing) and, when it starts a live episode,
+        # anchors the funding clock at the 8-hour grid boundary
+        # at or before the opening hour -- skipping intervals
+        # the book sat empty, never moving the anchor backwards.
+        self._symbol_class[symbol] = asset_class
+        if book_was_empty:
+            boundary = (hour // FUNDING_INTERVAL_HOURS) \
+                * FUNDING_INTERVAL_HOURS
+            anchor = self._funding_anchor_hour.get(symbol)
+            if anchor is None or boundary > anchor:
+                self._funding_anchor_hour[symbol] = boundary
         # Fee credited above; sweep any excess over 7.5% of the
         # class's matched open notional, this position included.
         swept_cents = self._sweep_overflow(asset_class, btc_usd_cents)
@@ -1314,8 +1467,7 @@ class PerpEngine:
 
     def top_up(self, pid, qbtc):
         pos = self._open(pid)
-        if qbtc <= 0:
-            raise PerpError("top-up must be positive")
+        qbtc = self._check_qbtc("top-up", qbtc)
         pos.margin += qbtc
         self._in += qbtc
         self.events.append({"kind": "top_up", "pid": pid,
@@ -1331,17 +1483,17 @@ class PerpEngine:
         gate. The next fee credit sweeps any excess then standing.
         """
         D._check_class(asset_class)
+        qbtc = self._check_qbtc("insurance seed", qbtc)
+        if seeder is not None and (not isinstance(seeder, str)
+                                   or not seeder):
+            raise PerpError("seeder must be a non-empty name or None")
+        self._check_hour(hour, allow_none=True)
         if asset_class in self._closed_classes:
             raise PerpError(f"class {asset_class} is formally closed")
         if asset_class in self._settlement_classes:
             raise PerpError(
                 f"class {asset_class} is in emergency settlement; "
                 "new seed refused")
-        if qbtc <= 0:
-            raise PerpError("insurance seed must be positive")
-        if seeder is not None and (not isinstance(seeder, str)
-                                   or not seeder):
-            raise PerpError("seeder must be a non-empty name or None")
         self.insurance[asset_class] += qbtc
         self._in += qbtc
         # Recorded prospectively so a formal class closure can
@@ -1355,13 +1507,25 @@ class PerpEngine:
         Refused when the settled margin is negative: that position
         belongs to liquidation (and possibly the insurance draw),
         not to a voluntary exit that walks away from the gap.
+        Before anything is paid out, every other negative-margin
+        position in the same symbol and class is liquidated at
+        this print (insurance draw, then haircut on the winners
+        including this position), so a winner cannot withdraw
+        unbacked profit ahead of an insolvent counterparty and
+        strand the gap as unallocated haircut -- closing first
+        pays exactly what liquidating the insolvent first pays
+        (module docstring vector). Inputs are validated before
+        settlement, so a malformed close settles nothing.
         Returns qBTC paid to the owner.
         """
         pos = self._open(pid)
         self._check_prices(btc_usd_cents, asset_usd_cents)
+        self._check_hour(hour, allow_none=True)
         self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
         if pos.margin < 0:
             raise PerpError("negative margin: liquidate, do not close")
+        adl = self._resolve_insolvent(pos, btc_usd_cents,
+                                      asset_usd_cents, hour)
         # Voluntary-closing fee: 0.05% of current notional, taken
         # from the released margin and credited in full to this
         # class's perp sub-fund. Capped by the margin that exists
@@ -1392,7 +1556,9 @@ class PerpEngine:
                             "fee_cents": fee_cents,
                             "fee_forgiven_cents":
                                 fee_due_cents - fee_cents,
-                            "overflow_swept_cents": swept_cents})
+                            "overflow_swept_cents": swept_cents,
+                            "adl_liquidated_pids":
+                                [r["pid"] for r in adl]})
         return paid
 
     # -- variation margin -----------------------------------------
@@ -1401,12 +1567,13 @@ class PerpEngine:
 
         Only matched open interest settles: longs collectively
         gain/lose on min(long, short) units, shorts the opposite,
-        each side pro rata by units. Net zero by construction.
-        Returns total cents transferred to longs (negative: longs
-        paid shorts).
+        each side pro rata by units, within the symbol's pinned
+        class only. Net zero by construction. Returns total
+        cents transferred to longs (negative: longs paid shorts).
         """
+        self._check_name("symbol", symbol)
         self._check_prices(btc_usd_cents, asset_usd_cents)
-        book = self._book(symbol)
+        book = self._pinned_book(symbol)
         long_units = sum((p.units for p in book if p.side == "long"),
                          Fraction(0))
         short_units = sum((p.units for p in book if p.side == "short"),
@@ -1434,58 +1601,106 @@ class PerpEngine:
 
     # -- funding ----------------------------------------------------
     def funding_due_hour(self, symbol):
-        last = self._last_funding_hour.get(symbol)
-        return None if last is None else last + FUNDING_INTERVAL_HOURS
+        """Next hour a funding settlement can charge, or None.
+
+        The anchor plus one interval; None before the symbol's
+        first open (or first empty-book settlement) anchors it.
+        """
+        self._check_name("symbol", symbol)
+        anchor = self._funding_anchor_hour.get(symbol)
+        return None if anchor is None \
+            else anchor + FUNDING_INTERVAL_HOURS
 
     def settle_funding(self, symbol, btc_usd_cents, oracle_cents,
                        mark_cents, hour):
-        """Settle one 8-hour funding interval for a symbol.
+        """Settle every elapsed 8-hour funding interval.
 
-        Rate = clamp((mark - oracle) / oracle, +/-MAX_FUNDING_BPS),
-        charged on the matched notional at the oracle price.
-        Positive rate: longs pay shorts. Refused before 8 hours
-        have elapsed since the symbol's previous settlement, and
-        halted in emergency settlement so a stale premium cannot
-        bleed margin while the book runs off.
-        Returns a result dict (rate as exact Fraction of notional).
+        Per-interval rate = clamp((mark - oracle) / oracle,
+        +/-MAX_FUNDING_BPS), charged on the matched notional at
+        the oracle price, within the symbol's pinned class only.
+        Positive rate: longs pay shorts. The accrual anchor (the
+        grid boundary at or before the live episode's first
+        open, then the last settled boundary) never resets on
+        delay: ``intervals`` whole intervals have elapsed since
+        it, all of them charge at the current premium, and the
+        anchor advances by exactly ``intervals`` intervals, so
+        the sub-interval remainder keeps its phase and delaying
+        settlement is never free. Refused on a live book before
+        one whole interval has elapsed, and halted in emergency
+        settlement so a stale premium cannot bleed margin while
+        the book runs off. An empty book charges nothing and
+        only syncs the anchor forward to the current grid
+        boundary. Inputs are validated before anything moves.
+        Returns a result dict (``rate`` is the per-interval rate
+        as an exact Fraction of notional; ``longs_pay_cents``
+        covers all ``intervals``).
         """
+        self._check_name("symbol", symbol)
         self._check_prices(btc_usd_cents, oracle_cents, mark_cents)
+        self._check_hour(hour)
+        book = self._pinned_book(symbol)
         if any(p.asset_class in self._settlement_classes
                or (p.asset_class, symbol)
-               in self._settlement_symbols
-               for p in self._book(symbol)):
+               in self._settlement_symbols for p in book):
             raise PerpError(
                 f"{symbol} is in emergency settlement; "
                 "funding halted")
         if any(self._asset_halted(p.asset_class, symbol, hour)
-               for p in self._book(symbol)):
+               for p in book):
             raise PerpError(
                 f"{symbol} is under a reversible asset halt; "
                 "funding halted, exits open")
         if any((p.asset_class, symbol)
-               in self._staleness_settlement_symbols
-               for p in self._book(symbol)):
+               in self._staleness_settlement_symbols for p in book):
             raise PerpError(
                 f"{symbol} is in oracle-staleness settlement; "
                 "funding halted, exits open")
-        last = self._last_funding_hour.get(symbol)
-        if last is not None and hour < last + FUNDING_INTERVAL_HOURS:
-            raise PerpError(
-                f"funding for {symbol} not due until hour "
-                f"{last + FUNDING_INTERVAL_HOURS}")
-        book = self._book(symbol)
-        long_units = sum((p.units for p in book if p.side == "long"),
-                         Fraction(0))
-        short_units = sum((p.units for p in book if p.side == "short"),
-                          Fraction(0))
-        matched = min(long_units, short_units)
+        anchor = self._funding_anchor_hour.get(symbol)
+        if anchor is None and book:
+            # Positions without an anchor (defensive; open()
+            # anchors every live episode): anchor at the grid
+            # boundary at or before the earliest opening.
+            anchor = (min(p.opened_hour for p in book)
+                      // FUNDING_INTERVAL_HOURS) \
+                * FUNDING_INTERVAL_HOURS
+            self._funding_anchor_hour[symbol] = anchor
         raw_rate = Fraction(mark_cents - oracle_cents, oracle_cents)
         cap = Fraction(MAX_FUNDING_BPS, D.BPS)
         rate = max(-cap, min(cap, raw_rate))
-        # Total cents longs pay shorts (negative: shorts pay longs).
-        total_cents = rate * matched * oracle_cents
+        if not book:
+            boundary = (hour // FUNDING_INTERVAL_HOURS) \
+                * FUNDING_INTERVAL_HOURS
+            if anchor is None or boundary > anchor:
+                anchor = boundary
+                self._funding_anchor_hour[symbol] = anchor
+            result = {"kind": "funding", "symbol": symbol,
+                      "hour": hour, "intervals": 0, "rate": rate,
+                      "raw_rate": raw_rate,
+                      "clamped": rate != raw_rate,
+                      "matched_units": Fraction(0),
+                      "longs_pay_cents": Fraction(0),
+                      "anchor_hour": anchor,
+                      "next_due_hour":
+                          anchor + FUNDING_INTERVAL_HOURS}
+            self.events.append(result)
+            return result
+        intervals = (hour - anchor) // FUNDING_INTERVAL_HOURS \
+            if hour >= anchor else 0
+        if intervals < 1:
+            raise PerpError(
+                f"funding for {symbol} not due until hour "
+                f"{anchor + FUNDING_INTERVAL_HOURS}")
+        long_units = sum((p.units for p in book if p.side == "long"),
+                         Fraction(0))
+        short_units = sum((p.units for p in book
+                           if p.side == "short"), Fraction(0))
+        matched = min(long_units, short_units)
+        # Total cents longs pay shorts over all elapsed
+        # intervals (negative: shorts pay longs).
+        total_cents = rate * intervals * matched * oracle_cents
         for pos in book:
-            side_units = long_units if pos.side == "long" else short_units
+            side_units = long_units if pos.side == "long" \
+                else short_units
             if not matched or not side_units:
                 continue
             share = total_cents * pos.units / side_units
@@ -1493,34 +1708,72 @@ class PerpEngine:
                 pos.margin -= share / btc_usd_cents
             else:
                 pos.margin += share / btc_usd_cents
-        self._last_funding_hour[symbol] = hour
+        anchor += intervals * FUNDING_INTERVAL_HOURS
+        self._funding_anchor_hour[symbol] = anchor
         result = {"kind": "funding", "symbol": symbol, "hour": hour,
-                  "rate": rate, "raw_rate": raw_rate,
+                  "intervals": intervals, "rate": rate,
+                  "raw_rate": raw_rate,
                   "clamped": rate != raw_rate,
                   "matched_units": matched,
-                  "longs_pay_cents": total_cents}
+                  "longs_pay_cents": total_cents,
+                  "anchor_hour": anchor,
+                  "next_due_hour": anchor + FUNDING_INTERVAL_HOURS}
         self.events.append(result)
         return result
 
     # -- liquidation ------------------------------------------------
-    def liquidate(self, pid, btc_usd_cents, asset_usd_cents, hour=None):
-        """Permissionless liquidation at/below the decided level.
+    def _charge_haircut(self, pos, haircut_cents, btc_usd_cents):
+        """Charge a gap residual to the winning side, capped.
 
-        Settles variation margin first. Keeper bonus 1.00% of
-        entry notional, capped by the margin that exists; owner
-        keeps any remainder; a negative margin draws on the class
-        sub-fund only, residual recorded as that class's haircut.
+        Opposite side of the same symbol and pinned class only,
+        pro rata by units, but never more than a winner's margin:
+        a winner floored at zero drops out and the remainder is
+        redistributed among winners still holding margin
+        (water-filling), so a haircut cannot manufacture a new
+        insolvent. Returns cents actually allocated; the caller
+        records any remainder as named unallocated haircut.
         """
-        pos = self._open(pid)
-        self._check_prices(btc_usd_cents, asset_usd_cents)
-        self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
-        if not self.liquidatable(pos, btc_usd_cents):
-            raise PerpError("position is above its liquidation level")
+        remaining = haircut_cents
+        winners = [w for w in self._book(pos.symbol,
+                                         pos.asset_class)
+                   if w.pid != pos.pid and w.side != pos.side
+                   and w.margin > 0]
+        while remaining > 0 and winners:
+            total_units = sum((w.units for w in winners),
+                              Fraction(0))
+            capped = [w for w in winners
+                      if remaining * w.units / total_units
+                      >= w.margin * btc_usd_cents]
+            if not capped:
+                for w in winners:
+                    w.margin -= (remaining * w.units / total_units
+                                 / btc_usd_cents)
+                remaining = Fraction(0)
+                break
+            for w in capped:
+                remaining -= w.margin * btc_usd_cents
+                w.margin = Fraction(0)
+                winners.remove(w)
+        return haircut_cents - remaining
+
+    def _liquidate_one(self, pos, btc_usd_cents, asset_usd_cents,
+                       hour):
+        """Liquidate one settled, liquidatable position.
+
+        Keeper bonus 1.00% of entry notional, capped by the
+        margin that exists; owner keeps any remainder; a
+        negative margin draws on the class sub-fund only, the
+        residual haircut charged to the winning side by
+        ``_charge_haircut``. Callers settle and check the level
+        first; ``liquidate``/``close`` resolve other insolvents
+        before any payout through ``_resolve_insolvent``.
+        """
         equity_cents = self.margin_value_cents(pos, btc_usd_cents)
         bonus_cents = (Fraction(pos.entry_notional_cents)
                        * KEEPER_BONUS_BPS / D.BPS)
         draw_cents = Fraction(0)
         haircut_cents = Fraction(0)
+        allocated_cents = Fraction(0)
         if equity_cents >= 0:
             keeper_cents = min(equity_cents, bonus_cents)
             owner_cents = equity_cents - keeper_cents
@@ -1528,53 +1781,126 @@ class PerpEngine:
             keeper_cents = Fraction(0)
             owner_cents = Fraction(0)
             shortfall = -equity_cents
-            fund_cents = self.insurance[pos.asset_class] * btc_usd_cents
+            fund_cents = self.insurance[pos.asset_class] \
+                * btc_usd_cents
             draw_cents = min(fund_cents, shortfall)
             haircut_cents = shortfall - draw_cents
-            self.insurance[pos.asset_class] -= draw_cents / btc_usd_cents
+            self.insurance[pos.asset_class] -= \
+                draw_cents / btc_usd_cents
             # Draw consumes the fee layer before principal, so a
             # later sweep cannot take fees already spent on cover.
             draw_qbtc = draw_cents / btc_usd_cents
             self._fee_balance[pos.asset_class] -= min(
                 self._fee_balance[pos.asset_class], draw_qbtc)
             # The draw funds the book, cancelling the negative
-            # margin the winning side was already credited against;
-            # it is not paid out twice. The residual haircut is
-            # charged to that winning side pro rata by units, so
-            # the loss lands where the profit was booked -- this
+            # margin the winning side was already credited
+            # against; it is not paid out twice. The residual
+            # haircut is charged to that winning side, so the
+            # loss lands where the profit was booked -- this
             # class's counterparties, never another class.
-            winners = [p for p in self._book(pos.symbol)
-                       if p.pid != pos.pid and p.side != pos.side]
-            winner_units = sum((p.units for p in winners), Fraction(0))
-            if haircut_cents and winner_units:
-                for w in winners:
-                    w.margin -= (haircut_cents * w.units / winner_units
-                                 / btc_usd_cents)
-            elif haircut_cents:
-                # No counterparty left to charge (e.g. winners
-                # closed first): the deficit stays on the book,
-                # named, instead of vanishing from conservation.
-                self.unallocated_haircut += haircut_cents / btc_usd_cents
+            if haircut_cents:
+                allocated_cents = self._charge_haircut(
+                    pos, haircut_cents, btc_usd_cents)
+                unallocated_cents = haircut_cents - allocated_cents
+                if unallocated_cents:
+                    # No winner margin left to charge: the
+                    # deficit stays on the book, named, instead
+                    # of vanishing from conservation. Payouts
+                    # ahead of an insolvent are resolved before
+                    # release (close/liquidate), so this is a
+                    # residual no margin could absorb, never a
+                    # gap a winner escaped by exiting first.
+                    self.unallocated_haircut += \
+                        unallocated_cents / btc_usd_cents
         self._out += (keeper_cents + owner_cents) / btc_usd_cents
         pos.margin = Fraction(0)
         pos.closed = True
         self._refresh_empty(pos.asset_class, hour)
-        result = {"kind": "liquidation", "pid": pid,
+        result = {"kind": "liquidation", "pid": pos.pid,
                   "symbol": pos.symbol, "class": pos.asset_class,
                   "side": pos.side,
                   "equity_cents": equity_cents,
                   "keeper_cents": keeper_cents,
                   "owner_cents": owner_cents,
                   "draw_cents": draw_cents,
-                  "haircut_cents": haircut_cents}
+                  "haircut_cents": haircut_cents,
+                  "haircut_allocated_cents": allocated_cents,
+                  "haircut_unallocated_cents":
+                      haircut_cents - allocated_cents}
         self.events.append(result)
+        return result
+
+    def _resolve_insolvent(self, pos, btc_usd_cents,
+                           asset_usd_cents, hour):
+        """Liquidate other negative-margin positions first.
+
+        Same symbol and class as ``pos``, at the already-settled
+        print, before ``pos`` is paid anything: insurance draw,
+        then haircut on the winners including ``pos``. A
+        negative margin is always at/below its liquidation
+        level, so each is a permissionless liquidation any
+        keeper could have run; doing it before the payout is
+        what stops a winner withdrawing unbacked profit and
+        stranding the gap. Haircuts are capped at winner
+        margins, so resolution creates no new insolvent and
+        ``pos`` can be floored at zero but never pushed
+        negative. Returns the liquidation results.
+        """
+        results = []
+        while True:
+            insolvent = [p for p in self._book(pos.symbol,
+                                               pos.asset_class)
+                         if p.pid != pos.pid and p.margin < 0]
+            if not insolvent:
+                return results
+            results.append(self._liquidate_one(
+                insolvent[0], btc_usd_cents, asset_usd_cents, hour))
+
+    def liquidate(self, pid, btc_usd_cents, asset_usd_cents, hour=None):
+        """Permissionless liquidation at/below the decided level.
+
+        Settles variation margin first. A position above its
+        level is refused (settlement at the print stands, as
+        with any settle). Before the keeper/owner payout, other
+        negative-margin positions in the same symbol and class
+        are liquidated first, exactly as in ``close``, so a
+        liquidation payout cannot leave ahead of an insolvent
+        counterparty either. Inputs are validated before
+        settlement. Returns the liquidation result dict, with
+        ``adl_liquidated_pids`` naming any positions resolved
+        first.
+        """
+        pos = self._open(pid)
+        self._check_prices(btc_usd_cents, asset_usd_cents)
+        self._check_hour(hour, allow_none=True)
+        self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
+        if not self.liquidatable(pos, btc_usd_cents):
+            raise PerpError("position is above its liquidation level")
+        adl = self._resolve_insolvent(pos, btc_usd_cents,
+                                      asset_usd_cents, hour)
+        result = self._liquidate_one(pos, btc_usd_cents,
+                                     asset_usd_cents, hour)
+        result["adl_liquidated_pids"] = [r["pid"] for r in adl]
         return result
 
     def liquidate_all(self, prices):
         """Liquidate every position at/below its level.
 
         ``prices`` maps symbol -> (btc_usd_cents, asset_usd_cents).
+        All prices are validated before anything settles, so a
+        malformed entry cannot leave earlier symbols settled
+        and later ones refused.
         """
+        if not isinstance(prices, dict):
+            raise PerpError(
+                "prices must map symbol to (btc_cents, asset_cents)")
+        for symbol, pair in prices.items():
+            self._check_name("symbol", symbol)
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise PerpError(
+                    "prices must map symbol to "
+                    "(btc_cents, asset_cents)")
+            self._check_prices(pair[0], pair[1])
         results = []
         for pid in sorted(self.positions):
             pos = self.positions[pid]
@@ -1588,7 +1914,10 @@ class PerpEngine:
 
     # -- accounting -------------------------------------------------
     def open_interest_units(self, symbol, side):
-        return sum((p.units for p in self._book(symbol)
+        self._check_name("symbol", symbol)
+        if side not in ("long", "short"):
+            raise PerpError(f"unknown side: {side!r}")
+        return sum((p.units for p in self._pinned_book(symbol)
                     if p.side == side), Fraction(0))
 
     def conservation_check(self):
