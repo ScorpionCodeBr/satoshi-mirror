@@ -4579,6 +4579,30 @@
   supply in mint volume to a 5% target), no emergency
   fast-close, closure governance undecided. 3 new Python tests
   (995 total).
+- Emergency closure of a live class/symbol decided and wired
+  (2026-12-16, tribunal 3-0 on the core, DECISIONS.md section
+  5): closes the emergency fast-close / closure-governance
+  limits above -- 9-of-11 operators, a qualifying trigger
+  (`oracle_dead` / `asset_delisted` / `listing_fraud`) and an
+  anchored evidence hash declare terminal settlement mode,
+  symbol-scoped when the failure is the symbol's, class-wide
+  otherwise. Mints/opens in scope halt permanently, perp
+  funding halts, exits never halt, nothing is force-settled
+  at a print; a class-wide declaration freezes the overflow
+  sweep during runoff and refuses new seed, and an empty
+  settlement book closes immediately instead of waiting
+  4,320 dormant hours (spot literals: sub-fund at the
+  US$ 750.00 ceiling, half redeemed, cover stays US$ 752.50
+  where the unfrozen sweep would have taken US$ 377.50; perp:
+  closing fees US$ 10.00 stay, principal US$ 3,000 + US$ 2,000
+  returns at hour 11). 9-of-11, not the pause's 7: closure is
+  irreversible, so it sits at the extend/resume bar.
+  Honest limits: declaration irreversible, triggers are
+  attestations, dust/lost-key tail still strands the
+  sub-fund (dust-tail reserve is the next named slice),
+  90-day oracle-staleness fallback and reversible 7-of-11
+  asset halt recorded as dissents, not adopted. 6 new Python
+  tests (1,001 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

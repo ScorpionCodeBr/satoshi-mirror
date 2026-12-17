@@ -270,6 +270,30 @@ class LaunchInsurancePauseBond(unittest.TestCase):
         self.assertFalse(D.pause_decision("ec_break_demonstrated", 6)["paused"])
         self.assertFalse(D.pause_decision("rumour", 11)["paused"])
 
+    def test_emergency_closure_needs_nine_and_evidence(self):
+        evidence = "c" * 64
+        out = D.closure_decision("oracle_dead", 9, evidence)
+        self.assertTrue(out["declared"])
+        self.assertEqual(out["threshold"], 9)
+        for action in ("redeem", "perp_close", "liquidation",
+                       "forced_exit"):
+            self.assertIn(action, out["never_halts"])
+            self.assertNotIn(action, out["halts"])
+        # 7-of-11 pauses for 72h; it cannot kill a class.
+        self.assertFalse(
+            D.closure_decision("oracle_dead", 7, evidence)["declared"])
+        self.assertFalse(
+            D.closure_decision("oracle_dead", 8, evidence)["declared"])
+        self.assertFalse(
+            D.closure_decision("rumour", 11, evidence)["declared"])
+        for bad in ("", "xyz", "C" * 64):
+            with self.assertRaises(ValueError):
+                D.closure_decision("oracle_dead", 9, bad)
+        with self.assertRaises(ValueError):
+            D.closure_decision("oracle_dead", True, evidence)
+        with self.assertRaises(ValueError):
+            D.closure_decision("oracle_dead", 12, evidence)
+
     def test_listing_bond_tiers_and_slash(self):
         # At BTC US$ 50,000 the Class A bond is exactly 0.01 BTC.
         self.assertEqual(D.listing_bond_sats("A", 50_000_00), 1_000_000)

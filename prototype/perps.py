@@ -89,7 +89,22 @@ Mechanics modelled:
   owner to return to; sweeping it would pay operators for a
   book's death, the confiscation wind-down rejected). A
   closed class refuses new opens and new seed permanently;
-  closure is idempotent.
+  closure is idempotent. Emergency closure (tribunal
+  2026-12-16, DECISIONS.md section 5) mirrors the spot book:
+  9-of-11 operators, a qualifying trigger and an anchored
+  evidence hash declare terminal settlement mode, symbol- or
+  class-scoped -- new opens (and, class-wide, new seed) halt
+  permanently, funding halts so a stale premium cannot bleed
+  margin 8-hourly, the class-wide overflow sweep freezes
+  during runoff, and close/top-up/liquidation never halt.
+  Nothing is force-settled at a print. Once a class-wide
+  settlement book is empty, ``close_class`` runs immediately
+  (fee sweep + pro-rata principal return as above) instead
+  of waiting out 4,320 dormant hours. Honest limits: the
+  declaration is irreversible, triggers are attestations the
+  evidence hash makes auditable but not true, and a dust or
+  lost-key position that never closes still strands the
+  sub-fund -- no dust-tail reserve is modelled yet.
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
@@ -170,6 +185,10 @@ class PerpEngine:
         self._empty_since = {c: None for c in D.CLASSES}
         self.seed_ledger = []  # (class, seeder, qbtc, hour)
         self._closed_classes = set()  # formally closed, terminal
+        # Emergency settlement mode (terminal open halt, exits
+        # open): class-wide scopes and (class, symbol) scopes.
+        self._settlement_classes = set()
+        self._settlement_symbols = set()
         self.events = []
         self._last_funding_hour = {}   # symbol -> logical hour
         self._last_asset_cents = {}    # symbol -> last known price
@@ -224,8 +243,12 @@ class PerpEngine:
         unchanged by the sweep. Capped at cumulative credited
         fees less prior sweeps, so seeded principal is never
         swept (see module docstring). Zero matched open notional
-        sweeps nothing. Returns cents swept.
+        sweeps nothing. Frozen while the class is in emergency
+        settlement: runoff must not sweep cover ahead of the
+        positions that remain. Returns cents swept.
         """
+        if asset_class in self._settlement_classes:
+            return Fraction(0)
         overflow_cents = D.book_insurance_overflow_cents(
             "perp", self.insurance[asset_class] * btc_usd_cents,
             self.matched_open_notional_cents(asset_class))
@@ -263,6 +286,58 @@ class PerpEngine:
                 f"{empty_since + D.PERP_WIND_DOWN_DORMANT_HOURS}")
         return empty_since
 
+    def declare_emergency_closure(self, asset_class, trigger,
+                                  attesting_operators, evidence_hash,
+                                  symbol=None, hour=None):
+        """Declare terminal settlement mode for a symbol or class.
+
+        Valid only under ``decisions.closure_decision``: a
+        qualifying trigger, 9-of-11 operators and an anchored
+        evidence hash. ``symbol`` scopes the open/funding halt
+        to that symbol (its tier-mates keep trading); without
+        it the whole class enters settlement, new seed and the
+        overflow sweep halt too, and formal closure needs no
+        dormancy wait once the book empties. Close, top-up and
+        liquidation are never halted and nothing is
+        force-settled. An invalid declaration mutates nothing;
+        re-declaring the same scope is idempotent.
+        """
+        D._check_class(asset_class)
+        if hour is not None and (isinstance(hour, bool)
+                                 or not isinstance(hour, int)
+                                 or hour < 0):
+            raise PerpError("hour must be a non-negative integer")
+        if symbol is not None and (not isinstance(symbol, str)
+                                   or not symbol):
+            raise PerpError("symbol must be a non-empty name")
+        if asset_class in self._closed_classes:
+            raise PerpError(f"class {asset_class} is formally closed")
+        try:
+            decision = D.closure_decision(trigger,
+                                          attesting_operators,
+                                          evidence_hash)
+        except ValueError as exc:
+            raise PerpError(str(exc)) from exc
+        result = {"kind": "emergency_closure", "class": asset_class,
+                  "symbol": symbol, "trigger": trigger,
+                  "attesting_operators": attesting_operators,
+                  "evidence_hash": evidence_hash, "hour": hour,
+                  "declared": decision["declared"],
+                  "already_declared": False}
+        if not decision["declared"]:
+            return result
+        if symbol is None:
+            result["already_declared"] = \
+                asset_class in self._settlement_classes
+            self._settlement_classes.add(asset_class)
+        else:
+            result["already_declared"] = \
+                (asset_class, symbol) in self._settlement_symbols
+            self._settlement_symbols.add((asset_class, symbol))
+        if not result["already_declared"]:
+            self.events.append(result)
+        return result
+
     def wind_down(self, asset_class, hour):
         """Release a dormant class's fee layer to the treasury.
 
@@ -296,7 +371,10 @@ class PerpEngine:
         2026-12-16, DECISIONS.md section 5). Requires the same
         provable 4,320-hour dormancy as ``wind_down``, so live
         cover can never be stripped and no position can be
-        stranded without its sub-fund. The unconsumed fee layer
+        stranded without its sub-fund -- or, after a class-wide
+        emergency declaration, an empty book closes immediately:
+        the 9-of-11 declaration substitutes for the dormancy
+        wait, never for emptiness. The unconsumed fee layer
         sweeps to the treasury exactly as in wind-down; the
         remaining principal is shared pro-rata by recorded seed
         (``seed_ledger``), so principal already consumed by
@@ -316,9 +394,24 @@ class PerpEngine:
         if asset_class in self._closed_classes:
             return {"kind": "class_closure", "class": asset_class,
                     "hour": hour, "already_closed": True,
+                    "emergency": asset_class
+                    in self._settlement_classes,
                     "payouts": {}, "fee_swept_qbtc": Fraction(0),
                     "locked_qbtc": self.insurance[asset_class]}
-        empty_since = self._require_dormant(asset_class, hour)
+        emergency = asset_class in self._settlement_classes
+        if emergency:
+            if isinstance(hour, bool) or not isinstance(hour, int) \
+                    or hour < 0:
+                raise PerpError(
+                    "hour must be a non-negative integer")
+            if any(not p.closed and p.asset_class == asset_class
+                   for p in self.positions.values()):
+                raise PerpError(
+                    f"class {asset_class} in emergency settlement "
+                    "still has open positions")
+            empty_since = self._empty_since[asset_class]
+        else:
+            empty_since = self._require_dormant(asset_class, hour)
         fee_swept = self._fee_balance[asset_class]
         if fee_swept > 0:
             self.insurance[asset_class] -= fee_swept
@@ -344,7 +437,8 @@ class PerpEngine:
         self._closed_classes.add(asset_class)
         result = {"kind": "class_closure", "class": asset_class,
                   "hour": hour, "empty_since": empty_since,
-                  "already_closed": False, "payouts": payouts,
+                  "already_closed": False, "emergency": emergency,
+                  "payouts": payouts,
                   "fee_swept_qbtc": fee_swept,
                   "locked_qbtc": self.insurance[asset_class]}
         self.events.append(result)
@@ -377,6 +471,11 @@ class PerpEngine:
         D._check_class(asset_class)
         if asset_class in self._closed_classes:
             raise PerpError(f"class {asset_class} is formally closed")
+        if asset_class in self._settlement_classes \
+                or (asset_class, symbol) in self._settlement_symbols:
+            raise PerpError(
+                f"{symbol} is in emergency settlement; "
+                "opening halted permanently, exits open")
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if side not in ("long", "short"):
             raise PerpError(f"unknown side: {side!r}")
@@ -440,6 +539,10 @@ class PerpEngine:
         D._check_class(asset_class)
         if asset_class in self._closed_classes:
             raise PerpError(f"class {asset_class} is formally closed")
+        if asset_class in self._settlement_classes:
+            raise PerpError(
+                f"class {asset_class} is in emergency settlement; "
+                "new seed refused")
         if qbtc <= 0:
             raise PerpError("insurance seed must be positive")
         if seeder is not None and (not isinstance(seeder, str)
@@ -547,10 +650,19 @@ class PerpEngine:
         Rate = clamp((mark - oracle) / oracle, +/-MAX_FUNDING_BPS),
         charged on the matched notional at the oracle price.
         Positive rate: longs pay shorts. Refused before 8 hours
-        have elapsed since the symbol's previous settlement.
+        have elapsed since the symbol's previous settlement, and
+        halted in emergency settlement so a stale premium cannot
+        bleed margin while the book runs off.
         Returns a result dict (rate as exact Fraction of notional).
         """
         self._check_prices(btc_usd_cents, oracle_cents, mark_cents)
+        if any(p.asset_class in self._settlement_classes
+               or (p.asset_class, symbol)
+               in self._settlement_symbols
+               for p in self._book(symbol)):
+            raise PerpError(
+                f"{symbol} is in emergency settlement; "
+                "funding halted")
         last = self._last_funding_hour.get(symbol)
         if last is not None and hour < last + FUNDING_INTERVAL_HOURS:
             raise PerpError(

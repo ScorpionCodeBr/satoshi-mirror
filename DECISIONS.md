@@ -287,9 +287,9 @@ hardware, a supplier, a regulator, or any external actor.
   never strip cover from a live book or strand an open
   position; a class that must die while live first empties
   through close/liquidation, then waits out the same clock
-  (honest limit: no emergency fast-close is modelled, and
-  who may declare closure in a live system is a governance
-  question this emulation does not decide). A closed class
+  (the emergency fast-close and closure-governance limits
+  this left are closed by the emergency-closure bullet
+  below). A closed class
   refuses new opens and new seed permanently, so returned
   principal cannot be re-pledged into a zombie book, and a
   second closure pays nothing again (`close_class` in
@@ -322,10 +322,68 @@ hardware, a supplier, a regulator, or any external actor.
   recorded hour is refused, and reopening resets the clock.
   ``close_class`` sweeps identically and then refuses new
   mints (long and short) permanently; a second closure pays
-  nothing. Same honest limits as the perp closure: no
-  emergency fast-close of a live class, and who may declare
-  closure in a live system is governance not decided here
-  (`wind_down` / `close_class` in `prototype/mirror_chain.py`).
+  nothing (`wind_down` / `close_class` in
+  `prototype/mirror_chain.py`).
+- **Emergency closure of a live class/symbol (tribunal
+  2026-12-16, three votes, unanimous on the core; closes the
+  emergency fast-close and closure-governance limits above):
+  9-of-11 operators, a qualifying trigger (`oracle_dead`,
+  `asset_delisted`, `listing_fraud`) and an anchored evidence
+  hash declare terminal settlement mode.** Scope follows the
+  trigger: symbol-scoped when the failure is the symbol's (one
+  delisting must not kill its whole tier -- healthy tier-mates
+  keep minting/opening), class-wide for class-wide failure.
+  New mints/opens in scope halt permanently; redeem, perp
+  close, top-up, liquidation and forced exit never halt;
+  perp funding halts in scope so a stale premium cannot bleed
+  margin 8-hourly; nothing is force-settled at a print -- the
+  print is exactly what died or lied (a 20% stale print on a
+  US$ 1M book would transfer ~US$ 200,000 between sides,
+  dwarfing any fee layer). A class-wide declaration also
+  freezes the overflow sweep during runoff (fund at the 7.5%
+  ceiling, half the book redeems: unfrozen, ~US$ 3,750 of a
+  US$ 7,500 fund on US$ 100,000 supply would sweep ahead of
+  the remaining holders, raising their haircut in the
+  documented 18.2% gap from 3.2% to 10.7%) and refuses new
+  seed; once the book is empty, `close_class` runs
+  immediately -- the declaration substitutes for the 4,320h
+  dormancy wait, never for emptiness, so live cover still
+  cannot be stripped and the sweep/principal return happen
+  last, after draws. Threshold: 9, not the pause trigger's 7
+  -- closure is irreversible with no resume, so it sits at
+  the pause extend/resume bar; 7-of-11 would make killing a
+  class permanently easier than resuming a 72-hour pause.
+  Operators barely profit from declaring: the sweep is the
+  fee layer only, split 70/20/10 (US$ 2,500 on US$ 100,000
+  matched perp notional pays all 11 operators ~US$ 1,750
+  combined against US$ 5,000-25,000 bonds each), principal
+  returns to seeders, and declaring forfeits the ongoing fee
+  stream. Rejected: 7-of-11 (above); permissionless
+  oracle-staleness trigger (staleness is attacker-influenceable
+  and normal over weekends/holidays, and delisting/fraud are
+  not on-chain provable -- a 90-day staleness fallback if
+  operators themselves die was proposed and is recorded, not
+  adopted); forced settlement after a grace period (above);
+  status quo (a dead/fraudulent class keeps minting to new
+  entrants, diluting existing cover -- another US$ 100,000
+  minted against a US$ 5,000 fund halves cover to 2.5% -- and
+  seeder principal sits locked 180 days after emptying).
+  Dissents recorded: a reversible 7-of-11 asset-scoped halt
+  as stage one (the global pause already halts minting at 7
+  while a closure vote assembles); forced settlement for
+  delisting at an official final price only; a dust-tail
+  reserve (after 4,320h in settlement, aggregate remaining
+  debt/notional at most US$ 1,000, close retaining 100% of
+  the dust debt claimable indefinitely). Honest limits: the
+  declaration is irreversible and its announcement can be
+  self-fulfilling; triggers are attestations the evidence
+  hash makes auditable, not true; a dust or lost-key position
+  that never exits still strands the sub-fund (dust-tail
+  reserve is the next named slice); 9-of-11 assumes operator
+  independence. Coded in `prototype/decisions.py`
+  (`closure_decision`) and both engines
+  (`declare_emergency_closure` in `prototype/mirror_chain.py`
+  and `prototype/perps.py`).
 
 ## 6. qBTC emergency pause
 

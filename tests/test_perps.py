@@ -533,5 +533,85 @@ class Liquidation(unittest.TestCase):
         self.engine.conservation_check()
 
 
+EVIDENCE = "b" * 64
+
+
+class EmergencyClosure(unittest.TestCase):
+    # Tribunal 2026-12-16 (DECISIONS.md section 5): 9-of-11 +
+    # qualifying trigger + evidence hash; opens/seed/funding
+    # halt in scope, exits never halt, sweep freezes class-wide,
+    # empty settlement book closes immediately.
+
+    def test_class_wide_settlement_and_immediate_closure(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(300_000, BTC),
+                              seeder="seeder-1", hour=0)
+        engine.seed_insurance("A", Fraction(200_000, BTC),
+                              seeder="seeder-2", hour=0)
+        long_pid, short_pid = pair(engine)
+        # Opening fees swept as overflow, as in PerpWindDown.
+        self.assertEqual(engine.insurance["A"] * BTC, 500_000)
+        self.assertEqual(engine.treasury * BTC, 1_000)
+        # 8-of-11 does not declare and mutates nothing.
+        out = engine.declare_emergency_closure(
+            "A", "oracle_dead", 8, EVIDENCE, hour=1)
+        self.assertFalse(out["declared"])
+        out = engine.declare_emergency_closure(
+            "A", "oracle_dead", 9, EVIDENCE, hour=2)
+        self.assertTrue(out["declared"])
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, SPY, hour=3)
+        with self.assertRaises(PerpError):
+            engine.seed_insurance("A", Fraction(1, BTC),
+                                  seeder="late", hour=3)
+        with self.assertRaises(PerpError):
+            engine.settle_funding("mSPY", BTC, SPY, SPY, hour=8)
+        # Still live: no closure until the book empties.
+        with self.assertRaises(PerpError):
+            engine.close_class("A", 9)
+        # Exits never halt. Closing fees (500 + 500) stay in the
+        # sub-fund: the overflow sweep is frozen during runoff,
+        # where PerpWindDown swept the first 500.
+        engine.close(long_pid, BTC, SPY, hour=10)
+        engine.close(short_pid, BTC, SPY, hour=10)
+        self.assertEqual(engine.insurance["A"] * BTC, 501_000)
+        self.assertEqual(engine.treasury * BTC, 1_000)
+        # Empty at hour 10: immediate closure at hour 11.
+        result = engine.close_class("A", 11)
+        self.assertTrue(result["emergency"])
+        self.assertEqual(result["fee_swept_qbtc"] * BTC, 1_000)
+        self.assertEqual(result["payouts"]["seeder-1"] * BTC,
+                         300_000)
+        self.assertEqual(result["payouts"]["seeder-2"] * BTC,
+                         200_000)
+        self.assertEqual(engine.insurance["A"], 0)
+        self.assertEqual(engine.treasury * BTC, 2_000)
+        engine.conservation_check()
+
+    def test_symbol_scope_halts_only_that_symbol(self):
+        engine = PerpEngine()
+        spy_long, _ = pair(engine, symbol="mSPY")
+        pair(engine, symbol="mAAPL")
+        out = engine.declare_emergency_closure(
+            "A", "asset_delisted", 10, EVIDENCE, symbol="mSPY",
+            hour=1)
+        self.assertTrue(out["declared"])
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, SPY, hour=2)
+        with self.assertRaises(PerpError):
+            engine.settle_funding("mSPY", BTC, SPY, SPY, hour=8)
+        # Tier-mate opens and funds (mark = oracle: rate zero);
+        # the dead symbol's exit never halts.
+        engine.open("carol", "mAAPL", "A", "long", VALUE, 2,
+                    BTC, SPY, hour=2)
+        funding = engine.settle_funding("mAAPL", BTC, SPY, SPY,
+                                        hour=8)
+        self.assertEqual(funding["longs_pay_cents"], 0)
+        engine.close(spy_long, BTC, SPY, hour=9)
+        engine.conservation_check()
+
+
 if __name__ == "__main__":
     unittest.main()

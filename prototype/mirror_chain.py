@@ -67,11 +67,28 @@ the events themselves, under the decided parameters
   Dormancy must be provable: mint/redeem/liquidate accept an
   optional logical ``hour``; a class that never opened, is
   live, or emptied without a recorded hour is refused, and
-  reopening resets the clock. Honest limits: a reopened class
+  reopening resets the clock. Honest limit: a reopened class
   restarts its sub-fund from zero (the seeding gate bounds its
-  supply cap until fees rebuild cover), no emergency fast-close
-  of a live class is modelled, and who may declare closure in
-  a live system is governance this emulation does not decide.
+  supply cap until fees rebuild cover).
+- Emergency closure (DECISIONS.md section 5, tribunal
+  2026-12-16): 9-of-11 operators, a qualifying trigger
+  (``oracle_dead`` / ``asset_delisted`` / ``listing_fraud``)
+  and an anchored evidence hash declare terminal settlement
+  mode, scoped to one symbol when the trigger is the symbol's
+  (one delisting must not kill its whole tier) or class-wide
+  for class-wide failure. New mints in scope halt permanently;
+  redeem, top-up and liquidation never halt; there is no
+  forced settlement at a print -- the print is exactly what
+  died or lied. A class-wide declaration also freezes the
+  overflow sweep during runoff, so shrinking supply cannot
+  sweep cover to the treasury ahead of the holders who remain,
+  and once the book is empty ``close_class`` runs immediately
+  instead of waiting out 4,320 dormant hours. Honest limits:
+  the declaration is irreversible (no resume path, unlike the
+  pause), triggers are attestations the evidence hash makes
+  auditable but not true, and a dust or lost-key position that
+  never redeems still strands the sub-fund -- no dust-tail
+  reserve is modelled yet.
 - Emergency pause (``decisions.pause_decision``): a qualifying
   trigger with >= 7 of 11 attestations halts minting only
   (long and short); redeem, top-up and liquidation keep running.
@@ -150,6 +167,10 @@ class MirrorChain:
         # wind-down needs proof, as in the perp book.
         self._empty_since = {c: None for c in D.CLASSES}
         self._closed_classes = set()  # formally closed, terminal
+        # Emergency settlement mode (terminal mint halt, exits
+        # open): class-wide scopes and (class, symbol) scopes.
+        self._settlement_classes = set()
+        self._settlement_symbols = set()
         self._in = Fraction(0)  # qBTC that entered from outside
         self._out = Fraction(0)  # qBTC paid out to owners/keepers
 
@@ -208,8 +229,12 @@ class MirrorChain:
 
         Supply is open debt at last known prices (every open
         position's symbol was priced at mint). Zero supply sweeps
-        nothing (dormant-book guard, module docstring).
+        nothing (dormant-book guard, module docstring). Frozen
+        while the class is in emergency settlement: runoff must
+        not sweep cover ahead of remaining holders.
         """
+        if asset_class in self._settlement_classes:
+            return Fraction(0)
         supply = self.class_supply_cents(asset_class,
                                          self._last_asset_cents)
         if supply == 0:
@@ -260,6 +285,56 @@ class MirrorChain:
                 f"{empty_since + D.SPOT_WIND_DOWN_DORMANT_HOURS}")
         return empty_since
 
+    def declare_emergency_closure(self, asset_class, trigger,
+                                  attesting_operators, evidence_hash,
+                                  symbol=None, hour=None):
+        """Declare terminal settlement mode for a symbol or class.
+
+        Valid only under ``decisions.closure_decision``: a
+        qualifying trigger, 9-of-11 operators and an anchored
+        evidence hash. ``symbol`` scopes the mint halt to that
+        symbol (its tier-mates keep minting); without it the
+        whole class enters settlement, the overflow sweep
+        freezes, and formal closure needs no dormancy wait once
+        the book empties. Redeem, top-up and liquidation are
+        never halted and nothing is force-settled. An invalid
+        declaration mutates nothing; re-declaring the same
+        scope is idempotent. Returns a result dict.
+        """
+        D._check_class(asset_class)
+        self._check_hour(hour)
+        if symbol is not None and (not isinstance(symbol, str)
+                                   or not symbol):
+            raise MirrorChainError("symbol must be a non-empty name")
+        if asset_class in self._closed_classes:
+            raise MirrorChainError(
+                f"class {asset_class} is formally closed")
+        try:
+            decision = D.closure_decision(trigger,
+                                          attesting_operators,
+                                          evidence_hash)
+        except ValueError as exc:
+            raise MirrorChainError(str(exc)) from exc
+        result = {"kind": "emergency_closure", "class": asset_class,
+                  "symbol": symbol, "trigger": trigger,
+                  "attesting_operators": attesting_operators,
+                  "evidence_hash": evidence_hash, "hour": hour,
+                  "declared": decision["declared"],
+                  "already_declared": False}
+        if not decision["declared"]:
+            return result
+        if symbol is None:
+            result["already_declared"] = \
+                asset_class in self._settlement_classes
+            self._settlement_classes.add(asset_class)
+        else:
+            result["already_declared"] = \
+                (asset_class, symbol) in self._settlement_symbols
+            self._settlement_symbols.add((asset_class, symbol))
+        if not result["already_declared"]:
+            self.events.append(result)
+        return result
+
     def wind_down(self, asset_class, hour):
         """Release a dormant class's sub-fund to the treasury.
 
@@ -289,7 +364,10 @@ class MirrorChain:
 
         Same provable 4,320-hour dormancy as ``wind_down``, so
         live cover can never be stripped and no open position is
-        stranded without its sub-fund. The remaining fee layer
+        stranded without its sub-fund -- or, after a class-wide
+        emergency declaration, an empty book closes immediately:
+        the 9-of-11 declaration substitutes for the dormancy
+        wait, never for emptiness. The remaining fee layer
         sweeps to the treasury exactly as in wind-down (there is
         no seeded principal to return in this engine); the class
         then refuses new mints permanently, and a second closure
@@ -299,9 +377,24 @@ class MirrorChain:
         if asset_class in self._closed_classes:
             return {"kind": "class_closure", "class": asset_class,
                     "hour": hour, "already_closed": True,
+                    "emergency": asset_class
+                    in self._settlement_classes,
                     "fee_swept_qbtc": Fraction(0),
                     "locked_qbtc": self.insurance[asset_class]}
-        empty_since = self._require_dormant(asset_class, hour)
+        emergency = asset_class in self._settlement_classes
+        if emergency:
+            self._check_hour(hour)
+            if hour is None:
+                raise MirrorChainError(
+                    "hour must be a non-negative integer")
+            if any(not pos.closed and pos.asset_class == asset_class
+                   for pos in self.positions.values()):
+                raise MirrorChainError(
+                    f"class {asset_class} in emergency settlement "
+                    "still has open positions")
+            empty_since = self._empty_since[asset_class]
+        else:
+            empty_since = self._require_dormant(asset_class, hour)
         fee_swept = self.insurance[asset_class]
         if fee_swept > 0:
             self.insurance[asset_class] = Fraction(0)
@@ -309,7 +402,7 @@ class MirrorChain:
         self._closed_classes.add(asset_class)
         result = {"kind": "class_closure", "class": asset_class,
                   "hour": hour, "empty_since": empty_since,
-                  "already_closed": False,
+                  "already_closed": False, "emergency": emergency,
                   "fee_swept_qbtc": fee_swept,
                   "locked_qbtc": self.insurance[asset_class]}
         self.events.append(result)
@@ -346,6 +439,11 @@ class MirrorChain:
         if asset_class in self._closed_classes:
             raise MirrorChainError(
                 f"class {asset_class} is formally closed")
+        if asset_class in self._settlement_classes \
+                or (asset_class, symbol) in self._settlement_symbols:
+            raise MirrorChainError(
+                f"{symbol} is in emergency settlement; "
+                "minting halted permanently, exits open")
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if self.paused:
             raise MirrorChainError("minting halted by emergency pause")

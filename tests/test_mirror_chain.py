@@ -403,3 +403,93 @@ class SpotWindDownClosure(unittest.TestCase):
                 self.chain.wind_down("A", bad)
         self.assertEqual(self.chain.insurance["A"] * BTC, 1_000)
         self.chain.conservation_check()
+
+
+EVIDENCE = "a" * 64
+
+
+class EmergencyClosure(unittest.TestCase):
+    """DECISIONS.md section 5 (tribunal 2026-12-16): 9-of-11 +
+    qualifying trigger + evidence hash declares terminal
+    settlement; exits never halt; no forced settlement."""
+
+    def setUp(self):
+        self.chain = MirrorChain()
+
+    def test_invalid_declaration_mutates_nothing(self):
+        pid = self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        # 8-of-11 is the pause bar's neighbourhood, not closure's.
+        out = self.chain.declare_emergency_closure(
+            "A", "oracle_dead", 8, EVIDENCE, hour=1)
+        self.assertFalse(out["declared"])
+        out = self.chain.declare_emergency_closure(
+            "A", "rumour", 11, EVIDENCE, hour=1)
+        self.assertFalse(out["declared"])
+        for bad_hash in ("", "xyz", "A" * 64, "a" * 63):
+            with self.assertRaises(MirrorChainError):
+                self.chain.declare_emergency_closure(
+                    "A", "oracle_dead", 9, bad_hash, hour=1)
+        with self.assertRaises(MirrorChainError):
+            self.chain.declare_emergency_closure(
+                "A", "oracle_dead", True, EVIDENCE, hour=1)
+        # Nothing halted: mint and redeem still run.
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.redeem(pid, VALUE, BTC, SPY, hour=2)
+        self.chain.conservation_check()
+
+    def test_symbol_scope_halts_only_that_symbol(self):
+        spy = self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.mint("alice", "mAAPL", "A", VALUE, BTC, SPY)
+        out = self.chain.declare_emergency_closure(
+            "A", "asset_delisted", 9, EVIDENCE, symbol="mSPY",
+            hour=10)
+        self.assertTrue(out["declared"])
+        self.assertFalse(out["already_declared"])
+        again = self.chain.declare_emergency_closure(
+            "A", "asset_delisted", 11, EVIDENCE, symbol="mSPY",
+            hour=11)
+        self.assertTrue(again["already_declared"])
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint_short("bob", "mSPY", "A", VALUE, BTC, SPY)
+        # Tier-mate mints; the dead symbol's exit never halts.
+        self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, SPY)
+        self.chain.top_up(spy, Fraction(1, BTC))
+        self.chain.redeem(spy, VALUE, BTC, SPY, hour=12)
+        self.chain.conservation_check()
+
+    def test_class_wide_freezes_sweep_and_closes_when_empty(self):
+        # Churn literals as in InsuranceOverflowSweep: after 76
+        # cycles plus one mint the sub-fund stands at the 75,000
+        # ceiling and the treasury holds 78,000 cents.
+        for _ in range(76):
+            pid = self.chain.mint("alice", "mSPY", "A", VALUE,
+                                  BTC, SPY)
+            self.chain.redeem(pid, VALUE, BTC, SPY)
+        pid = self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        self.assertEqual(self.chain.insurance["A"] * BTC, 75_000)
+        self.assertEqual(self.chain.treasury * BTC, 78_000)
+        self.chain.declare_emergency_closure(
+            "A", "listing_fraud", 9, EVIDENCE, hour=100)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, SPY)
+        # Still live: closure substitutes for the wait, never
+        # for emptiness.
+        with self.assertRaises(MirrorChainError):
+            self.chain.close_class("A", 101)
+        # Half redeemed: fee 500, sub-fund +250. Supply halves
+        # to 500,000 (ceiling 37,500) but the sweep is frozen,
+        # so cover stays 75,250 instead of sweeping 37,750.
+        self.chain.redeem(pid, VALUE // 2, BTC, SPY, hour=150)
+        self.assertEqual(self.chain.insurance["A"] * BTC, 75_250)
+        self.assertEqual(self.chain.treasury * BTC, 78_250)
+        self.chain.redeem(pid, VALUE // 2, BTC, SPY, hour=200)
+        self.assertEqual(self.chain.insurance["A"] * BTC, 75_500)
+        # Empty at hour 200: immediate closure, no 4,320 wait.
+        result = self.chain.close_class("A", 201)
+        self.assertTrue(result["emergency"])
+        self.assertEqual(result["fee_swept_qbtc"] * BTC, 75_500)
+        self.assertEqual(self.chain.insurance["A"], 0)
+        self.assertEqual(self.chain.treasury * BTC, 154_000)
+        self.chain.conservation_check()

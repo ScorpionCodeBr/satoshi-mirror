@@ -65,6 +65,22 @@ PERP_WIND_DOWN_SWEEPS = "fee_layer_only"
 # sweeps; formal closure is terminal for the class.
 SPOT_WIND_DOWN_DORMANT_HOURS = 180 * 24   # 4,320 logical hours
 SPOT_WIND_DOWN_SWEEPS = "fee_layer_all_no_seeded_principal"
+# Emergency closure of a live class/symbol (tribunal 2026-12-16,
+# DECISIONS.md section 5): 9-of-11 operators plus a qualifying
+# trigger and an anchored evidence hash declare terminal
+# settlement mode -- new mints/opens halt permanently, exits
+# never halt, no forced settlement at a print. 9, not the pause
+# trigger's 7: closure is irreversible, so it sits at the
+# pause extend/resume bar, never below it.
+EMERGENCY_CLOSURE_TRIGGERS = ("oracle_dead", "asset_delisted",
+                              "listing_fraud")
+EMERGENCY_CLOSURE_THRESHOLD = 9      # of 11, irreversible act
+EMERGENCY_CLOSURE_HALTS = ("masset_mint", "perp_open",
+                           "insurance_seed", "perp_funding",
+                           "insurance_overflow_sweep")
+EMERGENCY_CLOSURE_NEVER_HALTS = ("redeem", "burn", "perp_close",
+                                 "top_up", "liquidation",
+                                 "forced_exit")
 
 # 6. qBTC emergency pause.
 PAUSE_TRIGGERS = ("ec_break_demonstrated", "unexplained_vault_spend",
@@ -311,6 +327,32 @@ def pause_decision(trigger, attesting_operators):
             "never_halts": PAUSE_NEVER_HALTS,
             "hours": PAUSE_HOURS if paused else 0,
             "extend_or_resume_threshold": PAUSE_EXTEND_THRESHOLD}
+
+
+def closure_decision(trigger, attesting_operators, evidence_hash):
+    """Whether an emergency closure declaration is valid.
+
+    Terminal settlement mode (DECISIONS.md section 5) needs a
+    qualifying trigger, at least 9 of 11 operators attesting,
+    and the evidence hash anchored as in the section 6 pause --
+    a bare assertion is a governance kill switch. Malformed
+    inputs raise; an unknown trigger or a short attestation
+    simply does not declare. Exits are never halted.
+    """
+    if isinstance(attesting_operators, bool) \
+            or not isinstance(attesting_operators, int) \
+            or not 0 <= attesting_operators <= 11:
+        raise ValueError("attesting operators must be 0..11")
+    if not isinstance(evidence_hash, str) \
+            or len(evidence_hash) != 64 \
+            or any(c not in "0123456789abcdef" for c in evidence_hash):
+        raise ValueError("evidence hash must be 64 lowercase hex")
+    declared = trigger in EMERGENCY_CLOSURE_TRIGGERS \
+        and attesting_operators >= EMERGENCY_CLOSURE_THRESHOLD
+    return {"declared": declared,
+            "halts": EMERGENCY_CLOSURE_HALTS if declared else (),
+            "never_halts": EMERGENCY_CLOSURE_NEVER_HALTS,
+            "threshold": EMERGENCY_CLOSURE_THRESHOLD}
 
 
 def listing_bond_sats(asset_class, btc_usd_cents):
