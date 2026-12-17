@@ -171,6 +171,14 @@ Mechanics modelled:
   open has no reference. Honest limits: window/corroboration
   are caller inputs.
 
+- Oracle-disagreement breaker (section 5.3, second trigger,
+  mirroring the spot book): an open reporting an oracle spread
+  above 1% on either leg (``oracle_spread_bps`` /
+  ``btc_spread_bps`` > 100; exactly 100 opens) is refused before
+  settle-on-open with state unchanged, and corroboration never
+  overrides it. Exits never halt. Honest limit: the spread is a
+  caller input (``None`` = unreported).
+
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
 caller-supplied mark/oracle/BTC prices with no attestation
@@ -867,7 +875,8 @@ class PerpEngine:
     # -- lifecycle ------------------------------------------------
     def open(self, owner, symbol, asset_class, side, notional_cents,
              leverage, btc_usd_cents, asset_usd_cents, hour=0,
-             corroborated=False, btc_corroborated=False):
+             corroborated=False, btc_corroborated=False,
+             oracle_spread_bps=None, btc_spread_bps=None):
         """Post decided margin and open a long/short perp.
 
         Margin is supplied from outside and booked as inflow.
@@ -904,6 +913,19 @@ class PerpEngine:
                 or not isinstance(btc_corroborated, bool):
             raise PerpError(
                 "corroborated and btc_corroborated must be bools")
+        for label, spread in (("oracle", oracle_spread_bps),
+                              ("BTC/USD oracle", btc_spread_bps)):
+            if spread is None:
+                continue
+            try:
+                tripped = D.oracle_disagreement_tripped(spread)
+            except ValueError as exc:
+                raise PerpError(str(exc)) from exc
+            if tripped:
+                raise PerpError(
+                    f"{label} disagreement {spread} bps exceeds "
+                    f"1%; circuit breaker halts opening, exits "
+                    f"open (WHITEPAPER.md section 5.3)")
         reference = self._breaker_ref_cents.get(symbol)
         if reference is not None and not corroborated:
             try:

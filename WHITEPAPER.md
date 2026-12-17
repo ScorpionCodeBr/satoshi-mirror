@@ -442,7 +442,18 @@ BTC leg, nor vice versa. In the perp book the check also runs
 before settle-on-open, so a refused open cannot convert the
 existing book's variation margin at the suspect BTC print. The
 5-minute window and corroboration are caller inputs in the
-emulation.
+emulation. The second trigger is wired in both books too: a mint
+or perp open reporting an oracle spread (highest minus lowest
+accepted report) above 1% on either the asset or the BTC/USD leg
+is refused — exactly 1% passes, one basis point beyond halts —
+and corroboration of the move never overrides it, because
+sources disagreeing by more than 1% leave no print to
+corroborate. In the perp book the refusal also precedes
+settle-on-open. The spread is a caller input in the emulation;
+the Phase 1 ledger already requires measured dispersion under
+the same 100 bps cap. The third trigger — a missing or delayed
+settlement fix — is not yet wired in the emulated books and
+remains the next named slice.
 
 ### 5.4 Corporate actions: price only — no income
 

@@ -1121,3 +1121,47 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
         self.assertEqual(len(engine.positions), 1)
         self.assertEqual(len(engine.events), events)
         engine.conservation_check()
+
+
+class PerpOracleDisagreementBreaker(unittest.TestCase):
+    """Section 5.3 second trigger on the perp book: disagreement
+    over 1% refuses the open before settle-on-open; 100 bps opens,
+    101 refuses (hand-set literals)."""
+
+    REF = 50_000
+
+    def test_boundary_and_no_settle_on_refusal(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine, asset=self.REF)
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF, oracle_spread_bps=100,
+                    btc_spread_bps=100)
+        events = len(engine.events)
+        for kwargs in ({"oracle_spread_bps": 101},
+                       {"btc_spread_bps": 101}):
+            for side in ("long", "short"):
+                with self.assertRaises(PerpError):
+                    engine.open("dave", "mSPY", "A", side, VALUE, 2,
+                                BTC, 55_000, **kwargs)
+        # Refused opens settled nothing: pair margins untouched.
+        self.assertEqual(
+            engine.positions[long_pid].margin * BTC, 900_000)
+        self.assertEqual(
+            engine.positions[short_pid].margin * BTC, 900_000)
+        self.assertEqual(len(engine.events), events)
+        engine.conservation_check()
+
+    def test_corroboration_never_overrides_and_bad_spread(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF)
+        with self.assertRaises(PerpError):
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2, BTC,
+                        self.REF, corroborated=True,
+                        btc_corroborated=True, oracle_spread_bps=500)
+        for bad in (-1, True, "wide", 1.5):
+            with self.assertRaises(PerpError):
+                engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                            BTC, self.REF, btc_spread_bps=bad)
+        self.assertEqual(len(engine.positions), 1)
+        engine.conservation_check()

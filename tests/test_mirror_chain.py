@@ -948,3 +948,53 @@ class BtcCircuitBreaker(unittest.TestCase):
                 self.chain.mint("bob", "mSPY", "A", VALUE, BTC,
                                 SPY, **kwargs)
         self.chain.conservation_check()
+
+
+class OracleDisagreementBreaker(unittest.TestCase):
+    """WHITEPAPER.md section 5.3, second trigger: oracle
+    disagreement exceeding 1% halts minting; exits never halt.
+    Spread literals are hand-set: 100 bps mints, 101 refuses."""
+
+    def setUp(self):
+        self.chain = MirrorChain()
+        self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+
+    def test_exactly_one_percent_mints_one_bp_beyond_refused(self):
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                        oracle_spread_bps=100, btc_spread_bps=100)
+        before = (len(self.chain.positions),
+                  len(self.chain.events))
+        for kwargs in ({"oracle_spread_bps": 101},
+                       {"btc_spread_bps": 101}):
+            with self.assertRaises(MirrorChainError):
+                self.chain.mint("carol", "mSPY", "A", VALUE, BTC,
+                                SPY, **kwargs)
+            with self.assertRaises(MirrorChainError):
+                self.chain.mint_short("carol", "mSPY", "A", VALUE,
+                                      BTC, SPY, **kwargs)
+        self.assertEqual(before, (len(self.chain.positions),
+                                  len(self.chain.events)))
+        self.chain.conservation_check()
+
+    def test_corroboration_never_overrides_disagreement(self):
+        # Sources disagreeing by 5% leave no print to corroborate,
+        # on either leg, however the move itself is attested.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                            corroborated=True, btc_corroborated=True,
+                            oracle_spread_bps=500)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                            corroborated=True, btc_corroborated=True,
+                            btc_spread_bps=500)
+        self.chain.conservation_check()
+
+    def test_bad_spread_refused_and_exit_never_blocked(self):
+        for bad in (-1, True, "wide", 1.5):
+            with self.assertRaises(MirrorChainError):
+                self.chain.mint("bob", "mSPY", "A", VALUE, BTC,
+                                SPY, oracle_spread_bps=bad)
+        # Redemption takes no spread input and is never halted.
+        pid = next(iter(self.chain.positions))
+        self.assertGreater(self.chain.redeem(pid, 100, BTC, SPY), 0)
+        self.chain.conservation_check()

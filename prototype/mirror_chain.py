@@ -141,6 +141,18 @@ the events themselves, under the decided parameters
   mint has no reference. Honest limits: window/corroboration
   are caller inputs; the perp book carries the same BTC-leg
   breaker on its margin leg.
+- Oracle-disagreement breaker (section 5.3, second trigger): a
+  mint reporting an oracle spread -- highest minus lowest
+  accepted report -- above 1% on either leg
+  (``oracle_spread_bps`` / ``btc_spread_bps`` > 100; exactly 100
+  mints) is refused with state unchanged, and corroboration of
+  the move never overrides it: sources disagreeing by more than
+  1% leave no print to corroborate. Exits take no spread input
+  and never halt. Honest limit: the spread is a caller input in
+  the emulation (``None`` = unreported, accepted as before);
+  the Phase 1 ledger already requires measured dispersion under
+  the same 100 bps cap, and the threshold oracle must report it
+  for every print before launch.
 - Per-class supply caps with the seeding gate (DECISIONS.md
   section 5): a mint (long or short) that would take the class's
   open debt at current prices above its cap is refused with state
@@ -769,7 +781,8 @@ class MirrorChain:
     # -- lifecycle ------------------------------------------------
     def mint(self, owner, symbol, asset_class, value_cents,
              btc_usd_cents, asset_usd_cents, hour=None,
-             corroborated=False, btc_corroborated=False):
+             corroborated=False, btc_corroborated=False,
+             oracle_spread_bps=None, btc_spread_bps=None):
         """Lock target-CR collateral, pay the mint fee, open a long.
 
         ``value_cents`` is the mASSET notional minted. The minter
@@ -782,11 +795,13 @@ class MirrorChain:
         """
         return self._mint(owner, symbol, asset_class, value_cents,
                           btc_usd_cents, asset_usd_cents, "long", hour,
-                          corroborated, btc_corroborated)
+                          corroborated, btc_corroborated,
+                          oracle_spread_bps, btc_spread_bps)
 
     def mint_short(self, owner, symbol, asset_class, value_cents,
                    btc_usd_cents, asset_usd_cents, hour=None,
-                   corroborated=False, btc_corroborated=False):
+                   corroborated=False, btc_corroborated=False,
+                   oracle_spread_bps=None, btc_spread_bps=None):
         """Inverse mint (section 7.3): open a 1x short position.
 
         Same collateral, fee and tiers as a long; the position's
@@ -796,11 +811,13 @@ class MirrorChain:
         """
         return self._mint(owner, symbol, asset_class, value_cents,
                           btc_usd_cents, asset_usd_cents, "short", hour,
-                          corroborated, btc_corroborated)
+                          corroborated, btc_corroborated,
+                          oracle_spread_bps, btc_spread_bps)
 
     def _mint(self, owner, symbol, asset_class, value_cents,
               btc_usd_cents, asset_usd_cents, side, hour=None,
-              corroborated=False, btc_corroborated=False):
+              corroborated=False, btc_corroborated=False,
+              oracle_spread_bps=None, btc_spread_bps=None):
         D._check_class(asset_class)
         self._check_hour(hour)
         if asset_class in self._closed_classes:
@@ -838,6 +855,19 @@ class MirrorChain:
                 or not isinstance(btc_corroborated, bool):
             raise MirrorChainError(
                 "corroborated and btc_corroborated must be bools")
+        for label, spread in (("oracle", oracle_spread_bps),
+                              ("BTC/USD oracle", btc_spread_bps)):
+            if spread is None:
+                continue
+            try:
+                tripped = D.oracle_disagreement_tripped(spread)
+            except ValueError as exc:
+                raise MirrorChainError(str(exc)) from exc
+            if tripped:
+                raise MirrorChainError(
+                    f"{label} disagreement {spread} bps exceeds "
+                    f"1%; circuit breaker halts minting, exits "
+                    f"open (WHITEPAPER.md section 5.3)")
         btc_reference = self._breaker_btc_ref_cents
         if btc_reference is not None and not btc_corroborated \
                 and D.circuit_breaker_tripped(btc_reference,

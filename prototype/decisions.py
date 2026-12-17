@@ -48,6 +48,7 @@ INSURANCE_TARGET_BPS = 500       # 5% of class supply (spot) / open notional (pe
 # than 10% without corroboration from a second independent source
 # halts minting/trading for that asset; redemption never halts.
 CIRCUIT_BREAKER_BPS = 1_000      # strictly more than 10% trips
+ORACLE_DISAGREEMENT_BPS = 100    # section 5.3: spread exceeding 1% halts
 INSURANCE_OVERFLOW_BPS = 750     # sweep above 7.5% to treasury
 # Perp replenishment (tribunal 2026-12-16, DECISIONS.md section 5):
 # 0.05% on opening and on voluntary closing notional, each side
@@ -294,6 +295,26 @@ def circuit_breaker_tripped(reference_cents, new_cents):
                          "number of cents")
     return (abs(new_cents - reference_cents) * BPS
             > CIRCUIT_BREAKER_BPS * reference_cents)
+
+
+def oracle_disagreement_tripped(spread_bps):
+    """Section 5.3 second trigger: oracle disagreement over 1%.
+
+    ``spread_bps`` is the spread between the highest and lowest
+    accepted oracle reports, in basis points, as measured by the
+    oracle layer (caller input in the emulation, like
+    corroboration). Exactly 100 bps does not trip ("exceeds 1%");
+    101 does. Corroboration of a price move never overrides this
+    trigger: if the sources disagree by more than 1%, there is no
+    print to corroborate. ``None`` means the caller reported no
+    spread and is refused here -- callers that accept an
+    unreported spread must say so explicitly, never silently.
+    """
+    if isinstance(spread_bps, bool) \
+            or not isinstance(spread_bps, int) or spread_bps < 0:
+        raise ValueError("spread_bps must be a non-negative "
+                         "integer number of basis points")
+    return spread_bps > ORACLE_DISAGREEMENT_BPS
 
 
 def insurance_overflow_cents(subfund_cents, asset_supply_cents):

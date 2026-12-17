@@ -4782,6 +4782,18 @@
   window/corroboration are caller inputs, the first open has
   no reference, funding's mark premium keeps its own proposed
   clamp. 6 new Python tests (1,059 total).
+- Oracle-disagreement breaker wired (2026-12-17): section 5.3's
+  second trigger bound neither book -- a mint/open could proceed
+  on a print whose oracle reports disagreed by any amount. Now
+  a spot mint or perp open reporting a spread above 1% on
+  either leg (`oracle_spread_bps` / `btc_spread_bps` > 100;
+  exactly 100 passes) is refused with state unchanged (perp:
+  before settle-on-open), and corroboration never overrides it.
+  Judge in `prototype/decisions.py`
+  (`oracle_disagreement_tripped`); exits never halt. Honest
+  limits: spread is a caller input (`None` = unreported); the
+  third section 5.3 trigger (missing/delayed settlement fix) is
+  the next named slice. 5 new Python tests (1,064 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
