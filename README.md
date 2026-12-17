@@ -21,7 +21,7 @@ and lives in your wallet.
 > **design** unless it names the prototype/emulation. Do not
 > send funds to any address claiming to be mASSET or qBTC.
 
-Manifesto: [MANIFESTO.md](MANIFESTO.md) · Full design: [WHITEPAPER.md](WHITEPAPER.md)
+Manifesto: [MANIFESTO.md](MANIFESTO.md) · Full design: [WHITEPAPER.md](WHITEPAPER.md) · Português: [README.pt-BR.md](README.pt-BR.md)
 
 ## Why
 
@@ -140,6 +140,15 @@ sub-fund is seeded (per asset class, DECISIONS.md §5).
 See [WHITEPAPER.md](WHITEPAPER.md) §12 and [RISKS.md](RISKS.md).
 
 ## Run it (quickstart)
+
+Prerequisites: Python 3.12+ (standard library only; nothing to
+pip-install). The shock demo and prototype also need Rust/cargo
+(verified with Rust 1.100.1; install via <https://rustup.rs> —
+rustup puts cargo in `~/.cargo/bin`, which a fresh shell may not
+have on `PATH`: `export PATH="$HOME/.cargo/bin:$PATH"`). On the
+first build cargo downloads the crates pinned in
+`prototype/Cargo.lock` (network needed once; tested from an empty
+cargo cache on 2026-12-17 — see CONSOLIDATED_REPORT.md section 5).
 
 ```bash
 python3 simulate.py                  # math reference, seconds, stdlib only

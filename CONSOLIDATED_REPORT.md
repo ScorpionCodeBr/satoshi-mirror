@@ -228,6 +228,25 @@ not test.) This amendment changes no slice count — 20/20 was
 already closed on the Python criterion — and does not change the
 mandatory label: not a product, adoption zero, real peg unproven.
 
+**Maintenance amendment 2, 2026-12-17 (same day, later).** The
+first-time-user leg the amendment above left untested is now run:
+in a fresh clean clone with an **empty `CARGO_HOME`** (no local
+cache, network on, `cargo test --locked` in `prototype/`), cargo
+updated the crates.io index, downloaded the 70 crates pinned in
+`Cargo.lock`, compiled from scratch and passed **72/72 Rust vault
+tests** (0 failed, 0 ignored, exit 0; Rust 1.100.1). In that same
+clean copy `python3 simulate.py` exited 0, `(cd prototype &&
+cargo build --locked --bin mirror-mldsa)` exited 0 and
+`python3 prototype/wp6_shock_demo.py` exited 0, ending "WP6 demo
+OK: draw visible, haircut recorded, matches simulate.py section
+(d)". Honest limits of this leg: one machine, one toolchain
+(Rust 1.100.1, Python 3.12.3), Linux only; it proves the pinned
+crates are fetchable and build today, not that they will stay
+available, and an older toolchain is untested (no `rust-version`
+floor is declared, because none has been verified — the verified
+version is stated in the README quickstart instead). No slice
+count changes; the mandatory label stands.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;
