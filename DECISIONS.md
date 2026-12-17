@@ -118,7 +118,20 @@ hardware, a supplier, a regulator, or any external actor.
   Supply caps for a class do not rise until its sub-fund holds 5% of
   the new class cap (seeding gate, per class). The gate is coded in
   `prototype/decisions.py` (`supply_cap_raise_allowed`, with
-  `max_supported_cap_cents` as its exact inverse). Overflow above 7.5% of
+  `max_supported_cap_cents` as its exact inverse). Wired 2026-12-17
+  in `prototype/mirror_chain.py`: per-class supply caps are enforced
+  at mint (long and short; exactly at the cap mints, one cent over
+  refuses with state unchanged), a finite cap rises only through
+  `set_supply_cap` once the class sub-fund holds 5% of the new cap
+  (valued at the caller's BTC price, floored to whole cents; 51
+  mint/full-redeem cycles of US$ 100,000 credit US$ 5,100.00, seeding
+  a US$ 102,000 cap and not one cent more), removing a cap is refused
+  as a raise to infinity, and lowering a cap needs no seeding and
+  forces no exit -- positions above a lowered or
+  price-appreciated-over cap are grandfathered, exits never
+  cap-blocked. Genesis caps are deployment parameters (a class left
+  uncapped is an explicit emulation choice for the stress runs); the
+  perp open-interest cap mirror is the next slice. Overflow above 7.5% of
   class supply sweeps to the treasury split (§1) so the fund does not
   hoard. Wired 2026-12-16 in `prototype/mirror_chain.py`: each
   mint/redeem fee credit sweeps the excess above 7.5% of current

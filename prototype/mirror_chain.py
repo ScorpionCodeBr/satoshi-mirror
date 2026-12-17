@@ -108,6 +108,20 @@ the events themselves, under the decided parameters
 - Emergency pause (``decisions.pause_decision``): a qualifying
   trigger with >= 7 of 11 attestations halts minting only
   (long and short); redeem, top-up and liquidation keep running.
+- Per-class supply caps with the seeding gate (DECISIONS.md
+  section 5): a mint (long or short) that would take the class's
+  open debt at current prices above its cap is refused with state
+  unchanged -- exactly at the cap mints. Caps are genesis
+  parameters (``supply_caps_cents``; a class left uncapped is an
+  explicit emulation choice, e.g. the stress runs), and thereafter
+  a cap may only rise once that class's sub-fund already holds 5%
+  of the new cap (``decisions.supply_cap_raise_allowed``, sub-fund
+  valued at the caller's BTC price and floored to whole cents so
+  cover is never rounded up); removing a cap is a raise to
+  infinity and is refused. Lowering a cap never needs seeding and
+  never forces an exit: positions above a lowered (or
+  price-appreciated-over) cap are grandfathered, new mints wait,
+  and redeem, top-up and liquidation are never cap-blocked.
 
 All amounts are exact ``Fraction`` qBTC units / mASSET units;
 prices enter as integer USD cents (BTC and asset). Every flow is
@@ -170,7 +184,20 @@ class Position:
 class MirrorChain:
     """One emulated chain: positions, per-class insurance, treasury."""
 
-    def __init__(self):
+    def __init__(self, supply_caps_cents=None):
+        # Genesis per-class supply caps in cents; None = uncapped
+        # (explicit emulation choice). Raises after genesis go
+        # through set_supply_cap and its seeding gate.
+        self.supply_caps = {c: None for c in D.CLASSES}
+        if supply_caps_cents is not None:
+            if not isinstance(supply_caps_cents, dict):
+                raise MirrorChainError(
+                    "supply_caps_cents must be a dict of class to "
+                    "cap cents")
+            for asset_class, cap in supply_caps_cents.items():
+                D._check_class(asset_class)
+                self._check_cap(cap, allow_none=True)
+                self.supply_caps[asset_class] = cap
         self.positions = {}
         self._next_pid = 1
         self.insurance = {c: Fraction(0) for c in D.CLASSES}  # qBTC
@@ -210,6 +237,64 @@ class MirrorChain:
     def _check_prices(btc_usd_cents, asset_usd_cents):
         if btc_usd_cents <= 0 or asset_usd_cents <= 0:
             raise MirrorChainError("prices must be positive cents")
+
+    @staticmethod
+    def _check_cap(cap_cents, allow_none=False):
+        if cap_cents is None and allow_none:
+            return
+        if isinstance(cap_cents, bool) \
+                or not isinstance(cap_cents, int) or cap_cents < 0:
+            raise MirrorChainError(
+                "supply cap must be a non-negative integer of cents")
+
+    def set_supply_cap(self, asset_class, new_cap_cents,
+                       btc_usd_cents):
+        """Move one class's supply cap under the seeding gate.
+
+        Lowering (or setting a first finite cap on an uncapped
+        class) never needs seeding and never forces an exit --
+        open positions above the new cap are grandfathered and
+        only new mints wait. Raising a finite cap requires the
+        class sub-fund to already hold 5% of the new cap
+        (DECISIONS.md section 5), valued at ``btc_usd_cents`` and
+        floored to whole cents. Removing a cap (``None``) is a
+        raise to infinity, which no sub-fund seeds, so it is
+        refused. A refused move mutates nothing. Returns a
+        result dict.
+        """
+        D._check_class(asset_class)
+        if asset_class in self._closed_classes:
+            raise MirrorChainError(
+                f"class {asset_class} is formally closed")
+        if new_cap_cents is None:
+            raise MirrorChainError(
+                "removing a supply cap is a raise to infinity; "
+                "no sub-fund seeds it")
+        self._check_cap(new_cap_cents)
+        if isinstance(btc_usd_cents, bool) \
+                or not isinstance(btc_usd_cents, int) \
+                or btc_usd_cents <= 0:
+            raise MirrorChainError("prices must be positive cents")
+        old_cap = self.supply_caps[asset_class]
+        subfund_cents = int(self.insurance[asset_class]
+                            * btc_usd_cents)  # floor: never round up
+        if old_cap is not None and new_cap_cents > old_cap \
+                and not D.supply_cap_raise_allowed(
+                    subfund_cents, new_cap_cents):
+            raise MirrorChainError(
+                f"class {asset_class} supply cap cannot rise to "
+                f"{new_cap_cents} cents: sub-fund holds "
+                f"{subfund_cents} cents, seeding gate allows at "
+                f"most {D.max_supported_cap_cents(subfund_cents)}")
+        self.supply_caps[asset_class] = new_cap_cents
+        result = {"kind": "supply_cap", "class": asset_class,
+                  "old_cap_cents": old_cap,
+                  "new_cap_cents": new_cap_cents,
+                  "subfund_cents": subfund_cents,
+                  "max_supported_cap_cents":
+                      D.max_supported_cap_cents(subfund_cents)}
+        self.events.append(result)
+        return result
 
     def unit_debt_cents(self, pos, asset_usd_cents):
         """Cents of debt per unit at the current asset price.
@@ -695,6 +780,21 @@ class MirrorChain:
             raise MirrorChainError("minting halted by emergency pause")
         if value_cents <= 0:
             raise MirrorChainError("mint value must be positive")
+        cap = self.supply_caps[asset_class]
+        if cap is not None:
+            # Open debt of the class at current prices (this
+            # symbol repriced at the mint's print, tier-mates at
+            # their last known prints) plus the new debt, which
+            # is worth value_cents at entry on both sides.
+            prices = dict(self._last_asset_cents)
+            prices[symbol] = asset_usd_cents
+            projected = self.class_supply_cents(
+                asset_class, prices) + value_cents
+            if projected > cap:
+                raise MirrorChainError(
+                    f"mint would take class {asset_class} supply "
+                    f"to {projected} cents, above its cap of "
+                    f"{cap} cents")
         collateral_cents = (Fraction(value_cents)
                             * D.CR_TARGET_BPS[asset_class] / D.BPS)
         collateral = collateral_cents / btc_usd_cents

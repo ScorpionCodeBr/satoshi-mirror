@@ -4674,6 +4674,21 @@
   lists with US$ 360/US$ 240 paid and US$ 500 locked. Honest
   limit: votes are named inputs, not verified operator
   signatures. 6 new Python tests (1,020 total).
+- Spot supply-cap seeding gate wired (2026-12-17): the decided
+  per-class cap + 5% seeding gate (DECISIONS.md section 5) existed
+  only as pure helpers (`supply_cap_raise_allowed` /
+  `max_supported_cap_cents`), so the spot engine minted unbounded
+  supply against an unseeded sub-fund. Now `MirrorChain` takes
+  genesis per-class caps, mint (long and short) refuses one cent
+  above the cap with state unchanged, `set_supply_cap` raises a
+  finite cap only once the sub-fund holds 5% of the new cap
+  (floored cents; 51 US$ 100,000 cycles credit US$ 5,100.00,
+  seeding US$ 102,000 and not a cent more), cap removal refuses,
+  and lowering/price appreciation grandfathers open positions with
+  exits never blocked. Honest limits: genesis caps are deployment
+  parameters and uncapped classes remain an explicit emulation
+  choice for the stress runs; the perp open-interest cap mirror
+  is the next named slice. 7 new Python tests (1,027 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

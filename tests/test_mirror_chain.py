@@ -686,3 +686,106 @@ class ReversibleAssetHalt(unittest.TestCase):
             chain.mint("a", "mAAPL", "A", VALUE, BTC, SPY,
                        hour=10_000)
         chain.conservation_check()
+
+
+class SupplyCapSeedingGate(unittest.TestCase):
+    """DECISIONS.md section 5: caps enforced, rises seeded at 5%.
+
+    Hand-computed literals: VALUE is US$ 10,000 (1,000,000 cents).
+    One mint+full-redeem cycle at VALUE credits the class sub-fund
+    US$ 5.00 + US$ 5.00 = US$ 10.00 (half of each 0.10% fee); at
+    US$ 100,000 notional (10,000,000 cents) a cycle credits
+    US$ 100.00 (10,000 cents). 5% of a US$ 102,000 cap is
+    US$ 5,100.00; one cent more of cap needs US$ 5,100.01.
+    """
+
+    def test_mint_up_to_cap_exactly_then_refused_state_unchanged(self):
+        chain = MirrorChain(supply_caps_cents={"A": 2_000_000})
+        chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)  # at cap
+        events = len(chain.events)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("carol", "mSPY", "A", 1, BTC, SPY)
+        self.assertEqual(len(chain.positions), 2)
+        self.assertEqual(len(chain.events), events)
+        # A cap on class A does not bind class B.
+        chain.mint("carol", "mMXRF11", "B", VALUE, BTC, SPY)
+        chain.conservation_check()
+
+    def test_short_mint_counts_toward_cap(self):
+        chain = MirrorChain(supply_caps_cents={"A": VALUE})
+        chain.mint_short("alice", "mSPY", "A", VALUE, BTC, SPY)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("bob", "mSPY", "A", 1, BTC, SPY)
+        chain.conservation_check()
+
+    def test_raise_requires_subfund_at_five_percent_of_new_cap(self):
+        chain = MirrorChain(supply_caps_cents={"A": 10_000_000})
+        # 51 cycles x US$ 100.00 credited = US$ 5,100.00 sub-fund.
+        for _ in range(51):
+            pid = chain.mint("alice", "mSPY", "A", 10_000_000,
+                             BTC, SPY)
+            chain.redeem(pid, 10_000_000, BTC, SPY)
+        # One cent above the seeded cap is refused, cap unchanged.
+        with self.assertRaises(MirrorChainError):
+            chain.set_supply_cap("A", 10_200_001, BTC)
+        self.assertEqual(chain.supply_caps["A"], 10_000_000)
+        out = chain.set_supply_cap("A", 10_200_000, BTC)
+        self.assertEqual(out["subfund_cents"], 510_000)
+        self.assertEqual(out["max_supported_cap_cents"], 10_200_000)
+        self.assertEqual(chain.supply_caps["A"], 10_200_000)
+        chain.conservation_check()
+
+    def test_unseeded_raise_and_cap_removal_refused(self):
+        chain = MirrorChain(supply_caps_cents={"A": VALUE})
+        chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        # Sub-fund holds US$ 5.00; it seeds at most a US$ 100 cap.
+        with self.assertRaises(MirrorChainError):
+            chain.set_supply_cap("A", VALUE + 1, BTC)
+        with self.assertRaises(MirrorChainError):
+            chain.set_supply_cap("A", None, BTC)
+        self.assertEqual(chain.supply_caps["A"], VALUE)
+        chain.conservation_check()
+
+    def test_lowering_grandfathers_positions_exits_never_blocked(self):
+        chain = MirrorChain(supply_caps_cents={"A": 2_000_000})
+        first = chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        second = chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        # Lowering below open supply needs no seeding, forces no exit.
+        chain.set_supply_cap("A", VALUE, BTC)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("carol", "mSPY", "A", 1, BTC, SPY)
+        chain.top_up(first, Fraction(1, 100))
+        chain.redeem(first, VALUE, BTC, SPY)
+        # Supply now equals the lowered cap: still no room.
+        with self.assertRaises(MirrorChainError):
+            chain.mint("carol", "mSPY", "A", 1, BTC, SPY)
+        chain.redeem(second, VALUE, BTC, SPY)
+        chain.mint("carol", "mSPY", "A", VALUE, BTC, SPY)
+        chain.conservation_check()
+
+    def test_price_appreciation_over_cap_blocks_mint_not_redeem(self):
+        chain = MirrorChain(supply_caps_cents={"A": VALUE})
+        pid = chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        # Asset doubles: open debt is now US$ 20,000 against a
+        # US$ 10,000 cap. No forced exit; new mints wait.
+        with self.assertRaises(MirrorChainError):
+            chain.mint("bob", "mSPY", "A", 1, BTC, SPY * 2)
+        paid = chain.redeem(pid, VALUE, BTC, SPY * 2)
+        self.assertGreater(paid, 0)
+        chain.conservation_check()
+
+    def test_invalid_caps_refused(self):
+        for bad in (-1, True, 1.5, "100"):
+            with self.assertRaises(MirrorChainError):
+                MirrorChain(supply_caps_cents={"A": bad})
+        with self.assertRaises(ValueError):  # decisions._check_class
+            MirrorChain(supply_caps_cents={"Z": VALUE})
+        chain = MirrorChain()
+        with self.assertRaises(MirrorChainError):
+            chain.set_supply_cap("A", -1, BTC)
+        # Setting a first finite cap on an uncapped class is a
+        # tightening: allowed with an empty sub-fund.
+        chain.set_supply_cap("A", VALUE, BTC)
+        self.assertEqual(chain.supply_caps["A"], VALUE)
+        chain.conservation_check()

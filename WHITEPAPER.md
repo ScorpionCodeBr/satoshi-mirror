@@ -938,7 +938,11 @@ does not itself levy, and check your own obligations.
   residual 5.0% haircut is shared pro-rata by holders at redemption.
 - **Seeding rule (hard gate):** supply caps do not rise (§13) until
   the fund holds its 5% target for the new cap. The fund is seeded
-  before the risk grows, not after.
+  before the risk grows, not after. Enforced in the emulated spot
+  engine (`prototype/mirror_chain.py`, DECISIONS.md §5): minting
+  above a class cap refuses, a cap rises only once the class
+  sub-fund holds 5% of the new cap, lowering never forces an exit,
+  and redeem/top-up/liquidation are never cap-blocked.
 - If the fund is exhausted, the shortfall is shared pro-rata by
   holders of the affected assets at redemption — transparent, stated
   in advance, never socialized silently, and never bailed out by
