@@ -420,14 +420,18 @@ keeping redeem open is the asymmetry that protects holders without
 trapping them.
 
 Emulated so far: the AMM pool halts trading on an uncorroborated
->10% oracle move (`prototype/amm.py`), and spot mint (long and short)
+>10% oracle move (`prototype/amm.py`), spot mint (long and short)
 refuses a print more than 10% from the symbol's last accepted mint
 print unless corroborated (`prototype/mirror_chain.py`, judge in
-`prototype/decisions.py`). The reference print moves only on an
-accepted mint, never on an exit — a dust redeem at a manipulated
-print must not reset the reference and unlock a large mint there.
-The 5-minute window and corroboration are caller inputs in the
-emulation; the perp book's mirror is the next named slice.
+`prototype/decisions.py`), and the perp book refuses an open
+(long or short) on the same terms against its last accepted open
+print (`prototype/perps.py`) — checked before settle-on-open, so
+a refused open cannot settle the existing book's variation
+margin at the suspect print either. The reference print moves
+only on an accepted mint/open, never on an exit — a dust redeem
+or close at a manipulated print must not reset the reference and
+unlock a large mint or open there. The 5-minute window and
+corroboration are caller inputs in the emulation.
 
 ### 5.4 Corporate actions: price only — no income
 

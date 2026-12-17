@@ -828,11 +828,13 @@ class OpenInterestCapSeedingGate(unittest.TestCase):
         long_pid, short_pid = pair(engine)
         # Asset doubles: matched notional is US$ 20,000 against a
         # US$ 10,000 cap. A matching open at the new print waits;
-        # exits do not.
-        engine.open("carol", "mSPY", "A", "long", 1, 2, BTC, SPY * 2)
+        # exits do not. The doubled print is corroborated (the
+        # section 5.3 breaker is not what this test judges).
+        engine.open("carol", "mSPY", "A", "long", 1, 2, BTC, SPY * 2,
+                    corroborated=True)
         with self.assertRaises(PerpError):
             engine.open("dave", "mSPY", "A", "short", 1, 2, BTC,
-                        SPY * 2)
+                        SPY * 2, corroborated=True)
         # The short is underwater at the doubled print; top-up
         # (never cap-blocked) then both exits settle.
         engine.top_up(short_pid, Fraction(1))
@@ -860,13 +862,14 @@ class OpenSettlesExistingBook(unittest.TestCase):
     def test_newcomer_does_not_share_prior_variation_margin(self):
         engine = PerpEngine()
         long_pid, short_pid = pair(engine)
-        # Asset doubles; a new long opens at the doubled print.
-        # The existing pair settles first: alice gains the full
-        # US$ 10,000 move (margin US$ 9,000 -> US$ 19,000), bob
-        # loses it (US$ 9,000 -> -US$ 1,000). Without settle-on-
-        # open the newcomer would dilute alice's gain.
+        # Asset doubles (corroborated print); a new long opens
+        # at the doubled print. The existing pair settles
+        # first: alice gains the full US$ 10,000 move (margin
+        # US$ 9,000 -> US$ 19,000), bob loses it (US$ 9,000 ->
+        # -US$ 1,000). Without settle-on-open the newcomer would
+        # dilute alice's gain.
         engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
-                    SPY * 2)
+                    SPY * 2, corroborated=True)
         self.assertEqual(
             engine.positions[long_pid].margin * BTC, 1_900_000)
         self.assertEqual(
@@ -874,4 +877,129 @@ class OpenSettlesExistingBook(unittest.TestCase):
         engine.top_up(short_pid, Fraction(1))
         engine.close(long_pid, BTC, SPY * 2)
         engine.close(short_pid, BTC, SPY * 2)
+        engine.conservation_check()
+
+
+class PerpCircuitBreaker(unittest.TestCase):
+    """WHITEPAPER.md section 5.3: perp mirror of the spot breaker.
+
+    Hand-computed literals: reference print US$ 500.00 (50,000
+    cents), so exactly +10% is 55,000 and one cent beyond is
+    55,001; exactly -10% is 45,000, one cent beyond 44,999.
+    A US$ 10,000 pair at 50,000 is 20 units a side with
+    US$ 9,000.00 margin each (class A 2x).
+    """
+
+    REF = 50_000
+
+    def test_exactly_ten_percent_opens_one_cent_beyond_refused(self):
+        for print_cents in (55_000, 45_000):
+            engine = PerpEngine()
+            engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                        BTC, self.REF)
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                        BTC, print_cents)
+            engine.conservation_check()
+        for print_cents in (55_001, 44_999):
+            engine = PerpEngine()
+            engine.open("alice", "mSPY", "A", "long", VALUE, 2,
+                        BTC, self.REF)
+            events = len(engine.events)
+            for side in ("long", "short"):
+                with self.assertRaises(PerpError):
+                    engine.open("bob", "mSPY", "A", side, VALUE, 2,
+                                BTC, print_cents)
+            self.assertEqual(len(engine.positions), 1)
+            self.assertEqual(len(engine.events), events)
+            engine.conservation_check()
+
+    def test_refused_open_does_not_settle_existing_book(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine, asset=self.REF)
+        events = len(engine.events)
+        # +20% uncorroborated: refused before settle-on-open, so
+        # the newcomer cannot move the pair's variation margin
+        # at the suspect print. Margins stay US$ 9,000.00 each.
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, 60_000)
+        self.assertEqual(
+            engine.positions[long_pid].margin * BTC, 900_000)
+        self.assertEqual(
+            engine.positions[short_pid].margin * BTC, 900_000)
+        self.assertEqual(
+            engine.positions[long_pid].last_asset_cents, self.REF)
+        self.assertEqual(len(engine.events), events)
+        # Corroborated, the same open lands and settles first:
+        # 20 units x US$ 100.00 move = US$ 2,000.00 to the long.
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
+                    60_000, corroborated=True)
+        self.assertEqual(
+            engine.positions[long_pid].margin * BTC, 1_100_000)
+        self.assertEqual(
+            engine.positions[short_pid].margin * BTC, 700_000)
+        engine.conservation_check()
+
+    def test_exit_at_far_print_never_resets_reference(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine, asset=self.REF)
+        # Exit at +20% is never breaker-blocked: long settles to
+        # US$ 11,000.00 margin, pays the 0.05% closing fee on
+        # the US$ 12,000.00 current notional (US$ 6.00), and
+        # receives US$ 10,994.00 of value.
+        paid = engine.close(long_pid, BTC, 60_000)
+        self.assertEqual(paid * BTC, 1_099_400)
+        # But the exit did not move the reference: opening at
+        # that same print uncorroborated still trips against
+        # the US$ 500.00 reference.
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, 60_000)
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
+                    60_000, corroborated=True)
+        # The corroborated open moved the reference: exactly
+        # +10% from US$ 600.00 now opens uncorroborated.
+        engine.open("dave", "mSPY", "A", "short", VALUE, 2, BTC,
+                    66_000)
+        engine.conservation_check()
+
+    def test_first_open_has_no_reference_tier_mate_unaffected(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF)
+        # mAAPL's first print is its own business, however far
+        # from mSPY's; mSPY still trips against its reference.
+        engine.open("bob", "mAAPL", "A", "long", VALUE, 2, BTC,
+                    999_999)
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, 55_001)
+        engine.open("carol", "mAAPL", "A", "short", VALUE, 2, BTC,
+                    999_999)
+        engine.conservation_check()
+
+    def test_corroborated_drop_opens_and_moves_reference(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF)
+        # -20% ex-date style drop, corroborated: opens (section
+        # 5.4 -- a distribution drop must never trip the
+        # breaker), and the reference follows the accepted open.
+        engine.open("bob", "mSPY", "A", "short", VALUE, 2, BTC,
+                    40_000, corroborated=True)
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
+                    44_000)  # exactly +10% from 40,000
+        engine.conservation_check()
+
+    def test_non_bool_corroboration_refused_unchanged(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF)
+        events = len(engine.events)
+        for bad in ("yes", 1, None):
+            with self.assertRaises(PerpError):
+                engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                            BTC, 60_000, corroborated=bad)
+        self.assertEqual(len(engine.positions), 1)
+        self.assertEqual(len(engine.events), events)
         engine.conservation_check()

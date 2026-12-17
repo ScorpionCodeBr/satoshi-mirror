@@ -4719,6 +4719,27 @@
   first mint has no reference, the BTC/USD leg has no breaker
   here, and the perp book's mirror is the next named slice.
   6 new Python tests (1,041 total).
+- Perp circuit breaker mirror wired (2026-12-17): the same
+  section 5.3 breaker now binds the perp book in
+  `prototype/perps.py` -- an open (long or short) whose print
+  moved strictly more than 10% from the symbol's last accepted
+  open print is refused with state unchanged unless corroborated
+  (exactly +/-10% opens, one cent beyond trips, same US$ 500.00
+  reference literals as spot). The check runs before
+  settle-on-open, so a refused open cannot settle the existing
+  book's variation margin at the suspect print -- a newcomer is
+  not a lever on other people's margin. The reference moves
+  only on an accepted open, never on close/liquidation/funding,
+  so a dust exit at a manipulated print cannot reset it; exits
+  are never breaker-blocked, tier-mates are unaffected, and a
+  non-bool `corroborated` is refused rather than silently
+  disabling the breaker. The long perp run's driver opens at
+  verified hourly marks (5-minute window long elapsed) and now
+  says so explicitly. Honest limits unchanged: window and
+  corroboration are caller inputs, a symbol's first open has no
+  reference, the BTC/USD leg has no breaker here, funding's
+  mark premium keeps its own proposed clamp. 6 new Python
+  tests (1,047 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

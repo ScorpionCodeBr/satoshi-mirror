@@ -188,10 +188,16 @@ def run_emulated_perps(hours=DEFAULT_HOURS, seed=DEFAULT_SEED,
 
     def open_side(symbol, side, hour):
         asset_class = _SYMBOL_CLASS[symbol]
+        # Opens price at the driver's verified hourly mark: the
+        # section 5.3 breaker's 5-minute window has long elapsed
+        # between hourly marks, so the print is corroborated by
+        # construction. The breaker guards uncorroborated prints,
+        # which this driver never supplies.
         live[(symbol, side)] = engine.open(
             f"{symbol}-{side}", symbol, asset_class, side,
             _NOTIONAL_CENTS, D.leverage_cap(asset_class),
-            btc_cents, asset_cents[symbol], hour=hour)
+            btc_cents, asset_cents[symbol], hour=hour,
+            corroborated=True)
 
     for symbol in SYMBOLS:
         for side in ("long", "short"):
