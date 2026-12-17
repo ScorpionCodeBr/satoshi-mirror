@@ -4603,6 +4603,26 @@
   90-day oracle-staleness fallback and reversible 7-of-11
   asset halt recorded as dissents, not adopted. 6 new Python
   tests (1,001 total).
+- Dust-tail reserve decided and wired (2026-12-16, tribunal
+  adopting the emergency-closure dissent, DECISIONS.md section
+  5): after 4,320 hours in class-wide settlement, aggregate
+  remaining spot debt / perp gross notional at last known
+  prices of at most US$ 1,000 closes formally retaining 100%
+  of the tail in qBTC (closure BTC price, capped by the
+  balance) claimable indefinitely -- only the excess
+  distributes, dust exits never halt, draws pay from the
+  reserve, and the unspent reserve releases when the book
+  finally empties (spot literals: US$ 10 dust, 1,075-cent
+  sub-fund, 1,000 retained / 75 swept, 1,000.5 released after
+  the dust redeem; perp: US$ 800 gross dust against
+  US$ 5,000 seed, US$ 800 retained, US$ 4,200 principal
+  returned 60/40, then US$ 800 principal + US$ 0.40 fees
+  released). Above the cap, before the wait, symbol-scoped
+  only, or no recorded declaration hour: empty book still
+  required. Honest limits: last-known-price tail measure and
+  closure BTC print can understate (bounded by the cap and
+  100% retention, not eliminated). 5 new Python tests
+  (1,006 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

@@ -613,5 +613,71 @@ class EmergencyClosure(unittest.TestCase):
         engine.conservation_check()
 
 
+class DustTailReserve(unittest.TestCase):
+    """DECISIONS.md section 5: after 4,320 settlement hours a
+    dust tail (aggregate gross notional <= US$ 1,000) closes
+    retaining 100% of the notional; exits never halt."""
+
+    def test_dust_closure_retains_reserve_then_releases(self):
+        engine = PerpEngine()
+        engine.seed_insurance("A", Fraction(300_000, BTC),
+                              seeder="seeder-1", hour=0)
+        engine.seed_insurance("A", Fraction(200_000, BTC),
+                              seeder="seeder-2", hour=0)
+        # US$ 400 a side: gross dust notional US$ 800. Opening
+        # fees (20 + 20 cents) sweep as overflow, sub-fund
+        # stands at the 500,000-cent seed.
+        long_pid, short_pid = pair(engine, notional=40_000)
+        self.assertEqual(engine.insurance["A"] * BTC, 500_000)
+        engine.declare_emergency_closure(
+            "A", "oracle_dead", 9, EVIDENCE, hour=10)
+        with self.assertRaises(PerpError):
+            engine.close_class("A", 10 + 4_319, btc_usd_cents=BTC)
+        with self.assertRaises(PerpError):
+            engine.close_class("A", 10 + 4_320)  # no BTC price
+        result = engine.close_class("A", 10 + 4_320,
+                                    btc_usd_cents=BTC)
+        self.assertTrue(result["dust_tail"])
+        self.assertEqual(result["dust_notional_cents"], 80_000)
+        # 100% of the US$ 800 gross notional stays; principal
+        # above it (420,000) returns 60/40 by recorded seed.
+        self.assertEqual(result["dust_reserve_qbtc"] * BTC, 80_000)
+        self.assertEqual(result["fee_swept_qbtc"], 0)
+        self.assertEqual(result["payouts"]["seeder-1"] * BTC,
+                         252_000)
+        self.assertEqual(result["payouts"]["seeder-2"] * BTC,
+                         168_000)
+        self.assertEqual(engine.insurance["A"] * BTC, 80_000)
+        # Dust exits never halt; closing fees (20 + 20) join the
+        # reserve instead of sweeping.
+        engine.close(long_pid, BTC, SPY, hour=5_000)
+        engine.close(short_pid, BTC, SPY, hour=5_000)
+        self.assertEqual(engine.insurance["A"] * BTC, 80_040)
+        # Book empty: unspent reserve releases -- fee layer 40
+        # to the treasury, principal 80,000 pro-rata 60/40.
+        release = engine.close_class("A", 5_001)
+        self.assertTrue(release["already_closed"])
+        self.assertEqual(release["fee_swept_qbtc"] * BTC, 40)
+        self.assertEqual(release["payouts"]["seeder-1"] * BTC,
+                         48_000)
+        self.assertEqual(release["payouts"]["seeder-2"] * BTC,
+                         32_000)
+        self.assertEqual(engine.insurance["A"], 0)
+        self.assertEqual(engine.treasury * BTC, 80)
+        again = engine.close_class("A", 5_002)
+        self.assertEqual(again["fee_swept_qbtc"], 0)
+        self.assertEqual(again["payouts"], {})
+        engine.conservation_check()
+
+    def test_above_cap_tail_never_dust_closes(self):
+        engine = PerpEngine()
+        pair(engine)  # US$ 10,000 a side, gross US$ 20,000
+        engine.declare_emergency_closure(
+            "A", "asset_delisted", 11, EVIDENCE, hour=0)
+        with self.assertRaises(PerpError):
+            engine.close_class("A", 4_320, btc_usd_cents=BTC)
+        engine.conservation_check()
+
+
 if __name__ == "__main__":
     unittest.main()

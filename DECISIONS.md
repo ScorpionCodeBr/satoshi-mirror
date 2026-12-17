@@ -371,19 +371,54 @@ hardware, a supplier, a regulator, or any external actor.
   Dissents recorded: a reversible 7-of-11 asset-scoped halt
   as stage one (the global pause already halts minting at 7
   while a closure vote assembles); forced settlement for
-  delisting at an official final price only; a dust-tail
-  reserve (after 4,320h in settlement, aggregate remaining
-  debt/notional at most US$ 1,000, close retaining 100% of
-  the dust debt claimable indefinitely). Honest limits: the
-  declaration is irreversible and its announcement can be
+  delisting at an official final price only. Honest limits:
+  the declaration is irreversible and its announcement can be
   self-fulfilling; triggers are attestations the evidence
-  hash makes auditable, not true; a dust or lost-key position
-  that never exits still strands the sub-fund (dust-tail
-  reserve is the next named slice); 9-of-11 assumes operator
+  hash makes auditable, not true; 9-of-11 assumes operator
   independence. Coded in `prototype/decisions.py`
   (`closure_decision`) and both engines
   (`declare_emergency_closure` in `prototype/mirror_chain.py`
   and `prototype/perps.py`).
+- **Dust-tail reserve (tribunal 2026-12-16, adopting the
+  emergency-closure round's recorded dissent as the next named
+  slice): after 4,320 hours in class-wide settlement, an
+  aggregate remaining tail of at most US$ 1,000 -- spot debt
+  at last known prices, perp gross notional likewise -- no
+  longer strands the whole sub-fund behind a dust or lost-key
+  position.** Formal closure then retains 100% of that tail
+  in qBTC (converted at the closure BTC price, capped by what
+  the sub-fund holds) as a reserve claimable indefinitely:
+  only the excess distributes (spot fee layer to the treasury;
+  perp fee layer above the reserve to the treasury, principal
+  above the reserve pro-rata to seeders -- neither operators
+  nor seeders are paid ahead of the dust claim), dust redeem /
+  perp close / liquidation never halt and draws still pay from
+  the reserve, and once the book finally empties a further
+  `close_class` releases the unspent reserve the same way
+  (dust exit fees booked meanwhile join it). Numbers: spot
+  US$ 10 dust debt against a 1,075-cent sub-fund retains
+  1,000 cents and sweeps 75; perp US$ 800 gross dust notional
+  against US$ 5,000 seeded retains US$ 800 and returns
+  US$ 4,200 principal 60/40, releasing the US$ 800 (plus
+  US$ 0.40 of dust closing fees) when the tail exits. Above
+  the cap, before the wait, symbol-scoped only, or with no
+  recorded declaration hour, closure still requires an empty
+  book -- a declaration without an hour proves no wait until
+  re-declared with one (first recorded hour wins, so the wait
+  cannot be backdated). Rejected: retaining only the 5%
+  target share of the tail (a gap draw on a lost-key position
+  can reach the whole debt; 100% costs at most US$ 1,000 of
+  delayed distribution); sweeping everything and letting dust
+  claim against the treasury (recreates the confiscation the
+  wind-down rules rejected). Honest limits: the tail measure
+  uses last known prices, so a dead oracle's print can
+  understate it, and the reserve conversion uses the closure
+  BTC print -- the US$ 1,000 cap and 100% retention bound
+  both, neither is eliminated; a tail that never exits keeps
+  at most its reserve locked, which is the point. Coded in
+  both engines (`close_class(..., btc_usd_cents=...)` in
+  `prototype/mirror_chain.py` and `prototype/perps.py`,
+  parameters in `prototype/decisions.py`).
 
 ## 6. qBTC emergency pause
 

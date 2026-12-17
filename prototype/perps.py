@@ -100,11 +100,22 @@ Mechanics modelled:
   Nothing is force-settled at a print. Once a class-wide
   settlement book is empty, ``close_class`` runs immediately
   (fee sweep + pro-rata principal return as above) instead
-  of waiting out 4,320 dormant hours. Honest limits: the
-  declaration is irreversible, triggers are attestations the
-  evidence hash makes auditable but not true, and a dust or
-  lost-key position that never closes still strands the
-  sub-fund -- no dust-tail reserve is modelled yet.
+  of waiting out 4,320 dormant hours. Dust-tail reserve
+  (DECISIONS.md section 5) mirrors the spot book: after 4,320
+  hours in class-wide settlement, aggregate remaining gross
+  notional at last known prices of at most US$ 1,000 closes
+  retaining 100% of that notional in qBTC (at the closure BTC
+  price, capped by the balance) claimable indefinitely -- fee
+  layer and principal above the reserve distribute as above,
+  dust close/liquidation never halt, and once the book finally
+  empties a further ``close_class`` releases the unspent
+  reserve the same way. Honest limits: the declaration is
+  irreversible, triggers are attestations the evidence hash
+  makes auditable but not true, the dust measure uses last
+  known prices (bounded by the US$ 1,000 cap and 100%
+  reserve, not eliminated), and a declaration recorded
+  without an hour cannot prove the wait until re-declared
+  with one.
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
@@ -189,6 +200,11 @@ class PerpEngine:
         # open): class-wide scopes and (class, symbol) scopes.
         self._settlement_classes = set()
         self._settlement_symbols = set()
+        # Logical hour each class-wide settlement was declared
+        # (first recorded hour wins) and the dust-tail reserve
+        # retained at a dust closure, qBTC.
+        self._settlement_since = {}
+        self._dust_reserve = {c: Fraction(0) for c in D.CLASSES}
         self.events = []
         self._last_funding_hour = {}   # symbol -> logical hour
         self._last_asset_cents = {}    # symbol -> last known price
@@ -330,6 +346,9 @@ class PerpEngine:
             result["already_declared"] = \
                 asset_class in self._settlement_classes
             self._settlement_classes.add(asset_class)
+            if hour is not None and \
+                    asset_class not in self._settlement_since:
+                self._settlement_since[asset_class] = hour
         else:
             result["already_declared"] = \
                 (asset_class, symbol) in self._settlement_symbols
@@ -364,61 +383,26 @@ class PerpEngine:
                                 self.insurance[asset_class]})
         return swept
 
-    def close_class(self, asset_class, hour):
-        """Formally close a dormant class and return its principal.
+    def _distribute_closure(self, asset_class, retained_qbtc):
+        """Sweep fee layer + return principal above a retention.
 
-        The only act that moves seeded principal (tribunal
-        2026-12-16, DECISIONS.md section 5). Requires the same
-        provable 4,320-hour dormancy as ``wind_down``, so live
-        cover can never be stripped and no position can be
-        stranded without its sub-fund -- or, after a class-wide
-        emergency declaration, an empty book closes immediately:
-        the 9-of-11 declaration substitutes for the dormancy
-        wait, never for emptiness. The unconsumed fee layer
-        sweeps to the treasury exactly as in wind-down; the
-        remaining principal is shared pro-rata by recorded seed
-        (``seed_ledger``), so principal already consumed by
-        insurance draws is a loss the class's seeders share in
-        proportion to what each posted -- nobody receives more
-        than the class still holds, and no other class or book
-        is touched. The share attributable to legacy unrecorded
-        seed (``seeder=None``) stays locked in the sub-fund:
-        there is no owner to return it to, and sweeping it to
-        the treasury would pay operators for the book's death.
-        Closure is terminal and idempotent: a closed class
-        refuses new opens and new seed, and a second call pays
-        nothing again. Returns a dict with per-seeder ``payouts``
-        (qBTC), ``fee_swept_qbtc`` and ``locked_qbtc``.
+        ``retained_qbtc`` (the dust-tail reserve, zero for an
+        ordinary closure) stays in the sub-fund: the fee layer
+        sweeps only above it and principal returns pro-rata by
+        recorded seed only above what remains retained, so
+        neither operators nor seeders are paid ahead of a dust
+        claim. Legacy unrecorded seed's share stays locked as
+        before. Returns (fee_swept_qbtc, payouts).
         """
-        D._check_class(asset_class)
-        if asset_class in self._closed_classes:
-            return {"kind": "class_closure", "class": asset_class,
-                    "hour": hour, "already_closed": True,
-                    "emergency": asset_class
-                    in self._settlement_classes,
-                    "payouts": {}, "fee_swept_qbtc": Fraction(0),
-                    "locked_qbtc": self.insurance[asset_class]}
-        emergency = asset_class in self._settlement_classes
-        if emergency:
-            if isinstance(hour, bool) or not isinstance(hour, int) \
-                    or hour < 0:
-                raise PerpError(
-                    "hour must be a non-negative integer")
-            if any(not p.closed and p.asset_class == asset_class
-                   for p in self.positions.values()):
-                raise PerpError(
-                    f"class {asset_class} in emergency settlement "
-                    "still has open positions")
-            empty_since = self._empty_since[asset_class]
-        else:
-            empty_since = self._require_dormant(asset_class, hour)
-        fee_swept = self._fee_balance[asset_class]
+        distributable = self.insurance[asset_class] - retained_qbtc
+        fee_swept = min(self._fee_balance[asset_class],
+                        max(distributable, Fraction(0)))
         if fee_swept > 0:
             self.insurance[asset_class] -= fee_swept
             self.treasury += fee_swept
             self._overflow_swept[asset_class] += fee_swept
-            self._fee_balance[asset_class] = Fraction(0)
-        principal = self.insurance[asset_class]
+            self._fee_balance[asset_class] -= fee_swept
+        principal = self.insurance[asset_class] - retained_qbtc
         recorded = {}
         total_seed = Fraction(0)
         for cls, seeder, qbtc, _hour in self.seed_ledger:
@@ -434,10 +418,120 @@ class PerpEngine:
         paid = sum(payouts.values(), Fraction(0))
         self.insurance[asset_class] -= paid
         self._out += paid
+        return fee_swept, payouts
+
+    def close_class(self, asset_class, hour, btc_usd_cents=None):
+        """Formally close a dormant class and return its principal.
+
+        The only act that moves seeded principal (tribunal
+        2026-12-16, DECISIONS.md section 5). Requires the same
+        provable 4,320-hour dormancy as ``wind_down``, so live
+        cover can never be stripped and no position can be
+        stranded without its sub-fund -- or, after a class-wide
+        emergency declaration, an empty book closes immediately:
+        the 9-of-11 declaration substitutes for the dormancy
+        wait, never for emptiness. Dust-tail exception
+        (DECISIONS.md section 5): after 4,320 hours in class-wide
+        settlement, aggregate remaining gross notional at last
+        known prices of at most US$ 1,000 closes retaining 100%
+        of that notional in qBTC (converted at
+        ``btc_usd_cents``, capped by the balance) as a reserve
+        claimable indefinitely; fee layer and principal above
+        the reserve distribute as below, dust close and
+        liquidation never halt, and once the book finally
+        empties a further call releases the unspent reserve the
+        same way. The unconsumed fee layer otherwise sweeps to
+        the treasury exactly as in wind-down; the remaining
+        principal is shared pro-rata by recorded seed
+        (``seed_ledger``), so principal already consumed by
+        insurance draws is a loss the class's seeders share in
+        proportion to what each posted -- nobody receives more
+        than the class still holds, and no other class or book
+        is touched. The share attributable to legacy unrecorded
+        seed (``seeder=None``) stays locked in the sub-fund:
+        there is no owner to return it to, and sweeping it to
+        the treasury would pay operators for the book's death.
+        Closure is terminal and idempotent: a closed class
+        refuses new opens and new seed, and a second call pays
+        nothing again while dust remains open. Returns a dict
+        with per-seeder ``payouts`` (qBTC), ``fee_swept_qbtc``
+        and ``locked_qbtc``.
+        """
+        D._check_class(asset_class)
+        if asset_class in self._closed_classes:
+            if isinstance(hour, bool) or not isinstance(hour, int) \
+                    or hour < 0:
+                raise PerpError(
+                    "hour must be a non-negative integer")
+            live = any(not p.closed and p.asset_class == asset_class
+                       for p in self.positions.values())
+            fee_swept, payouts = Fraction(0), {}
+            if not live and self._dust_reserve[asset_class] > 0:
+                fee_swept, payouts = self._distribute_closure(
+                    asset_class, Fraction(0))
+                self._dust_reserve[asset_class] = Fraction(0)
+            result = {"kind": "class_closure", "class": asset_class,
+                      "hour": hour, "already_closed": True,
+                      "emergency": asset_class
+                      in self._settlement_classes,
+                      "dust_tail": False,
+                      "payouts": payouts,
+                      "fee_swept_qbtc": fee_swept,
+                      "locked_qbtc": self.insurance[asset_class]}
+            if fee_swept or payouts:
+                self.events.append(result)
+            return result
+        emergency = asset_class in self._settlement_classes
+        dust_cents = None
+        reserve = Fraction(0)
+        if emergency:
+            if isinstance(hour, bool) or not isinstance(hour, int) \
+                    or hour < 0:
+                raise PerpError(
+                    "hour must be a non-negative integer")
+            live = [p for p in self.positions.values()
+                    if not p.closed and p.asset_class == asset_class]
+            empty_since = self._empty_since[asset_class]
+            if live:
+                since = self._settlement_since.get(asset_class)
+                dust_cents = sum(
+                    (p.units * self._last_asset_cents[p.symbol]
+                     for p in live), Fraction(0))
+                if btc_usd_cents is None or since is None \
+                        or hour - since \
+                        < D.DUST_TAIL_SETTLEMENT_HOURS \
+                        or dust_cents > D.DUST_TAIL_MAX_CENTS:
+                    raise PerpError(
+                        f"class {asset_class} in emergency "
+                        "settlement still has open positions "
+                        f"(dust-tail closure needs "
+                        f"{D.DUST_TAIL_SETTLEMENT_HOURS} settlement "
+                        f"hours, aggregate notional at most "
+                        f"US$ {D.DUST_TAIL_MAX_CENTS // 100} and a "
+                        "BTC price)")
+                if isinstance(btc_usd_cents, bool) \
+                        or not isinstance(btc_usd_cents, int) \
+                        or btc_usd_cents <= 0:
+                    raise PerpError(
+                        "btc price must be positive cents")
+                reserve = min(
+                    self.insurance[asset_class],
+                    dust_cents * D.DUST_TAIL_RESERVE_BPS / D.BPS
+                    / btc_usd_cents)
+            else:
+                dust_cents = None
+        else:
+            empty_since = self._require_dormant(asset_class, hour)
+        fee_swept, payouts = self._distribute_closure(
+            asset_class, reserve)
+        self._dust_reserve[asset_class] = reserve
         self._closed_classes.add(asset_class)
         result = {"kind": "class_closure", "class": asset_class,
                   "hour": hour, "empty_since": empty_since,
                   "already_closed": False, "emergency": emergency,
+                  "dust_tail": dust_cents is not None,
+                  "dust_notional_cents": dust_cents,
+                  "dust_reserve_qbtc": reserve,
                   "payouts": payouts,
                   "fee_swept_qbtc": fee_swept,
                   "locked_qbtc": self.insurance[asset_class]}

@@ -83,12 +83,22 @@ the events themselves, under the decided parameters
   overflow sweep during runoff, so shrinking supply cannot
   sweep cover to the treasury ahead of the holders who remain,
   and once the book is empty ``close_class`` runs immediately
-  instead of waiting out 4,320 dormant hours. Honest limits:
-  the declaration is irreversible (no resume path, unlike the
+  instead of waiting out 4,320 dormant hours. Dust-tail reserve
+  (DECISIONS.md section 5): after 4,320 hours in class-wide
+  settlement, aggregate remaining debt at last known prices of
+  at most US$ 1,000 no longer strands the sub-fund -- closure
+  retains 100% of that dust debt in qBTC (at the closure BTC
+  price, capped by the balance) claimable indefinitely, sweeps
+  only the excess, and dust redeem/liquidation never halt; when
+  the book finally empties, a further ``close_class`` releases
+  the unspent reserve to the treasury. Honest limits: the
+  declaration is irreversible (no resume path, unlike the
   pause), triggers are attestations the evidence hash makes
-  auditable but not true, and a dust or lost-key position that
-  never redeems still strands the sub-fund -- no dust-tail
-  reserve is modelled yet.
+  auditable but not true, the dust measure uses last known
+  prices (a dead oracle's print can understate the tail -- the
+  US$ 1,000 cap and 100% reserve bound, not eliminate, that),
+  and a declaration recorded without an hour cannot prove the
+  4,320-hour wait until re-declared with one.
 - Emergency pause (``decisions.pause_decision``): a qualifying
   trigger with >= 7 of 11 attestations halts minting only
   (long and short); redeem, top-up and liquidation keep running.
@@ -171,6 +181,11 @@ class MirrorChain:
         # open): class-wide scopes and (class, symbol) scopes.
         self._settlement_classes = set()
         self._settlement_symbols = set()
+        # Logical hour each class-wide settlement was declared
+        # (first recorded hour wins) and the dust-tail reserve
+        # retained at a dust closure, qBTC.
+        self._settlement_since = {}
+        self._dust_reserve = {c: Fraction(0) for c in D.CLASSES}
         self._in = Fraction(0)  # qBTC that entered from outside
         self._out = Fraction(0)  # qBTC paid out to owners/keepers
 
@@ -327,6 +342,9 @@ class MirrorChain:
             result["already_declared"] = \
                 asset_class in self._settlement_classes
             self._settlement_classes.add(asset_class)
+            if hour is not None and \
+                    asset_class not in self._settlement_since:
+                self._settlement_since[asset_class] = hour
         else:
             result["already_declared"] = \
                 (asset_class, symbol) in self._settlement_symbols
@@ -359,7 +377,7 @@ class MirrorChain:
                                 self.insurance[asset_class]})
         return swept
 
-    def close_class(self, asset_class, hour):
+    def close_class(self, asset_class, hour, btc_usd_cents=None):
         """Formally close a dormant spot class, terminally.
 
         Same provable 4,320-hour dormancy as ``wind_down``, so
@@ -367,42 +385,102 @@ class MirrorChain:
         stranded without its sub-fund -- or, after a class-wide
         emergency declaration, an empty book closes immediately:
         the 9-of-11 declaration substitutes for the dormancy
-        wait, never for emptiness. The remaining fee layer
-        sweeps to the treasury exactly as in wind-down (there is
-        no seeded principal to return in this engine); the class
-        then refuses new mints permanently, and a second closure
-        pays nothing again. Returns a result dict.
+        wait, never for emptiness. Dust-tail exception
+        (DECISIONS.md section 5): after 4,320 hours in class-wide
+        settlement, aggregate remaining debt at last known
+        prices of at most US$ 1,000 closes with 100% of that
+        debt retained in qBTC (converted at ``btc_usd_cents``,
+        capped by the balance) as a reserve claimable
+        indefinitely -- only the excess sweeps, dust redeem and
+        liquidation never halt, and once the book finally
+        empties a further call releases the unspent reserve.
+        The remaining fee layer otherwise sweeps to the treasury
+        exactly as in wind-down (there is no seeded principal to
+        return in this engine); the class then refuses new
+        mints permanently, and a second closure pays nothing
+        again while dust remains open. Returns a result dict.
         """
         D._check_class(asset_class)
         if asset_class in self._closed_classes:
-            return {"kind": "class_closure", "class": asset_class,
-                    "hour": hour, "already_closed": True,
-                    "emergency": asset_class
-                    in self._settlement_classes,
-                    "fee_swept_qbtc": Fraction(0),
-                    "locked_qbtc": self.insurance[asset_class]}
+            self._check_hour(hour)
+            if hour is None:
+                raise MirrorChainError(
+                    "hour must be a non-negative integer")
+            live = any(not pos.closed
+                       and pos.asset_class == asset_class
+                       for pos in self.positions.values())
+            released = Fraction(0)
+            if not live and self._dust_reserve[asset_class] > 0:
+                # Book finally empty: release whatever reserve
+                # (plus dust exit fees booked since) remains.
+                released = self.insurance[asset_class]
+                self.insurance[asset_class] = Fraction(0)
+                self.treasury += released
+                self._dust_reserve[asset_class] = Fraction(0)
+            result = {"kind": "class_closure", "class": asset_class,
+                      "hour": hour, "already_closed": True,
+                      "emergency": asset_class
+                      in self._settlement_classes,
+                      "dust_tail": False,
+                      "dust_reserve_released_qbtc": released,
+                      "fee_swept_qbtc": released,
+                      "locked_qbtc": self.insurance[asset_class]}
+            if released:
+                self.events.append(result)
+            return result
         emergency = asset_class in self._settlement_classes
+        dust_cents = None
+        reserve = Fraction(0)
         if emergency:
             self._check_hour(hour)
             if hour is None:
                 raise MirrorChainError(
                     "hour must be a non-negative integer")
-            if any(not pos.closed and pos.asset_class == asset_class
-                   for pos in self.positions.values()):
-                raise MirrorChainError(
-                    f"class {asset_class} in emergency settlement "
-                    "still has open positions")
+            live = [pos for pos in self.positions.values()
+                    if not pos.closed
+                    and pos.asset_class == asset_class]
             empty_since = self._empty_since[asset_class]
+            if live:
+                since = self._settlement_since.get(asset_class)
+                dust_cents = self.class_supply_cents(
+                    asset_class, self._last_asset_cents)
+                if btc_usd_cents is None or since is None \
+                        or hour - since \
+                        < D.DUST_TAIL_SETTLEMENT_HOURS \
+                        or dust_cents > D.DUST_TAIL_MAX_CENTS:
+                    raise MirrorChainError(
+                        f"class {asset_class} in emergency "
+                        "settlement still has open positions "
+                        f"(dust-tail closure needs "
+                        f"{D.DUST_TAIL_SETTLEMENT_HOURS} settlement "
+                        f"hours, aggregate debt at most "
+                        f"US$ {D.DUST_TAIL_MAX_CENTS // 100} and a "
+                        "BTC price)")
+                if isinstance(btc_usd_cents, bool) \
+                        or not isinstance(btc_usd_cents, int) \
+                        or btc_usd_cents <= 0:
+                    raise MirrorChainError(
+                        "btc price must be positive cents")
+                reserve = min(
+                    self.insurance[asset_class],
+                    dust_cents * D.DUST_TAIL_RESERVE_BPS / D.BPS
+                    / btc_usd_cents)
+            else:
+                dust_cents = None
         else:
             empty_since = self._require_dormant(asset_class, hour)
-        fee_swept = self.insurance[asset_class]
+        fee_swept = self.insurance[asset_class] - reserve
         if fee_swept > 0:
-            self.insurance[asset_class] = Fraction(0)
+            self.insurance[asset_class] = reserve
             self.treasury += fee_swept
+        self._dust_reserve[asset_class] = reserve
         self._closed_classes.add(asset_class)
         result = {"kind": "class_closure", "class": asset_class,
                   "hour": hour, "empty_since": empty_since,
                   "already_closed": False, "emergency": emergency,
+                  "dust_tail": dust_cents is not None,
+                  "dust_debt_cents": dust_cents,
+                  "dust_reserve_qbtc": reserve,
                   "fee_swept_qbtc": fee_swept,
                   "locked_qbtc": self.insurance[asset_class]}
         self.events.append(result)

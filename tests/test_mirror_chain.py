@@ -283,6 +283,98 @@ class ClassTiers(unittest.TestCase):
         chain.conservation_check()
 
 
+class DustTailReserve(unittest.TestCase):
+    """DECISIONS.md section 5: after 4,320 settlement hours a
+    dust tail (aggregate debt <= US$ 1,000) closes retaining
+    100% of the dust debt; exits never halt."""
+
+    def setUp(self):
+        self.chain = MirrorChain()
+
+    def test_dust_closure_sweeps_only_excess_and_releases(self):
+        # US$ 10 dust long; five US$ 10,000 mAAPL cycles plus one
+        # live mint leave the sub-fund at 575 cents (overflow
+        # sweeps during churn took the rest to the treasury:
+        # 10,426 cents). Declaration freezes the sweep, so the
+        # big redeem's 500-cent insurance half stays: 1,075.
+        dust = self.chain.mint("dust", "mSPY", "A", 1_000, BTC, SPY)
+        for _ in range(5):
+            pid = self.chain.mint("alice", "mAAPL", "A", VALUE,
+                                  BTC, SPY)
+            self.chain.redeem(pid, VALUE, BTC, SPY)
+        big = self.chain.mint("alice", "mAAPL", "A", VALUE, BTC, SPY)
+        self.assertEqual(self.chain.insurance["A"] * BTC, 575)
+        self.chain.declare_emergency_closure(
+            "A", "oracle_dead", 9, EVIDENCE, hour=100)
+        self.chain.redeem(big, VALUE, BTC, SPY, hour=150)
+        self.assertEqual(self.chain.insurance["A"] * BTC, 1_075)
+        # Too early, and no BTC price: both refused, nothing moves.
+        with self.assertRaises(MirrorChainError):
+            self.chain.close_class("A", 100 + 4_319,
+                                   btc_usd_cents=BTC)
+        with self.assertRaises(MirrorChainError):
+            self.chain.close_class("A", 100 + 4_320)
+        result = self.chain.close_class("A", 100 + 4_320,
+                                        btc_usd_cents=BTC)
+        self.assertTrue(result["dust_tail"])
+        self.assertEqual(result["dust_debt_cents"], 1_000)
+        # Reserve is 100% of the US$ 10 dust debt; only the
+        # 75-cent excess sweeps.
+        self.assertEqual(result["dust_reserve_qbtc"] * BTC, 1_000)
+        self.assertEqual(result["fee_swept_qbtc"] * BTC, 75)
+        self.assertEqual(self.chain.insurance["A"] * BTC, 1_000)
+        # Dust exit never halts, even after formal closure:
+        # collateral 1,800 cents less the 1-cent redeem fee.
+        paid = self.chain.redeem(dust, 1_000, BTC, SPY, hour=5_000)
+        self.assertEqual(paid * BTC, 1_799)
+        # Book empty: the unspent reserve (plus the dust redeem
+        # fee's insurance half, 0.5 cents) releases.
+        release = self.chain.close_class("A", 5_001)
+        self.assertTrue(release["already_closed"])
+        self.assertEqual(release["fee_swept_qbtc"] * BTC,
+                         Fraction(2_001, 2))
+        self.assertEqual(self.chain.insurance["A"], 0)
+        self.assertEqual(self.chain.treasury * BTC, 12_002)
+        # And then closure is idempotent again.
+        again = self.chain.close_class("A", 5_002)
+        self.assertEqual(again["fee_swept_qbtc"], 0)
+        self.chain.conservation_check()
+
+    def test_reserve_capped_by_balance_and_guards(self):
+        # Above-cap tail: a live US$ 10,000 position never
+        # dust-closes, however long settlement runs.
+        self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.declare_emergency_closure(
+            "A", "listing_fraud", 9, EVIDENCE, hour=0)
+        with self.assertRaises(MirrorChainError):
+            self.chain.close_class("A", 4_320, btc_usd_cents=BTC)
+        self.chain.conservation_check()
+
+    def test_unrecorded_declaration_hour_proves_nothing(self):
+        chain = MirrorChain()
+        chain.mint("dust", "mSPY", "A", 1_000, BTC, SPY)
+        chain.declare_emergency_closure(
+            "A", "oracle_dead", 9, EVIDENCE)  # no hour recorded
+        with self.assertRaises(MirrorChainError):
+            chain.close_class("A", 99_999, btc_usd_cents=BTC)
+        # Re-declaring with an hour starts the provable wait.
+        chain.declare_emergency_closure(
+            "A", "oracle_dead", 9, EVIDENCE, hour=1_000)
+        with self.assertRaises(MirrorChainError):
+            chain.close_class("A", 1_000 + 4_319,
+                              btc_usd_cents=BTC)
+        result = chain.close_class("A", 1_000 + 4_320,
+                                   btc_usd_cents=BTC)
+        self.assertTrue(result["dust_tail"])
+        # Sub-fund held only the dust mint's fee half (0.5
+        # cents), so the US$ 10 reserve is capped by it and
+        # nothing sweeps ahead of the dust claim.
+        self.assertEqual(result["dust_reserve_qbtc"] * BTC,
+                         Fraction(1, 2))
+        self.assertEqual(result["fee_swept_qbtc"], 0)
+        chain.conservation_check()
+
+
 if __name__ == "__main__":
     unittest.main()
 

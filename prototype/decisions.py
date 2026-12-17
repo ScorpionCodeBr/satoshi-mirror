@@ -81,6 +81,22 @@ EMERGENCY_CLOSURE_HALTS = ("masset_mint", "perp_open",
 EMERGENCY_CLOSURE_NEVER_HALTS = ("redeem", "burn", "perp_close",
                                  "top_up", "liquidation",
                                  "forced_exit")
+# Dust-tail reserve (tribunal 2026-12-16, DECISIONS.md section 5;
+# the recorded dissent of the emergency-closure round, adopted as
+# the next named slice): after 4,320 hours in class-wide
+# settlement, a remaining aggregate spot debt / perp gross
+# notional of at most US$ 1,000 no longer strands the whole
+# sub-fund -- the class formally closes retaining 100% of that
+# dust amount (in qBTC at the closure BTC price, capped by what
+# the sub-fund holds) as a reserve claimable indefinitely: dust
+# exits never halt, draws still pay from the reserve, and only
+# when the book is finally empty does the unspent reserve
+# release (spot: to the treasury; perp: fee layer to the
+# treasury, principal pro-rata to seeders). Above the cap, or
+# before the wait, closure still requires an empty book.
+DUST_TAIL_SETTLEMENT_HOURS = 180 * 24   # 4,320 logical hours
+DUST_TAIL_MAX_CENTS = 1_000_00          # US$ 1,000 aggregate
+DUST_TAIL_RESERVE_BPS = 10_000          # retain 100% of the dust
 
 # 6. qBTC emergency pause.
 PAUSE_TRIGGERS = ("ec_break_demonstrated", "unexplained_vault_spend",
