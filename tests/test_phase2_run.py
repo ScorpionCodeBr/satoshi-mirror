@@ -181,6 +181,44 @@ class TestEmulatedDriver(unittest.TestCase):
             self.assertLessEqual(
                 record["longest_depeg_stretch_buckets"], 1)
 
+    def test_systemic_btc_halt_scenario_costs_one_bucket(self):
+        # Scheduled uncorroborated +12% BTC bad print at
+        # hour 42 latches the venue-wide halt: that bucket's
+        # flow is skipped in all seven pools (counted), the
+        # next hour's corroborated true print plus two clean
+        # BTC rounds lift it, and flow resumes. A run ending
+        # inside the halted bucket reports it honestly.
+        summary = run_emulated_phase2(hours=48)
+        self.assertEqual(summary["systemic_halt_events"],
+                         [(42, 1_200)])
+        self.assertEqual(summary["systemic_halts"], 1)
+        self.assertEqual(summary["systemic_halt_lifts"], 1)
+        self.assertEqual(
+            summary["swaps_skipped_systemic_halt"],
+            len(ALL_SYMBOLS))
+        self.assertFalse(summary["systemic_halted_at_end"])
+        self.assertIsNone(summary["final_btc_breaker_halt"])
+        ended_halted = run_emulated_phase2(hours=43)
+        self.assertTrue(ended_halted["systemic_halted_at_end"])
+        self.assertEqual(
+            ended_halted["final_btc_breaker_halt"]["trigger"],
+            "btc_price_move")
+        self.assertEqual(ended_halted["systemic_halt_lifts"], 0)
+        # Full run: three scheduled bad prints, each costing
+        # exactly one bucket of venue-wide flow, verdict
+        # still earned -- and no unscheduled systemic trip
+        # (the corroborated -20%/-25% crashes and the +15%
+        # recovery beside the hour-1800 symbol halt must not
+        # latch it on a stale BTC reference).
+        full = run_emulated_phase2()
+        self.assertEqual(full["systemic_halt_events"],
+                         [(42, 1_200), (1200, 1_200),
+                          (1950, -1_200)])
+        self.assertEqual(full["systemic_halt_lifts"], 3)
+        self.assertEqual(full["swaps_skipped_systemic_halt"],
+                         3 * len(ALL_SYMBOLS))
+        self.assertEqual(full["verdict"]["status"], "pass")
+
     def test_deterministic_same_seed_same_summary(self):
         first = run_emulated_phase2(hours=96)
         second = run_emulated_phase2(hours=96)

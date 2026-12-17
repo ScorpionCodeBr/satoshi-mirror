@@ -23,9 +23,16 @@ class TestExtendedVerdict(unittest.TestCase):
         spot = result["spot"]
         self.assertEqual(spot["status"], "pass")
         self.assertEqual(spot["observed_hours"], 2160)
-        self.assertEqual(spot["swaps_executed"], 15_117)
+        # 15,117 before the systemic-halt scenario: three
+        # scheduled BTC bad prints each skip one bucket of
+        # flow in all seven pools (21 swaps), counted below.
+        self.assertEqual(spot["swaps_executed"], 15_096)
         self.assertEqual(spot["swaps_refused"], 3)
         self.assertEqual(spot["halts"], 3)
+        self.assertEqual(spot["systemic_halts"], 3)
+        self.assertEqual(spot["systemic_halt_lifts"], 3)
+        self.assertEqual(
+            spot["swaps_skipped_systemic_halt"], 21)
         self.assertEqual(spot["liquidations"], 8)
         self.assertEqual(spot["insurance_draw_count"], 0)
         self.assertGreater(spot["max_deviation_bps"], 10)

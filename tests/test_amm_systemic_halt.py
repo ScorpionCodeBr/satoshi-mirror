@@ -122,6 +122,49 @@ class PoolBtcLeg(unittest.TestCase):
         pool.report_oracle_round(99, True)
         self.assertFalse(pool.halted)
 
+    def test_symbol_trip_still_advances_clean_btc_reference(self):
+        # Regression (Phase 2 driver, 2026-12-17): an asset
+        # update refused during a corroborated +20% BTC move
+        # kept the pre-move BTC reference, so the next true
+        # print near the corroborated level tripped the
+        # systemic halt on a stale reference. A BTC leg that
+        # did not itself trip advances the reference; a BTC
+        # leg that tripped never does.
+        for pool in (make_pool(),
+                     RangePool("mSPY", Fraction(2),
+                               fee_tier_bps=5)):
+            if isinstance(pool, RangePool):
+                pool.add_position("lp", Fraction(1), Fraction(4),
+                                  1_000_000)
+            pool.update_oracle(Fraction(2), btc_usd_cents=BTC)
+            price_before = pool.oracle_price
+            self.assertFalse(pool.update_oracle(
+                Fraction(12, 5), minute=1_000,
+                btc_usd_cents=BTC_UP_20, btc_corroborated=True))
+            self.assertIsNotNone(pool.breaker_halt())
+            self.assertIsNone(pool.btc_breaker_halt())
+            self.assertEqual(pool.oracle_price, price_before)
+            pool.report_oracle_round(99, True)
+            pool.report_oracle_round(99, True)
+            self.assertFalse(pool.halted)
+            # Same BTC level, now uncorroborated: judged
+            # against the advanced reference, it passes.
+            self.assertTrue(pool.update_oracle(
+                Fraction(2), minute=1_060,
+                btc_usd_cents=BTC_UP_20))
+            self.assertFalse(pool.halted)
+        pool = make_pool()
+        pool.update_oracle(Fraction(2), btc_usd_cents=BTC)
+        self.assertFalse(pool.update_oracle(
+            Fraction(2), minute=1_000, btc_usd_cents=BTC_UP_20))
+        pool.report_btc_oracle_round(99, True)
+        pool.report_btc_oracle_round(99, True)
+        # The tripping print was not accepted as reference:
+        # reporting it again trips again.
+        self.assertFalse(pool.update_oracle(
+            Fraction(2), minute=1_060, btc_usd_cents=BTC_UP_20))
+        self.assertIsNotNone(pool.btc_breaker_halt())
+
     def test_vote_lift_after_strictly_more_than_an_hour(self):
         pool = make_pool()
         pool.update_oracle(Fraction(2), btc_usd_cents=BTC)

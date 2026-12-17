@@ -417,6 +417,13 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             "swaps_executed": spot["swaps_executed"],
             "swaps_refused": spot["swaps_refused"],
             "halts": spot["halts"],
+            "systemic_halts": spot["systemic_halts"],
+            "systemic_halt_events":
+                spot["systemic_halt_events"],
+            "systemic_halt_lifts":
+                spot["systemic_halt_lifts"],
+            "swaps_skipped_systemic_halt":
+                spot["swaps_skipped_systemic_halt"],
             "liquidations": spot["liquidations"],
             "insurance_draw_count":
                 spot_verdict["insurance_draw_count"],

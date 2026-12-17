@@ -351,12 +351,21 @@ class BreakerHaltMixin:
                 "(ORACLE_SPEC.md section 7)"))
         return trips
 
-    def _latch_trips(self, trips, minute):
+    def _latch_trips(self, trips, minute, btc_usd_cents=None):
         """Latch first symbol + first BTC trigger; return False.
 
-        The refused update is not taken (neither price), as
-        in the books: an attempt tripping both scopes
-        latches both, each lifting independently.
+        The refused asset price is not taken, as in the
+        books: an attempt tripping both scopes latches both,
+        each lifting independently. The BTC reference is
+        the one exception: a BTC leg that did not itself
+        trip (clean, or corroborated through a >10% move)
+        still advances the reference, because oracle
+        ingestion does not halt with trading -- otherwise a
+        pool whose asset update was refused during a
+        corroborated BTC crash keeps a pre-crash reference,
+        and the next true print near the corroborated level
+        trips the systemic halt on a stale reference. A BTC
+        leg that tripped is never accepted.
         """
         symbol_trips = [t for t in trips if not t[0].startswith(
             "btc_")]
@@ -370,6 +379,8 @@ class BreakerHaltMixin:
                     btc_trips[0][0], minute)
             except ValueError as exc:
                 raise AmmError(str(exc)) from exc
+        else:
+            self._accept_btc_print(btc_usd_cents)
         return False
 
     def _accept_btc_print(self, btc_usd_cents):
@@ -647,7 +658,8 @@ class AmmPool(BreakerHaltMixin):
             btc_corroborated=btc_corroborated,
             btc_spread_bps=btc_spread_bps)
         if trips:
-            return self._latch_trips(trips, minute)
+            return self._latch_trips(trips, minute,
+                                     btc_usd_cents)
         self._accept_btc_print(btc_usd_cents)
         self.oracle_price = new_price
         if self.total_shares:

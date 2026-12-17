@@ -296,8 +296,20 @@ one shared state wired into pools and books halts trading,
 deposits, minting and opening together, exits never halt,
 and the tier router / emulated testnet deployment report
 each BTC round once per shared state, never once per pool.
-The Phase 2 driver does not yet feed a BTC leg or model a
-systemic-halt scenario -- the next named slice.
+The Phase 2 driver feeds the BTC leg on every pool oracle
+update (wired 2026-12-17): the print that reprices its
+modelled positions, corroborated for scheduled crashes,
+gap injections and shared-path moves, plus scheduled
+uncorroborated +/-12% BTC bad prints that latch the
+systemic halt venue-wide for one bucket (skipped flow
+counted) and lift the next hour on the corroborated true
+print plus two clean BTC rounds. A BTC leg that did not
+itself trip advances a pool's BTC reference even when the
+asset leg trips and the asset price is refused -- oracle
+ingestion does not halt with trading, and a stale
+pre-crash reference would otherwise trip the systemic
+halt on the next true print; a tripping BTC leg is never
+accepted as reference.
 
 The same halt-lifting rule binds both AMM pools
 (`prototype/amm.py`, `prototype/amm_ranges.py`, wired

@@ -35,8 +35,14 @@ it:
   scheduled stress (corroborated few-percent jumps;
   uncorroborated >10% moves that halt one pool, are
   corroborated the next hour and lift after two clean
-  oracle rounds that same hour; oversized swap attempts the
-  depeg guard refuses, counted rather than hidden),
+  oracle rounds that same hour; uncorroborated +/-12%
+  BTC/USD bad prints that latch the system-wide BTC halt
+  (ORACLE_SPEC section 7) in every pool for one bucket --
+  flow skipped while it stands is counted, never hidden --
+  and lift the next hour on the corroborated true print
+  plus two clean BTC oracle rounds; oversized swap
+  attempts the depeg guard refuses, counted rather than
+  hidden),
   alternating-direction swaps sized at 1/200 of the qBTC
   reserve in value in both directions (sizing each leg by
   its own token reserve lets the real reserves drift
@@ -83,7 +89,14 @@ wall-clock; the oracle/BTC/asset paths are seeded models, not
 market data, and prove nothing about real prices; positions
 are passive (no owner top-ups, no keeper latency or gas, so
 liquidation is same-bucket -- a real gap could draw where
-this run does not); there is no rollup, no public testnet
+this run does not); every oracle update also carries the
+hour's BTC/USD leg (the same print that reprices the
+positions: scheduled crashes, the ``btc_shock`` gap and
+shared-path moves are corroborated by construction, the
+small walk is not, and the scheduled bad prints above are
+the uncorroborated systemic-halt scenario -- rounds and
+the clock remain modelled caller inputs, as in the books);
+there is no rollup, no public testnet
 and no bug bounty (external-actor items, post-v1.0); the
 fund is per-class (owner decision 2026-12-16), so draws
 recorded per symbol book against that symbol's class
@@ -136,6 +149,13 @@ _CORROBORATED_JUMPS = {10: ("mSPY", 320), 720: ("mPETR4", -280),
                        1440: ("mQQQ", 350), 2000: ("mMXRF11", -300)}
 _HALT_EVENTS = {24: "mPETR4", 1080: "mMSFT", 1800: "mVALE3"}
 _OVERSIZED_ATTEMPTS = {36: "mSPY", 900: "mAAPL", 1620: "mQQQ"}
+# Systemic BTC halt scenario (ORACLE_SPEC section 7): an
+# uncorroborated BTC/USD bad print this many bps from the
+# hour's true print, fed on every pool's oracle update, so
+# the shared halt latches venue-wide and that bucket's flow
+# is skipped (counted); the next hour the true print is
+# corroborated and two clean BTC rounds lift it before flow.
+_BTC_HALT_EVENTS = {42: 1_200, 1200: 1_200, 1950: -1_200}
 
 # Modelled positions: one per symbol, passive owners, hourly
 # keeper liquidation. BTC/USD starts at $100,000 (cents) and
@@ -467,6 +487,10 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     swaps_executed = swaps_refused = 0
     halts = corroborated_jumps = oversized_attempts = 0
     halt_events = []
+    systemic_halts = systemic_halt_lifts = 0
+    systemic_halt_events = []
+    swaps_skipped_systemic_halt = 0
+    pending_btc_corroboration = False
     swept_per_symbol = {s: [0, 0] for s in ALL_SYMBOLS}
     insurance_sweeps = 0
     pending_corroboration = None    # (symbol, attempted price)
@@ -485,6 +509,74 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         return _quantised(_PRICES[symbol] * relative)
 
     for hour in range(hours):
+        halt_symbol = _HALT_EVENTS.get(hour)
+        jump = _CORROBORATED_JUMPS.get(hour)
+        # This hour's marks first: the BTC/USD print that
+        # reprices the modelled positions below is also the
+        # BTC leg fed to every pool oracle update this hour
+        # (ORACLE_SPEC section 7), so pools and positions
+        # judge the same print. Draw order on pos_rng is
+        # unchanged (BTC, then assets), so the seeded paths
+        # are exactly as before. Scheduled crashes, the
+        # btc_shock gap and shared-path moves are
+        # corroborated by construction; the small walk is
+        # not (and cannot trip the >10% trigger).
+        if path is not None:
+            next_btc_cents = path.btc_at(hour + 1)
+            next_asset_cents = path.assets_at(hour + 1)
+            btc_corroborated = True
+        else:
+            btc_bps = _BTC_MOVES.get(hour)
+            if btc_shock is not None and hour == shock_hour:
+                btc_bps = shock_bps
+            btc_corroborated = btc_bps is not None
+            if btc_bps is None:
+                btc_bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
+            next_btc_cents = btc_cents
+            if btc_bps:
+                next_btc_cents = max(
+                    1, btc_cents * (10_000 + btc_bps) // 10_000)
+            next_asset_cents = dict(asset_cents)
+            for symbol in ALL_SYMBOLS:
+                if jump is not None and symbol == jump[0]:
+                    bps = jump[1]
+                else:
+                    bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
+                if bps:
+                    next_asset_cents[symbol] = max(
+                        1, asset_cents[symbol]
+                        * (10_000 + bps) // 10_000)
+        # Scheduled systemic-halt scenario: this hour's BTC
+        # leg is an uncorroborated bad print instead of the
+        # true one (positions still reprice at the truth --
+        # the print was bad, not the market).
+        bad_btc_bps = _BTC_HALT_EVENTS.get(hour)
+        if bad_btc_bps is not None:
+            btc_leg = {
+                "btc_usd_cents": max(
+                    1, next_btc_cents * (10_000 + bad_btc_bps)
+                    // 10_000),
+                "btc_corroborated": False}
+        else:
+            btc_leg = {
+                "btc_usd_cents": next_btc_cents,
+                "btc_corroborated": bool(
+                    btc_corroborated
+                    or pending_btc_corroboration)}
+        # The bad print is corroborated away the next hour:
+        # the true print goes out corroborated (btc_leg
+        # above) and two consecutive clean BTC oracle rounds
+        # lift the systemic halt before that hour's flow --
+        # corroboration alone never lifts a latched halt.
+        if pending_btc_corroboration:
+            net.report_btc_oracle_round(10, True)
+            net.report_btc_oracle_round(10, True)
+            if net.systemic_btc_halt.halted:
+                raise Phase2Error(
+                    "two clean BTC rounds did not lift the "
+                    f"systemic halt at hour {hour}")
+            systemic_halt_lifts += 1
+            pending_btc_corroboration = False
         # A halted pool's move is corroborated the next hour,
         # before that hour's walk: the breaker costs one
         # bucket of trading, not the run. Corroboration alone
@@ -500,20 +592,20 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             symbol, price = pending_corroboration
             if path is not None:
                 price = path_oracle_price(symbol, hour + 1)
-            net.update_oracle(symbol, price, corroborated=True)
+            net.update_oracle(symbol, price, corroborated=True,
+                              minute=hour * 60, **btc_leg)
             net.report_oracle_round(symbol, 10, True)
             net.report_oracle_round(symbol, 10, True)
             corroborated_this_hour = symbol
             pending_corroboration = None
 
-        halt_symbol = _HALT_EVENTS.get(hour)
-        jump = _CORROBORATED_JUMPS.get(hour)
         for symbol in ALL_SYMBOLS:
             pool = net.pool(symbol)
             if symbol == halt_symbol:
                 attempted = _moved_price(pool.oracle_price, 1_200)
                 if not net.update_oracle(symbol, attempted,
-                                         minute=hour * 60):
+                                         minute=hour * 60,
+                                         **btc_leg):
                     halts += 1
                     halt_events.append((hour, symbol))
                     pending_corroboration = (symbol, attempted)
@@ -526,18 +618,38 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                 # at once, and the pool recentres on it.
                 net.update_oracle(
                     symbol, path_oracle_price(symbol, hour + 1),
-                    corroborated=True)
+                    corroborated=True, minute=hour * 60,
+                    **btc_leg)
                 continue
             if jump is not None and symbol == jump[0]:
                 net.update_oracle(
                     symbol, _moved_price(pool.oracle_price, jump[1]),
-                    corroborated=True)
+                    corroborated=True, minute=hour * 60,
+                    **btc_leg)
                 corroborated_jumps += 1
                 continue
             bps = rng.randint(-_WALK_BPS, _WALK_BPS)
-            if bps:
+            # A zero walk normally sends no update (the pool's
+            # BTC reference stays at its last accepted print);
+            # on a bad-print hour every pool still gets the
+            # update, so the systemic trip is judged venue-wide.
+            if bps or bad_btc_bps is not None:
                 net.update_oracle(
-                    symbol, _moved_price(pool.oracle_price, bps))
+                    symbol, _moved_price(pool.oracle_price, bps),
+                    minute=hour * 60, **btc_leg)
+
+        if bad_btc_bps is not None:
+            # The scheduled bad print must actually latch the
+            # shared halt in every pool; a stress that silently
+            # does not happen would fake the scenario.
+            if not net.systemic_btc_halt.halted or not all(
+                    net.pool(s).halted for s in ALL_SYMBOLS):
+                raise Phase2Error(
+                    "scheduled systemic BTC bad print at hour "
+                    f"{hour} did not latch the venue-wide halt")
+            systemic_halts += 1
+            systemic_halt_events.append((hour, bad_btc_bps))
+            pending_btc_corroboration = True
 
         # Regular flow: every live pool, direction alternating
         # hourly (offset per pool), sized at 1/200 of the qBTC
@@ -547,6 +659,8 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         for index, symbol in enumerate(ALL_SYMBOLS):
             pool = net.pool(symbol)
             if pool.halted:
+                if net.systemic_btc_halt.halted:
+                    swaps_skipped_systemic_halt += 1
                 continue
             direction = ("q_to_m" if (hour + index) % 2 == 0
                          else "m_to_q")
@@ -589,28 +703,11 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                 swept_per_symbol[symbol][0] += amount_m
                 swept_per_symbol[symbol][1] += amount_q
 
-        # Reprice modelled positions and let keepers act.
-        if path is not None:
-            btc_cents = path.btc_at(hour + 1)
-            asset_cents = path.assets_at(hour + 1)
-        else:
-            btc_bps = _BTC_MOVES.get(hour)
-            if btc_shock is not None and hour == shock_hour:
-                btc_bps = shock_bps
-            if btc_bps is None:
-                btc_bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
-            if btc_bps:
-                btc_cents = max(1, btc_cents * (10_000 + btc_bps)
-                                // 10_000)
-            for symbol in ALL_SYMBOLS:
-                if jump is not None and symbol == jump[0]:
-                    bps = jump[1]
-                else:
-                    bps = pos_rng.randint(-_WALK_BPS, _WALK_BPS)
-                if bps:
-                    asset_cents[symbol] = max(
-                        1, asset_cents[symbol] * (10_000 + bps)
-                        // 10_000)
+        # Reprice modelled positions at this hour's marks
+        # (computed at the top of the hour, where the BTC
+        # leg was fed to the pools) and let keepers act.
+        btc_cents = next_btc_cents
+        asset_cents = next_asset_cents
         for result in chain.liquidate_all(
                 {s: (btc_cents, asset_cents[s])
                  for s in ALL_SYMBOLS}):
@@ -638,6 +735,14 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         "swaps_refused": swaps_refused,
         "halts": halts,
         "halt_events": halt_events,
+        "systemic_halts": systemic_halts,
+        "systemic_halt_events": systemic_halt_events,
+        "systemic_halt_lifts": systemic_halt_lifts,
+        "swaps_skipped_systemic_halt":
+            swaps_skipped_systemic_halt,
+        "systemic_halted_at_end":
+            net.systemic_btc_halt.halted,
+        "final_btc_breaker_halt": net.btc_breaker_halt(),
         "corroborated_jumps": corroborated_jumps,
         "oversized_attempts": oversized_attempts,
         "insurance_sweeps": insurance_sweeps,

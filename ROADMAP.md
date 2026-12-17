@@ -4967,6 +4967,38 @@
   the reference), and the Phase 2 driver does not yet feed
   a BTC leg or model a systemic-halt scenario -- the next
   named slice. 12 new Python tests (1,141 total).
+- Phase 2 driver feeds the BTC leg + systemic-halt scenario
+  (ORACLE_SPEC section 7, 2026-12-17): the honest limit
+  above. Every pool oracle update in `phase2_run.py` now
+  carries the hour's BTC/USD print -- the same print that
+  reprices the modelled positions, corroborated for the
+  scheduled -20%/-25% crashes, the `btc_shock` gap and
+  shared-path moves, uncorroborated for the small walk --
+  plus three scheduled uncorroborated +/-12% BTC bad
+  prints (hours 42/1200/1950) that latch the shared halt
+  in all seven pools for exactly one bucket: skipped flow
+  is counted (21 pool-hours), the next hour's corroborated
+  true print plus two clean BTC rounds lift it before
+  flow, and a run ending inside the halted bucket reports
+  `systemic_halted_at_end` instead of hiding it. The
+  composed criterion run surfaces the same fields. Real
+  flaw found and fixed at the root: a pool whose asset
+  update was refused beside the corroborated +15% BTC
+  recovery (hour 1800 symbol halt) kept its pre-recovery
+  BTC reference, so the next true print latched the
+  systemic halt for 149 buckets on a stale reference --
+  now a BTC leg that did not itself trip advances the
+  pool reference even when the asset price is refused
+  (oracle ingestion does not halt with trading), while a
+  tripping BTC leg is never accepted. Default run still
+  passes: 15,096 swaps (21 skipped under the systemic
+  halt), 3 refused, 7 liquidations, no draw, worst
+  deviation 10.59 bps. Honest limits: prints, rounds and
+  the clock remain modelled caller inputs; the spot/perp
+  books keep their last-accepted-mint/open reference
+  semantics (a refused mint does not advance it), so a
+  caller there must corroborate the recovery print
+  itself. 2 new Python tests (1,143 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

@@ -385,7 +385,8 @@ class RangePool(BreakerHaltMixin):
             btc_corroborated=btc_corroborated,
             btc_spread_bps=btc_spread_bps)
         if trips:
-            return self._latch_trips(trips, minute)
+            return self._latch_trips(trips, minute,
+                                     btc_usd_cents)
         self._accept_btc_print(btc_usd_cents)
         self._oracle_sqrt = new_sqrt
         return True
