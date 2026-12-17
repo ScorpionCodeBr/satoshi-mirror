@@ -123,6 +123,16 @@ Mechanics modelled:
   evidence extensions (216 hours per episode), exits never
   halt.
 
+- Open-interest cap (DECISIONS.md section 5, mirroring the spot
+  supply cap): genesis per-class caps on matched open interest
+  counted once; an open that would push matched interest above
+  the cap is refused with state unchanged (unmatched interest
+  grows nothing until matched, and the matching open is judged
+  then); a finite cap rises only through ``set_oi_cap`` once the
+  class perp sub-fund holds 5% of the new cap; cap removal is
+  refused; lowering or price appreciation grandfathers open
+  positions, exits never cap-blocked.
+
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
 caller-supplied mark/oracle/BTC prices with no attestation
@@ -186,7 +196,21 @@ class PerpPosition:
 class PerpEngine:
     """One emulated perp book: positions, per-class insurance."""
 
-    def __init__(self):
+    def __init__(self, oi_caps_cents=None):
+        # Genesis per-class open-interest caps in cents (matched
+        # open interest counted once); None = uncapped (explicit
+        # emulation choice). Raises after genesis go through
+        # set_oi_cap and its seeding gate, mirroring the spot book.
+        self.oi_caps = {c: None for c in D.CLASSES}
+        if oi_caps_cents is not None:
+            if not isinstance(oi_caps_cents, dict):
+                raise PerpError(
+                    "oi_caps_cents must be a dict of class to "
+                    "cap cents")
+            for asset_class, cap in oi_caps_cents.items():
+                D._check_class(asset_class)
+                self._check_cap(cap, allow_none=True)
+                self.oi_caps[asset_class] = cap
         self.positions = {}
         self._next_pid = 1
         self.insurance = {c: Fraction(0) for c in D.CLASSES}  # qBTC
@@ -266,6 +290,93 @@ class PerpEngine:
             total += (min(long_units, short_units)
                       * self._last_asset_cents[symbol])
         return total
+
+    @staticmethod
+    def _check_cap(cap_cents, allow_none=False):
+        if cap_cents is None and allow_none:
+            return
+        if isinstance(cap_cents, bool) \
+                or not isinstance(cap_cents, int) or cap_cents < 0:
+            raise PerpError(
+                "open-interest cap must be a non-negative integer "
+                "of cents")
+
+    def set_oi_cap(self, asset_class, new_cap_cents, btc_usd_cents):
+        """Move one class's open-interest cap under the seeding gate.
+
+        Mirrors the spot supply cap (DECISIONS.md section 5):
+        lowering (or setting a first finite cap on an uncapped
+        class) never needs seeding and never forces an exit --
+        matched interest above the new cap is grandfathered and
+        only opens that would grow matched interest wait. Raising
+        a finite cap requires this class's perp sub-fund (never
+        the spot book's) to already hold 5% of the new cap, valued
+        at ``btc_usd_cents`` and floored to whole cents. Removing
+        a cap (``None``) is a raise to infinity, which no sub-fund
+        seeds, so it is refused. A refused move mutates nothing.
+        Returns a result dict.
+        """
+        D._check_class(asset_class)
+        if asset_class in self._closed_classes:
+            raise PerpError(
+                f"class {asset_class} is formally closed")
+        if new_cap_cents is None:
+            raise PerpError(
+                "removing an open-interest cap is a raise to "
+                "infinity; no sub-fund seeds it")
+        self._check_cap(new_cap_cents)
+        if isinstance(btc_usd_cents, bool) \
+                or not isinstance(btc_usd_cents, int) \
+                or btc_usd_cents <= 0:
+            raise PerpError("prices must be positive cents")
+        old_cap = self.oi_caps[asset_class]
+        subfund_cents = int(self.insurance[asset_class]
+                            * btc_usd_cents)  # floor: never round up
+        if old_cap is not None and new_cap_cents > old_cap \
+                and not D.book_cap_raise_allowed(
+                    "perp", subfund_cents, new_cap_cents):
+            raise PerpError(
+                f"class {asset_class} open-interest cap cannot "
+                f"rise to {new_cap_cents} cents: perp sub-fund "
+                f"holds {subfund_cents} cents, seeding gate allows "
+                f"at most {D.max_supported_cap_cents(subfund_cents)}")
+        self.oi_caps[asset_class] = new_cap_cents
+        result = {"kind": "oi_cap", "class": asset_class,
+                  "old_cap_cents": old_cap,
+                  "new_cap_cents": new_cap_cents,
+                  "subfund_cents": subfund_cents,
+                  "max_supported_cap_cents":
+                      D.max_supported_cap_cents(subfund_cents)}
+        self.events.append(result)
+        return result
+
+    def _projected_matched_cents(self, asset_class, symbol, side,
+                                 notional_cents, asset_usd_cents):
+        """Class matched notional if this open lands, in cents.
+
+        This symbol is repriced at the open's print, tier-mates at
+        their last known prints. Only the matched part counts:
+        opening into an unmatched side grows nothing until a
+        counterparty arrives, and that counterparty's open is the
+        one the cap then judges.
+        """
+        book = [p for p in self._book(symbol)
+                if p.asset_class == asset_class]
+        long_units = sum((p.units for p in book
+                          if p.side == "long"), Fraction(0))
+        short_units = sum((p.units for p in book
+                           if p.side == "short"), Fraction(0))
+        matched_before = min(long_units, short_units)
+        new_units = Fraction(notional_cents) / asset_usd_cents
+        if side == "long":
+            long_units += new_units
+        else:
+            short_units += new_units
+        matched_after = min(long_units, short_units)
+        total = self.matched_open_notional_cents(asset_class)
+        if symbol in self._last_asset_cents and book:
+            total -= matched_before * self._last_asset_cents[symbol]
+        return total + matched_after * asset_usd_cents
 
     def _sweep_overflow(self, asset_class, btc_usd_cents):
         """Sweep this class's sub-fund excess over 7.5% to treasury.
@@ -750,6 +861,30 @@ class PerpEngine:
                 notional_cents, asset_class, leverage)
         except ValueError as exc:
             raise PerpError(str(exc)) from exc
+        cap = self.oi_caps[asset_class]
+        if cap is not None:
+            projected = self._projected_matched_cents(
+                asset_class, symbol, side, notional_cents,
+                asset_usd_cents)
+            # Grandfathered interest above a lowered or
+            # price-appreciated-over cap does not block an open
+            # that grows matched interest by nothing (an unmatched
+            # side); only growth past the cap is refused.
+            baseline = self._projected_matched_cents(
+                asset_class, symbol, side, 0, asset_usd_cents)
+            if projected > cap and projected > baseline:
+                raise PerpError(
+                    f"open would take class {asset_class} matched "
+                    f"open interest to {projected} cents, above "
+                    f"its cap of {cap} cents")
+        # Settle the existing book at this print before the new
+        # position joins it: otherwise the newcomer would share
+        # variation margin from before it existed and the last
+        # known price would jump unsettled (conservation break
+        # reproduced 2026-12-17). After the cap check, so a
+        # refused open still mutates nothing.
+        if self._book(symbol):
+            self.settle(symbol, btc_usd_cents, asset_usd_cents)
         margin = Fraction(margin_cents) / btc_usd_cents
         # Opening fee (0.05% of notional) is paid on top of margin,
         # never counted toward it, and credited in full to this

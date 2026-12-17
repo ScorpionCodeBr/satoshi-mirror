@@ -130,8 +130,18 @@ hardware, a supplier, a regulator, or any external actor.
   forces no exit -- positions above a lowered or
   price-appreciated-over cap are grandfathered, exits never
   cap-blocked. Genesis caps are deployment parameters (a class left
-  uncapped is an explicit emulation choice for the stress runs); the
-  perp open-interest cap mirror is the next slice. Overflow above 7.5% of
+  uncapped is an explicit emulation choice for the stress runs).
+  The perp open-interest cap mirror wired 2026-12-17 in
+  `prototype/perps.py` on the same terms: genesis per-class caps
+  on matched open interest counted once, an open that would grow
+  matched interest above the cap refused with state unchanged
+  (unmatched interest grows nothing until matched, and the
+  matching open is judged then; grandfathered interest above a
+  lowered or price-appreciated-over cap blocks only growth, never
+  exits or top-ups), a finite cap rising only through
+  `set_oi_cap` once the class perp sub-fund -- never the spot
+  book's -- holds 5% of the new cap (US$ 510.00 seeded supports
+  US$ 10,200.00, not a cent more), cap removal refused. Overflow above 7.5% of
   class supply sweeps to the treasury split (§1) so the fund does not
   hoard. Wired 2026-12-16 in `prototype/mirror_chain.py`: each
   mint/redeem fee credit sweeps the excess above 7.5% of current

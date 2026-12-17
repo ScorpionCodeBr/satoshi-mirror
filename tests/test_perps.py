@@ -741,3 +741,137 @@ class ReversibleAssetHalt(unittest.TestCase):
         engine.open("dave", "mSPY", "A", "long", VALUE, 2,
                     BTC, SPY, hour=72)
         engine.conservation_check()
+
+
+class OpenInterestCapSeedingGate(unittest.TestCase):
+    """DECISIONS.md section 5: perp mirror of the spot cap gate.
+
+    Hand-computed literals: VALUE is US$ 10,000 (1,000,000 cents)
+    of notional; a matched pair counts once, so VALUE of matched
+    interest. Seeding the perp sub-fund with qBTC worth
+    US$ 510.00 at BTC (510_00/BTC) seeds a cap of US$ 10,200.00
+    (1,020,000 cents) at 5%, and not one cent more.
+    """
+
+    def test_matched_up_to_cap_exactly_then_refused_unchanged(self):
+        engine = PerpEngine(oi_caps_cents={"A": VALUE})
+        pair(engine)  # matched interest exactly at the cap
+        events = len(engine.events)
+        # One more cent of short would match the spare long cent
+        # only if a spare existed; here a fresh pair's long is
+        # unmatched (allowed), its matching short is refused.
+        engine.open("carol", "mSPY", "A", "long", 1, 2, BTC, SPY)
+        with self.assertRaises(PerpError):
+            engine.open("dave", "mSPY", "A", "short", 1, 2, BTC, SPY)
+        self.assertEqual(len(engine.positions), 3)
+        # Carol's open settles the book, then opens: +2 events;
+        # Dave's refused open adds none.
+        self.assertEqual(len(engine.events), events + 2)
+        # A cap on class A does not bind class B.
+        pair(engine, asset_class="B", symbol="mMXRF11")
+        engine.conservation_check()
+
+    def test_unmatched_interest_alone_never_breaches_cap(self):
+        engine = PerpEngine(oi_caps_cents={"A": VALUE})
+        # Ten times the cap on one side: matched interest is zero.
+        engine.open("alice", "mSPY", "A", "long", VALUE * 10, 2,
+                    BTC, SPY)
+        self.assertEqual(engine.matched_open_notional_cents("A"), 0)
+        # The matching short is judged: VALUE exactly fits.
+        engine.open("bob", "mSPY", "A", "short", VALUE, 2, BTC, SPY)
+        self.assertEqual(engine.matched_open_notional_cents("A"),
+                         VALUE)
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "short", 1, 2, BTC, SPY)
+        engine.conservation_check()
+
+    def test_raise_requires_perp_subfund_at_five_percent(self):
+        engine = PerpEngine(oi_caps_cents={"A": VALUE})
+        engine.seed_insurance("A", Fraction(51_000, BTC))
+        with self.assertRaises(PerpError):
+            engine.set_oi_cap("A", 1_020_001, BTC)
+        self.assertEqual(engine.oi_caps["A"], VALUE)
+        out = engine.set_oi_cap("A", 1_020_000, BTC)
+        self.assertEqual(out["subfund_cents"], 51_000)
+        self.assertEqual(out["max_supported_cap_cents"], 1_020_000)
+        self.assertEqual(engine.oi_caps["A"], 1_020_000)
+        engine.conservation_check()
+
+    def test_unseeded_raise_and_cap_removal_refused(self):
+        engine = PerpEngine(oi_caps_cents={"A": VALUE})
+        pair(engine)
+        # Opening fees: 0.05% of US$ 10,000 twice = US$ 10.00 in
+        # the sub-fund, seeding at most a US$ 200 cap.
+        with self.assertRaises(PerpError):
+            engine.set_oi_cap("A", VALUE + 1, BTC)
+        with self.assertRaises(PerpError):
+            engine.set_oi_cap("A", None, BTC)
+        self.assertEqual(engine.oi_caps["A"], VALUE)
+        engine.conservation_check()
+
+    def test_lowering_grandfathers_positions_exits_never_blocked(self):
+        engine = PerpEngine(oi_caps_cents={"A": 2 * VALUE})
+        long_pid, short_pid = pair(engine)
+        engine.set_oi_cap("A", VALUE // 2, BTC)
+        # Matched interest (VALUE) now sits above the lowered cap:
+        # no forced exit, but no open that grows matched interest.
+        engine.open("carol", "mSPY", "A", "long", 1, 2, BTC, SPY)
+        with self.assertRaises(PerpError):
+            engine.open("dave", "mSPY", "A", "short", 1, 2, BTC, SPY)
+        engine.top_up(long_pid, Fraction(1, 100))
+        engine.close(long_pid, BTC, SPY)
+        engine.close(short_pid, BTC, SPY)
+        engine.conservation_check()
+
+    def test_price_appreciation_over_cap_blocks_match_not_exit(self):
+        engine = PerpEngine(oi_caps_cents={"A": VALUE})
+        long_pid, short_pid = pair(engine)
+        # Asset doubles: matched notional is US$ 20,000 against a
+        # US$ 10,000 cap. A matching open at the new print waits;
+        # exits do not.
+        engine.open("carol", "mSPY", "A", "long", 1, 2, BTC, SPY * 2)
+        with self.assertRaises(PerpError):
+            engine.open("dave", "mSPY", "A", "short", 1, 2, BTC,
+                        SPY * 2)
+        # The short is underwater at the doubled print; top-up
+        # (never cap-blocked) then both exits settle.
+        engine.top_up(short_pid, Fraction(1))
+        engine.close(long_pid, BTC, SPY * 2)
+        engine.close(short_pid, BTC, SPY * 2)
+        engine.conservation_check()
+
+    def test_invalid_caps_refused(self):
+        for bad in (-1, True, 1.5, "100"):
+            with self.assertRaises(PerpError):
+                PerpEngine(oi_caps_cents={"A": bad})
+        with self.assertRaises(ValueError):  # decisions._check_class
+            PerpEngine(oi_caps_cents={"Z": VALUE})
+        engine = PerpEngine()
+        with self.assertRaises(PerpError):
+            engine.set_oi_cap("A", -1, BTC)
+        # First finite cap on an uncapped class is a tightening:
+        # allowed with an empty sub-fund.
+        engine.set_oi_cap("A", VALUE, BTC)
+        self.assertEqual(engine.oi_caps["A"], VALUE)
+        engine.conservation_check()
+
+
+class OpenSettlesExistingBook(unittest.TestCase):
+    def test_newcomer_does_not_share_prior_variation_margin(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine)
+        # Asset doubles; a new long opens at the doubled print.
+        # The existing pair settles first: alice gains the full
+        # US$ 10,000 move (margin US$ 9,000 -> US$ 19,000), bob
+        # loses it (US$ 9,000 -> -US$ 1,000). Without settle-on-
+        # open the newcomer would dilute alice's gain.
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
+                    SPY * 2)
+        self.assertEqual(
+            engine.positions[long_pid].margin * BTC, 1_900_000)
+        self.assertEqual(
+            engine.positions[short_pid].margin * BTC, -100_000)
+        engine.top_up(short_pid, Fraction(1))
+        engine.close(long_pid, BTC, SPY * 2)
+        engine.close(short_pid, BTC, SPY * 2)
+        engine.conservation_check()

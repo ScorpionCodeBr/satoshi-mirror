@@ -4687,8 +4687,19 @@
   and lowering/price appreciation grandfathers open positions with
   exits never blocked. Honest limits: genesis caps are deployment
   parameters and uncapped classes remain an explicit emulation
-  choice for the stress runs; the perp open-interest cap mirror
-  is the next named slice. 7 new Python tests (1,027 total).
+  choice for the stress runs. 7 new Python tests (1,027 total).
+- Perp open-interest cap mirror wired (2026-12-17): the same
+  gate now binds the perp book in `prototype/perps.py` -- genesis
+  per-class caps on matched open interest counted once, opens
+  that would grow matched interest above the cap refused with
+  state unchanged (unmatched interest is judged when matched;
+  grandfathered interest above a lowered or appreciated-over cap
+  blocks only growth, never exits/top-ups), `set_oi_cap` raising
+  a finite cap only once the class perp sub-fund holds 5% of the
+  new cap (US$ 510.00 seeded supports US$ 10,200.00, not a cent
+  more), cap removal refused. Honest limits unchanged: genesis
+  caps are deployment parameters, uncapped classes an explicit
+  emulation choice. 7 new Python tests, plus a settle-on-open fix the cap scenario exposed (opening at a new print now settles the existing book first, so a newcomer never shares prior variation margin; conservation regression test) -- 8 new tests (1,035 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
