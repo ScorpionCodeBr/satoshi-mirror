@@ -145,6 +145,17 @@ LISTING_BOND_CENTS = {"A": 500_00, "B": 1_000_00, "C": 2_500_00}
 LISTING_SLASH_BPS = {"fraud": 10_000, "spam_or_incomplete": 2_500,
                      "good_faith_no_list": 0}
 CHALLENGE_BOND_BPS = 1_000       # 10% of the listing bond
+# Listing adjudication (DECISIONS.md section 7 addendum): the 11
+# operators judge, conflicted operators recused, thresholds absolute
+# of 11 so recusal never lowers the bar. Fraud confiscates 100% of
+# the bond -- an irreversible act, so 9-of-11 like emergency
+# closure; spam slashes 25%, so 7-of-11 like the reversible halt.
+# No verdict inside 14 days of the challenge close defaults to no
+# slash: silence must never confiscate.
+LISTING_ADJUDICATORS = 11
+LISTING_FRAUD_THRESHOLD = 9
+LISTING_SPAM_THRESHOLD = 7
+LISTING_ADJUDICATION_DAYS = 14
 
 
 def _check_class(asset_class):
@@ -542,6 +553,55 @@ def listing_slash_cents(asset_class, outcome):
 def challenge_bond_cents(asset_class):
     _check_class(asset_class)
     return LISTING_BOND_CENTS[asset_class] * CHALLENGE_BOND_BPS // BPS
+
+
+def listing_adjudication_decision(fraud_votes, spam_votes,
+                                  recused_operators, evidence_hash,
+                                  days_since_challenge_close):
+    """Derive a listing verdict from operator votes (section 7).
+
+    Pure judge: counts in, verdict out. A fraud verdict needs
+    9-of-11, a spam verdict 7-of-11, both with an anchored
+    evidence hash -- a bare assertion confiscates nothing.
+    Recused (conflicted) operators shrink the voting pool but
+    never the thresholds. Below both bars the verdict is
+    ``pending`` until 14 days after the challenge close, then
+    ``no_slash`` by default: operator silence or deadlock can
+    delay a listing by at most that window, never slash a bond
+    or trap it forever. Fraud outranks spam when both bars are
+    met (9 fraud votes already imply the graver finding).
+    """
+    for name, value in (("fraud_votes", fraud_votes),
+                        ("spam_votes", spam_votes),
+                        ("recused_operators", recused_operators)):
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not 0 <= value <= LISTING_ADJUDICATORS:
+            raise ValueError(f"{name} must be 0..11")
+    if fraud_votes + spam_votes + recused_operators \
+            > LISTING_ADJUDICATORS:
+        raise ValueError("votes plus recusals exceed the 11 operators")
+    if isinstance(days_since_challenge_close, bool) \
+            or not isinstance(days_since_challenge_close, int) \
+            or days_since_challenge_close < 0:
+        raise ValueError("days since challenge close must be >= 0")
+    if fraud_votes or spam_votes:
+        if not isinstance(evidence_hash, str) \
+                or len(evidence_hash) != 64 \
+                or any(c not in "0123456789abcdef"
+                       for c in evidence_hash):
+            raise ValueError("evidence hash must be 64 lowercase hex")
+    if fraud_votes >= LISTING_FRAUD_THRESHOLD:
+        verdict = "fraud"
+    elif spam_votes >= LISTING_SPAM_THRESHOLD:
+        verdict = "spam_or_incomplete"
+    elif days_since_challenge_close >= LISTING_ADJUDICATION_DAYS:
+        verdict = "no_slash"
+    else:
+        verdict = "pending"
+    return {"verdict": verdict,
+            "fraud_threshold": LISTING_FRAUD_THRESHOLD,
+            "spam_threshold": LISTING_SPAM_THRESHOLD,
+            "adjudication_days": LISTING_ADJUDICATION_DAYS}
 
 
 def perp_fee_cents(notional_cents):

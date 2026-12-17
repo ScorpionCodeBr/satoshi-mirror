@@ -20,12 +20,14 @@ for 30 consecutive days, or that loses its second independent source,
 enters delisting review: minting freezes, redemption never does.
 
 Emulation only, logical day ticks supplied by the caller, integer
-cents throughout. Honest limits: this module enforces bond accounting
-and sequencing given a verdict; it does not decide truth. Whether a
-proposal is fraud, spam, or good faith, and whether a challenge is
-upheld, are inputs from an adjudication layer that is not built --
-who adjudicates is an open governance question (ADVERSARIAL_REVIEW
-2026-12-09), recorded here rather than silently assumed. Source
+cents throughout. Who adjudicates is settled (DECISIONS.md section 7
+addendum): the 11 operators judge, conflicted operators recused,
+fraud needs 9-of-11 and spam 7-of-11 with anchored evidence, and
+silence past 14 days defaults to no slash -- ``adjudicate`` derives
+the verdict from named votes and settles the escrow; ``resolve``
+remains the escrow settlement given a verdict. Honest limit: votes
+are named inputs here, not verified signatures; binding them to
+operator keys belongs to the oracle/operator layer. Source
 independence is checked over declared upstream feed identities; a
 proposer who lies about an upstream feed is exactly the fraud case,
 caught by challenge/adjudication, not by this check. No bond here is
@@ -276,6 +278,63 @@ class Proposal:
         self.outcome = outcome
         self.resolved_day = day
         return self.state()
+
+    def adjudicate(self, day, fraud_voters=(), spam_voters=(),
+                   recused_operators=(), evidence_hash=None):
+        """Derive the verdict from operator votes and settle.
+
+        Voters are named operators; a bond contributor or a
+        challenger voting on their own proposal is a conflict
+        and the whole ballot is refused, not quietly trimmed.
+        Recused operators are named too, so the pool arithmetic
+        is auditable. A pending verdict settles nothing and
+        mutates nothing. On ``no_slash`` (deadline default or a
+        failed challenge) the asset lists if its diversity
+        review is done, else it is a good-faith no-list; either
+        way the challenge bonds pay the proposer, as a failed
+        challenge always did.
+        """
+        if self.outcome is not None:
+            raise ListingError("proposal already resolved")
+        if day < self.challenge_closes_day:
+            raise ListingError(
+                "no adjudication inside the 7-day challenge period")
+        fraud_voters = tuple(fraud_voters)
+        spam_voters = tuple(spam_voters)
+        recused_operators = tuple(recused_operators)
+        ballot = fraud_voters + spam_voters + recused_operators
+        if len(set(ballot)) != len(ballot) or not all(ballot):
+            raise ListingError(
+                "each operator votes or recuses at most once")
+        conflicted = (set(self.bond_contributors)
+                      | set(self.challenges)) & set(ballot)
+        if conflicted:
+            raise ListingError(
+                "conflicted operators cannot vote or recuse on "
+                f"their own proposal: {sorted(conflicted)}")
+        try:
+            decision = decisions.listing_adjudication_decision(
+                len(fraud_voters), len(spam_voters),
+                len(recused_operators), evidence_hash,
+                day - self.challenge_closes_day)
+        except ValueError as exc:
+            raise ListingError(str(exc)) from exc
+        verdict = decision["verdict"]
+        if verdict == "pending":
+            raise ListingError(
+                "adjudication pending: neither the 9-of-11 fraud "
+                "nor the 7-of-11 spam bar is met and the 14-day "
+                "deadline has not passed")
+        if verdict == "no_slash":
+            outcome = ("listed" if self.diversity_review is not None
+                       else "good_faith_no_list")
+            upheld = False if self.challenges else None
+        else:
+            outcome = verdict
+            upheld = True if self.challenges else None
+        # An unchallenged fraud/spam finding still slashes: the
+        # operators need no challenger to act on anchored proof.
+        return self.resolve(day, outcome, challenge_upheld=upheld)
 
     def release_second_half(self, day):
         """Refund the locked half after 90 clean days listed.

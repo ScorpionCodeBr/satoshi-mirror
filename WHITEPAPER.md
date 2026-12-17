@@ -528,7 +528,12 @@ a dead source) and 25% on spam or incomplete proposals. A **7-day
 challenge period** follows, during which anyone can contest the
 proposal with evidence; then an oracle-diversity review confirms the
 sources are genuinely independent (not two front-ends for the same
-feed); then the asset lists in a class (A, B or C, §3.2). A listing
+feed); then the asset lists in a class (A, B or C, §3.2). Fraud and
+spam verdicts are adjudicated by the 11 operators with conflicted
+operators recused (DECISIONS.md §7 addendum): fraud needs 9-of-11,
+spam 7-of-11, both with anchored evidence, and no verdict within
+14 days of the challenge close defaults to no slash — silence can
+delay a listing, never confiscate a bond. A listing
 can be challenged again later if a source dies or volume collapses
 below threshold for 30 days — delisting freezes minting, never
 redemption.

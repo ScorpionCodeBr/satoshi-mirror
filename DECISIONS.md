@@ -539,3 +539,40 @@ hardware, a supplier, a regulator, or any external actor.
   the challenge succeeds and paid to the proposer if it fails, so
   griefing is not free. The 7-day challenge period and oracle-diversity
   review are unchanged.
+
+### Addendum (2026-12-17, internal tribunal): who adjudicates
+
+- **Proponent:** The listing flow settled escrow given a verdict,
+  but who decides fraud vs spam vs good faith was an open
+  governance question. Let the 11 operators judge, reusing the
+  thresholds the design already trusts.
+- **Adversary:** Operators judging listings they may profit from
+  is a conflict; a low bar lets 7 operators confiscate a bond;
+  a high bar or silent operators trap the bond forever; a
+  token-holder vote is impossible (no native token, section 1)
+  and a bonded external jury is a new actor with no bond at
+  stake in this system.
+- **Consensus:** Operators judge, conflicted operators (bond
+  contributor or challenger on that proposal) are recused and
+  a ballot naming one is refused whole. Thresholds are absolute
+  of 11, so recusal never lowers the bar: **fraud 9-of-11**
+  (100% slash is irreversible confiscation, the emergency-
+  closure bar), **spam/incomplete 7-of-11** (25% slash, the
+  reversible-halt bar), both requiring an anchored evidence
+  hash. No verdict within **14 days** of the challenge close
+  defaults to **no slash**: the asset lists if its diversity
+  review is done, else good-faith no-list, and failed challenge
+  bonds pay the proposer as before. Silence can delay a listing
+  by at most 14 days; it can never slash or trap a bond. An
+  unchallenged proposal can still be slashed on anchored proof
+  -- no challenger is needed for the operators to act. Numbers:
+  a Class B fraud verdict confiscates US$ 1,000 only with 9
+  named operators and evidence; 8 fraud votes plus 3 recusals
+  confiscate nothing. Rejected: flat 7-of-11 for fraud (7
+  operators could confiscate on a contested reading), unanimity
+  (one holdout shields fraud), external jury (unbonded new
+  actor). Honest limits: votes are named inputs in emulation,
+  not verified operator signatures; evidence truth is attested,
+  not proven, exactly as in sections 5-6. Coded in
+  `prototype/decisions.py` (`listing_adjudication_decision`)
+  and `prototype/listing.py` (`Proposal.adjudicate`).

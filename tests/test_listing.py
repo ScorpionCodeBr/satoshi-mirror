@@ -223,5 +223,103 @@ class TestListedLife(unittest.TestCase):
             proposal.challenge("dave", 100_00, day=104)
 
 
+EVIDENCE = "ab" * 32
+OPERATORS = [f"op{i}" for i in range(1, 12)]
+
+
+def challenged_proposal(review=True):
+    proposal = ListingRegistry().propose(**proposal_kwargs())
+    proposal.challenge("carol", 100_00, day=105)
+    if review:
+        proposal.oracle_diversity_review(day=107)
+    return proposal
+
+
+class TestAdjudication(unittest.TestCase):
+    """DECISIONS.md section 7 addendum, hand-computed literals.
+
+    Class B bond US$ 1,000 (alice 600 / bob 400), challenge bond
+    US$ 100, proposed day 100, challenge closes day 107.
+    """
+
+    def test_fraud_needs_nine_of_eleven(self):
+        proposal = challenged_proposal()
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108, fraud_voters=OPERATORS[:8],
+                                evidence_hash=EVIDENCE)
+        self.assertIsNone(proposal.outcome)
+        self.assertEqual(proposal.payouts, {})
+        state = proposal.adjudicate(day=109,
+                                    fraud_voters=OPERATORS[:9],
+                                    evidence_hash=EVIDENCE)
+        self.assertEqual(state["outcome"], "fraud")
+        self.assertEqual(state["slashed_cents"], 1_000_00)
+        # Challenger's US$ 100 back; contributors get nothing.
+        self.assertEqual(state["payouts"], {"carol": 100_00})
+        self.assertEqual(state["locked_cents"], 0)
+
+    def test_spam_needs_seven_and_slashes_a_quarter(self):
+        proposal = challenged_proposal()
+        state = proposal.adjudicate(day=108,
+                                    spam_voters=OPERATORS[:7],
+                                    evidence_hash=EVIDENCE)
+        self.assertEqual(state["outcome"], "spam_or_incomplete")
+        self.assertEqual(state["slashed_cents"], 250_00)
+        # US$ 750 back pro-rata 60/40, challenger refunded.
+        self.assertEqual(state["payouts"],
+                         {"alice": 450_00, "bob": 300_00,
+                          "carol": 100_00})
+
+    def test_silence_past_deadline_defaults_to_no_slash(self):
+        proposal = challenged_proposal()
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=120, spam_voters=OPERATORS[:6],
+                                evidence_hash=EVIDENCE)
+        state = proposal.adjudicate(day=121,
+                                    spam_voters=OPERATORS[:6],
+                                    evidence_hash=EVIDENCE)
+        self.assertEqual(state["outcome"], "listed")
+        self.assertEqual(state["slashed_cents"], 0)
+        # First half US$ 500 (300/200) plus failed challenger's
+        # US$ 100 pro-rata (60/40); second half stays locked.
+        self.assertEqual(state["payouts"],
+                         {"alice": 360_00, "bob": 240_00})
+        self.assertEqual(state["locked_cents"], 500_00)
+
+    def test_recusal_never_lowers_the_bar(self):
+        proposal = challenged_proposal()
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108, fraud_voters=OPERATORS[:8],
+                                recused_operators=OPERATORS[8:],
+                                evidence_hash=EVIDENCE)
+        self.assertIsNone(proposal.outcome)
+
+    def test_conflicted_or_duplicate_ballot_refused(self):
+        proposal = challenged_proposal()
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108,
+                                fraud_voters=["alice"] + OPERATORS[:8],
+                                evidence_hash=EVIDENCE)
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108,
+                                spam_voters=OPERATORS[:6]
+                                + [OPERATORS[0]],
+                                evidence_hash=EVIDENCE)
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108, spam_voters=OPERATORS[:7])
+        self.assertIsNone(proposal.outcome)
+        self.assertEqual(proposal.payouts, {})
+
+    def test_unchallenged_spam_still_slashes(self):
+        proposal = ListingRegistry().propose(**proposal_kwargs())
+        state = proposal.adjudicate(day=108,
+                                    spam_voters=OPERATORS[:7],
+                                    evidence_hash=EVIDENCE)
+        self.assertEqual(state["outcome"], "spam_or_incomplete")
+        self.assertEqual(state["slashed_cents"], 250_00)
+        self.assertEqual(state["payouts"],
+                         {"alice": 450_00, "bob": 300_00})
+
+
 if __name__ == "__main__":
     unittest.main()

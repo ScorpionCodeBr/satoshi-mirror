@@ -4655,6 +4655,25 @@
   2,260, lifted at 2,263). Honest limit: verified-print
   ingestion is modelled, attestation/freshness gates live in
   the oracle layer. 4 new Python tests (1,014 total).
+- Listing adjudication decided and wired (2026-12-17, tribunal
+  closing the open governance question the listing flow left,
+  DECISIONS.md section 7 addendum): the 11 operators judge
+  fraud/spam/good-faith, conflicted operators (bond contributor
+  or challenger) recused with the ballot refused whole, and
+  thresholds absolute of 11 so recusal never lowers the bar --
+  fraud 9-of-11 (100% slash is irreversible confiscation, the
+  closure bar), spam 7-of-11 (25% slash, the halt bar), both
+  with anchored evidence. No verdict within 14 days of the
+  challenge close defaults to no slash (lists if the diversity
+  review is done, else good-faith no-list; failed challenge
+  bonds pay the proposer), so silence delays a listing by at
+  most 14 days and can never slash or trap a bond; an
+  unchallenged proposal can still be slashed on anchored proof.
+  Spot literals: 8 fraud votes pending, 9 confiscate the Class
+  B US$ 1,000 bond; 7 spam votes slash US$ 250; day 121 default
+  lists with US$ 360/US$ 240 paid and US$ 500 locked. Honest
+  limit: votes are named inputs, not verified operator
+  signatures. 6 new Python tests (1,020 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
