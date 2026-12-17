@@ -126,10 +126,9 @@ hardware, a supplier, a regulator, or any external actor.
   counted) to the treasury in exact qBTC; zero class supply
   sweeps nothing, the same dormant-book guard as the perp book
   (a zero ceiling would strip the cover and 5%-of-new-cap
-  seeding reopening relies on), so a permanently dead spot
-  class still strands its sub-fund until a spot wind-down/
-  closure rule is decided -- named limit, mirroring the perp
-  sequence. Price moves alone never sweep. If a class sub-fund is exhausted, the residual haircut is
+  seeding reopening relies on); a permanently dead spot class
+  is released by the spot wind-down/closure rule below.
+  Price moves alone never sweep. If a class sub-fund is exhausted, the residual haircut is
   pro-rata among that class's holders only — transparent, pre-stated,
   never printed away. Any draw pauses scaling for that class until a
   public post-mortem. Coverage math is unchanged: at 95% class ratio
@@ -295,6 +294,38 @@ hardware, a supplier, a regulator, or any external actor.
   principal cannot be re-pledged into a zombie book, and a
   second closure pays nothing again (`close_class` in
   `prototype/perps.py`).
+- **Spot sub-fund wind-down and formal closure (tribunal
+  2026-12-16; closes the stranded-spot-sub-fund limit above,
+  mirroring the perp sequence): the same provable 4,320-hour
+  dormancy, then the sub-fund sweeps to the treasury split;
+  formal closure on the same proof is terminal.** The spot
+  engine takes no seeded principal -- its sub-fund is fee
+  income only (50% of mint/redeem fees) -- so the whole
+  remaining balance is the fee layer: sweeping it confiscates
+  nothing owed to a seeder, which is exactly the ground on
+  which sweep-everything was rejected for the perp book.
+  Numbers: one US$ 10,000 mint/full-redeem cycle credits
+  US$ 10.00 to the sub-fund; wind-down at empty-hour + 4,320
+  sweeps that US$ 10.00 (treasury then holds US$ 20.00 with its
+  fee halves), is idempotent, and the class may reopen --
+  restarting its sub-fund from zero, with the seeding gate
+  bounding its supply cap until fees rebuild cover (honest
+  limit: at 0.05% of mint volume to the sub-fund, rebuilding
+  a 5% target takes 100x the capped supply in mint volume, so
+  a reopened class scales slowly by design). Retaining a
+  reserve for reopening was rejected: with no principal to
+  protect it would re-strand fee income the overflow rule
+  exists to release, and the cap gate already bounds the risk
+  of a thin sub-fund. Dormancy must be provable from recorded
+  logical hours (optional ``hour`` on mint/redeem/liquidate);
+  a class that never opened, is live, or emptied without a
+  recorded hour is refused, and reopening resets the clock.
+  ``close_class`` sweeps identically and then refuses new
+  mints (long and short) permanently; a second closure pays
+  nothing. Same honest limits as the perp closure: no
+  emergency fast-close of a live class, and who may declare
+  closure in a live system is governance not decided here
+  (`wind_down` / `close_class` in `prototype/mirror_chain.py`).
 
 ## 6. qBTC emergency pause
 

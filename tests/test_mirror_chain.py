@@ -330,3 +330,76 @@ class InsuranceOverflowSweep(unittest.TestCase):
         self.assertFalse([e for e in self.chain.events
                           if e["kind"] == "insurance_overflow_sweep"])
         self.chain.conservation_check()
+
+
+class SpotWindDownClosure(unittest.TestCase):
+    """DECISIONS.md section 5: after 4,320 dormant hours the spot
+    sub-fund (fee income only, no seeded principal) sweeps to the
+    treasury; formal closure is terminal.
+
+    Hand literals: one mint+full-redeem cycle of VALUE credits
+    500 + 500 = 1,000 cents to the class A sub-fund and 1,000
+    cents to the treasury (each fee 1,000 cents, split 50/50).
+    """
+
+    def setUp(self):
+        self.chain = MirrorChain()
+
+    def _cycle(self, empty_hour):
+        pid = self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY,
+                              hour=max(0, empty_hour - 1))
+        self.chain.redeem(pid, VALUE, BTC, SPY, hour=empty_hour)
+
+    def test_wind_down_after_provable_dormancy_sweeps_fee_layer(self):
+        self._cycle(empty_hour=100)
+        self.assertEqual(self.chain.insurance["A"] * BTC, 1_000)
+        with self.assertRaises(MirrorChainError):
+            self.chain.wind_down("A", 100 + 4_319)
+        swept = self.chain.wind_down("A", 100 + 4_320)
+        self.assertEqual(swept * BTC, 1_000)
+        self.assertEqual(self.chain.insurance["A"], 0)
+        self.assertEqual(self.chain.treasury * BTC, 2_000)
+        # Idempotent, and the class may reopen (clock resets).
+        self.assertEqual(self.chain.wind_down("A", 100 + 4_320), 0)
+        pid = self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                              hour=100 + 4_321)
+        with self.assertRaises(MirrorChainError):
+            self.chain.wind_down("A", 100 + 4_321 + 4_320)
+        self.chain.redeem(pid, VALUE, BTC, SPY, hour=200 + 4_320)
+        self.chain.conservation_check()
+
+    def test_close_class_terminal_and_idempotent(self):
+        self._cycle(empty_hour=0)
+        result = self.chain.close_class("A", 4_320)
+        self.assertFalse(result["already_closed"])
+        self.assertEqual(result["fee_swept_qbtc"] * BTC, 1_000)
+        self.assertEqual(result["locked_qbtc"], 0)
+        self.assertEqual(self.chain.insurance["A"], 0)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint_short("bob", "mSPY", "A", VALUE, BTC, SPY)
+        again = self.chain.close_class("A", 9_999)
+        self.assertTrue(again["already_closed"])
+        self.assertEqual(again["fee_swept_qbtc"], 0)
+        # Other classes are untouched and still mint.
+        self.chain.mint("bob", "mX", "B", VALUE, BTC, SPY)
+        self.chain.conservation_check()
+
+    def test_unprovable_dormancy_refused(self):
+        # Never opened.
+        with self.assertRaises(MirrorChainError):
+            self.chain.wind_down("A", 100_000)
+        # Emptied without a recorded hour.
+        pid = self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.redeem(pid, VALUE, BTC, SPY)
+        with self.assertRaises(MirrorChainError):
+            self.chain.wind_down("A", 100_000)
+        with self.assertRaises(MirrorChainError):
+            self.chain.close_class("A", 100_000)
+        # Invalid hours refused without mutating balances.
+        for bad in (-1, True, 1.5):
+            with self.assertRaises(MirrorChainError):
+                self.chain.wind_down("A", bad)
+        self.assertEqual(self.chain.insurance["A"] * BTC, 1_000)
+        self.chain.conservation_check()

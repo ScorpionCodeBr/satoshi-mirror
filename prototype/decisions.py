@@ -58,6 +58,13 @@ PERP_FEE_DESTINATION = "perp_subfund_of_class"
 # principal is never swept for dormancy.
 PERP_WIND_DOWN_DORMANT_HOURS = 180 * 24   # 4,320 logical hours
 PERP_WIND_DOWN_SWEEPS = "fee_layer_only"
+# Spot sub-fund wind-down/closure (tribunal 2026-12-16,
+# DECISIONS.md section 5): same 180-day dormancy proof. The spot
+# engine takes no seeded principal -- its sub-fund is fee income
+# only -- so the whole remaining balance is the fee layer and
+# sweeps; formal closure is terminal for the class.
+SPOT_WIND_DOWN_DORMANT_HOURS = 180 * 24   # 4,320 logical hours
+SPOT_WIND_DOWN_SWEEPS = "fee_layer_all_no_seeded_principal"
 
 # 6. qBTC emergency pause.
 PAUSE_TRIGGERS = ("ec_break_demonstrated", "unexplained_vault_spend",

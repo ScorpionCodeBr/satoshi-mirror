@@ -50,11 +50,28 @@ the events themselves, under the decided parameters
   beyond the 5% target as supply shrinks. Zero class supply
   sweeps nothing -- the same dormant-book guard as the perp
   book: a zero ceiling would strip the cover (and the
-  5%-of-new-cap seeding) reopening relies on, and spot
-  wind-down/closure of a permanently dead class is not yet
-  decided (named limit). Price moves alone never sweep; excess
-  they create sits until the next fee credit in that class. A
-  sweep never blocks mint, redeem or liquidation.
+  5%-of-new-cap seeding) reopening relies on. Price moves alone
+  never sweep; excess they create sits until the next fee credit
+  in that class. A sweep never blocks mint, redeem or
+  liquidation.
+- Spot wind-down / formal closure (DECISIONS.md section 5,
+  mirroring the perp sequence): after 4,320 logical hours with
+  no open position in the class, anyone may sweep the sub-fund
+  to the treasury in qBTC (no price input, so no oracle print
+  can enlarge it). Unlike the perp book this engine takes no
+  seeded principal -- the spot sub-fund is fee income only, so
+  the whole remaining balance is the fee layer and sweeps;
+  nothing owed to a seeder is taken. ``close_class`` adds the
+  terminal act on the same dormancy proof: the class refuses
+  new mints permanently and a second closure pays nothing.
+  Dormancy must be provable: mint/redeem/liquidate accept an
+  optional logical ``hour``; a class that never opened, is
+  live, or emptied without a recorded hour is refused, and
+  reopening resets the clock. Honest limits: a reopened class
+  restarts its sub-fund from zero (the seeding gate bounds its
+  supply cap until fees rebuild cover), no emergency fast-close
+  of a live class is modelled, and who may declare closure in
+  a live system is governance this emulation does not decide.
 - Emergency pause (``decisions.pause_decision``): a qualifying
   trigger with >= 7 of 11 attestations halts minting only
   (long and short); redeem, top-up and liquidation keep running.
@@ -128,6 +145,11 @@ class MirrorChain:
         self.paused = False
         self.events = []        # dicts: kind, symbol, class, amounts
         self._last_asset_cents = {}  # symbol -> last known price
+        # Logical hour the class last became empty, or None while
+        # live / never opened / unknown (emptied without an hour):
+        # wind-down needs proof, as in the perp book.
+        self._empty_since = {c: None for c in D.CLASSES}
+        self._closed_classes = set()  # formally closed, terminal
         self._in = Fraction(0)  # qBTC that entered from outside
         self._out = Fraction(0)  # qBTC paid out to owners/keepers
 
@@ -204,9 +226,98 @@ class MirrorChain:
                                 "swept_qbtc": swept})
         return swept
 
+    @staticmethod
+    def _check_hour(hour):
+        if hour is not None and (isinstance(hour, bool)
+                                 or not isinstance(hour, int)
+                                 or hour < 0):
+            raise MirrorChainError(
+                "hour must be a non-negative integer")
+
+    def _refresh_empty(self, asset_class, hour):
+        live = any(not pos.closed and pos.asset_class == asset_class
+                   for pos in self.positions.values())
+        if live:
+            self._empty_since[asset_class] = None
+        elif hour is not None and self._empty_since[asset_class] is None:
+            self._empty_since[asset_class] = hour
+
+    def _require_dormant(self, asset_class, hour):
+        """Provable dormancy gate shared by wind-down and closure."""
+        D._check_class(asset_class)
+        if isinstance(hour, bool) or not isinstance(hour, int) \
+                or hour < 0:
+            raise MirrorChainError(
+                "hour must be a non-negative integer")
+        empty_since = self._empty_since[asset_class]
+        if empty_since is None:
+            raise MirrorChainError(
+                f"class {asset_class} is not provably dormant")
+        if hour - empty_since < D.SPOT_WIND_DOWN_DORMANT_HOURS:
+            raise MirrorChainError(
+                f"class {asset_class} dormant since hour "
+                f"{empty_since}; wind-down at hour "
+                f"{empty_since + D.SPOT_WIND_DOWN_DORMANT_HOURS}")
+        return empty_since
+
+    def wind_down(self, asset_class, hour):
+        """Release a dormant class's sub-fund to the treasury.
+
+        Permissionless and idempotent. Refused unless the class
+        has had no open position for at least
+        ``SPOT_WIND_DOWN_DORMANT_HOURS`` logical hours. The spot
+        sub-fund holds fee income only (no seeded principal in
+        this engine), so the whole remaining balance sweeps, in
+        qBTC with no price input. The class may reopen; its
+        sub-fund then restarts from zero under the seeding gate.
+        Returns qBTC swept.
+        """
+        empty_since = self._require_dormant(asset_class, hour)
+        swept = self.insurance[asset_class]
+        if swept > 0:
+            self.insurance[asset_class] = Fraction(0)
+            self.treasury += swept
+        self.events.append({"kind": "wind_down", "class": asset_class,
+                            "hour": hour, "empty_since": empty_since,
+                            "swept_qbtc": swept,
+                            "remaining_qbtc":
+                                self.insurance[asset_class]})
+        return swept
+
+    def close_class(self, asset_class, hour):
+        """Formally close a dormant spot class, terminally.
+
+        Same provable 4,320-hour dormancy as ``wind_down``, so
+        live cover can never be stripped and no open position is
+        stranded without its sub-fund. The remaining fee layer
+        sweeps to the treasury exactly as in wind-down (there is
+        no seeded principal to return in this engine); the class
+        then refuses new mints permanently, and a second closure
+        pays nothing again. Returns a result dict.
+        """
+        D._check_class(asset_class)
+        if asset_class in self._closed_classes:
+            return {"kind": "class_closure", "class": asset_class,
+                    "hour": hour, "already_closed": True,
+                    "fee_swept_qbtc": Fraction(0),
+                    "locked_qbtc": self.insurance[asset_class]}
+        empty_since = self._require_dormant(asset_class, hour)
+        fee_swept = self.insurance[asset_class]
+        if fee_swept > 0:
+            self.insurance[asset_class] = Fraction(0)
+            self.treasury += fee_swept
+        self._closed_classes.add(asset_class)
+        result = {"kind": "class_closure", "class": asset_class,
+                  "hour": hour, "empty_since": empty_since,
+                  "already_closed": False,
+                  "fee_swept_qbtc": fee_swept,
+                  "locked_qbtc": self.insurance[asset_class]}
+        self.events.append(result)
+        return result
+
     # -- lifecycle ------------------------------------------------
     def mint(self, owner, symbol, asset_class, value_cents,
-             btc_usd_cents, asset_usd_cents):
+             btc_usd_cents, asset_usd_cents, hour=None):
         """Lock target-CR collateral, pay the mint fee, open a long.
 
         ``value_cents`` is the mASSET notional minted. The minter
@@ -214,10 +325,10 @@ class MirrorChain:
         as inflow. Returns the new position id.
         """
         return self._mint(owner, symbol, asset_class, value_cents,
-                          btc_usd_cents, asset_usd_cents, "long")
+                          btc_usd_cents, asset_usd_cents, "long", hour)
 
     def mint_short(self, owner, symbol, asset_class, value_cents,
-                   btc_usd_cents, asset_usd_cents):
+                   btc_usd_cents, asset_usd_cents, hour=None):
         """Inverse mint (section 7.3): open a 1x short position.
 
         Same collateral, fee and tiers as a long; the position's
@@ -226,11 +337,15 @@ class MirrorChain:
         Returns the new position id.
         """
         return self._mint(owner, symbol, asset_class, value_cents,
-                          btc_usd_cents, asset_usd_cents, "short")
+                          btc_usd_cents, asset_usd_cents, "short", hour)
 
     def _mint(self, owner, symbol, asset_class, value_cents,
-              btc_usd_cents, asset_usd_cents, side):
+              btc_usd_cents, asset_usd_cents, side, hour=None):
         D._check_class(asset_class)
+        self._check_hour(hour)
+        if asset_class in self._closed_classes:
+            raise MirrorChainError(
+                f"class {asset_class} is formally closed")
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if self.paused:
             raise MirrorChainError("minting halted by emergency pause")
@@ -249,6 +364,7 @@ class MirrorChain:
             Fraction(value_cents) / asset_usd_cents, side=side,
             entry_asset_cents=asset_usd_cents)
         self._book_fee(asset_class, fee, btc_usd_cents)
+        self._empty_since[asset_class] = None  # live again
         self.events.append({"kind": "mint", "pid": pid, "symbol": symbol,
                             "class": asset_class, "side": side,
                             "value_cents": Fraction(value_cents)})
@@ -264,7 +380,8 @@ class MirrorChain:
                             "symbol": pos.symbol, "class": pos.asset_class,
                             "qbtc": qbtc})
 
-    def redeem(self, pid, value_cents, btc_usd_cents, asset_usd_cents):
+    def redeem(self, pid, value_cents, btc_usd_cents, asset_usd_cents,
+               hour=None):
         """Burn debt worth ``value_cents``; release collateral minus fee.
 
         A partial close releases exactly the redeemed value (less
@@ -274,6 +391,7 @@ class MirrorChain:
         qBTC paid to the owner.
         """
         pos = self._open(pid)
+        self._check_hour(hour)
         self._check_prices(btc_usd_cents, asset_usd_cents)
         debt = self.debt_cents(pos, asset_usd_cents)
         if debt == 0:
@@ -310,13 +428,15 @@ class MirrorChain:
         self._book_fee(pos.asset_class, fee, btc_usd_cents)
         paid = released - fee
         self._out += paid
+        self._refresh_empty(pos.asset_class, hour)
         self.events.append({"kind": "redeem", "pid": pid,
                             "symbol": pos.symbol, "class": pos.asset_class,
                             "value_cents": Fraction(value_cents),
                             "paid_qbtc": paid, "closed": pos.closed})
         return paid
 
-    def liquidate(self, pid, btc_usd_cents, asset_usd_cents):
+    def liquidate(self, pid, btc_usd_cents, asset_usd_cents,
+                  hour=None):
         """Permissionless partial (or, when unavoidable, full) liquidation.
 
         Returns a result dict. A modelled insurance draw, when the
@@ -325,6 +445,7 @@ class MirrorChain:
         judge can consume it as an observed event, not an injection.
         """
         pos = self._open(pid)
+        self._check_hour(hour)
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if not self.liquidatable(pos, btc_usd_cents, asset_usd_cents):
             raise MirrorChainError("position is above its liquidation line")
@@ -368,6 +489,7 @@ class MirrorChain:
             pos.closed = True
             full = True
         self._out += keeper_cents / btc_usd_cents
+        self._refresh_empty(pos.asset_class, hour)
         result = {"kind": "liquidation", "pid": pid, "symbol": pos.symbol,
                   "class": pos.asset_class, "side": pos.side,
                   "full": full,

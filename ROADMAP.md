@@ -4562,9 +4562,23 @@
   swept at the 76th mint and US$ 10.00 at the next, leaving the
   sub-fund at the US$ 750.00 ceiling. Zero class supply sweeps
   nothing (dormant-book guard as on the perp book); price moves
-  alone never sweep. Honest limit: a permanently dead spot
-  class strands its sub-fund until a spot wind-down/closure
-  rule is decided. 2 new Python tests (992 total).
+  alone never sweep. 2 new Python tests (992 total).
+- Spot sub-fund wind-down and formal closure decided and wired
+  (2026-12-16, DECISIONS.md section 5, mirroring the perp
+  sequence): after 4,320 provably dormant hours (recorded
+  logical hours; never-opened, live or hour-less-empty classes
+  refused) permissionless `wind_down` in
+  `prototype/mirror_chain.py` sweeps the whole remaining
+  sub-fund to the treasury in qBTC -- the spot engine takes no
+  seeded principal, so the balance is fee layer only and
+  nothing owed to a seeder is taken; the class may reopen with
+  its sub-fund restarting from zero under the seeding gate.
+  `close_class` on the same proof sweeps identically and is
+  terminal and idempotent (new mints refused permanently).
+  Honest limits: slow cover rebuild on reopening (100x capped
+  supply in mint volume to a 5% target), no emergency
+  fast-close, closure governance undecided. 3 new Python tests
+  (995 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).
