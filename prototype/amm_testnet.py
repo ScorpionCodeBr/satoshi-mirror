@@ -13,7 +13,10 @@ cannot express:
   per-asset: an uncorroborated >10% oracle move in mPETR4
   halts that pool's trading and deposits, never the other
   pools', and never LP withdrawal anywhere. One bad feed must
-  not freeze the whole venue.
+  not freeze the whole venue. The halt latches: an accepted
+  oracle update never lifts it -- only two consecutive clean
+  rounds (``report_oracle_round``) or a 7-of-11 vote after
+  more than 1 hour (``lift_breaker_halt``) reopen that pool.
 - **Atomic two-hop routing.** mSPY -> qBTC -> mAAPL executes
   both legs or neither: if the second leg refuses (halted,
   depeg guard, slippage, exhausted range) the first leg is
@@ -37,9 +40,9 @@ cannot express:
   seeded pool's absolute deviation; ``depeg_report`` returns
   the longest consecutive stretch above 100 bps per pool and
   whether any stretch exceeds the caller's tick budget. A
-  halted pool still observes: its spot is frozen, and a frozen
-  off-peg spot is exactly the depeg the criterion exists to
-  catch. Ticks must not run backwards, and a skipped tick
+  halted pool still observes: trading cannot correct its
+  spot, and an uncorrected off-peg spot is exactly the depeg
+  the criterion exists to catch. Ticks must not run backwards, and a skipped tick
   breaks a stretch (unobserved time proves nothing).
 
 - **Wave-gated expansion to the first six.** The roadmap's
@@ -253,10 +256,27 @@ class AmmTestnet:
         return self.pool(symbol).swap(direction, amount_in,
                                       min_out=min_out)
 
-    def update_oracle(self, symbol, new_price, corroborated=False):
-        """Per-asset breaker: only this pool can halt."""
+    def update_oracle(self, symbol, new_price, corroborated=False,
+                      minute=None):
+        """Per-asset breaker: only this pool can halt.
+
+        An accepted update never lifts a latched halt; use
+        ``report_oracle_round`` (two consecutive clean rounds)
+        or ``lift_breaker_halt`` (7-of-11 after more than
+        1 hour) for that pool alone.
+        """
         return self.pool(symbol).update_oracle(
-            new_price, corroborated=corroborated)
+            new_price, corroborated=corroborated, minute=minute)
+
+    def report_oracle_round(self, symbol, spread_bps, corroborated):
+        """One oracle round against one pool's latched halt."""
+        return self.pool(symbol).report_oracle_round(
+            spread_bps, corroborated)
+
+    def lift_breaker_halt(self, symbol, attesting_operators, minute):
+        """7-of-11 vote lift for one pool's latched halt."""
+        return self.pool(symbol).lift_breaker_halt(
+            attesting_operators, minute)
 
     # -- atomic two-hop routing ---------------------------------------
 
@@ -399,6 +419,7 @@ class AmmTestnet:
                 "seeded": pool.total_shares > 0,
                 "halted": pool.halted,
                 "halt_reason": pool.halt_reason,
+                "breaker_halt": pool.breaker_halt(),
                 "reserve_m": pool.reserve_m,
                 "reserve_q": pool.reserve_q,
                 "insurance_m": pool.insurance_m,

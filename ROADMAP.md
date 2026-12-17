@@ -4842,6 +4842,41 @@
   not wired), and the AMM pool still unhalts on a single
   accepted oracle update -- the next named slice. 14 new
   Python tests (1,083 total).
+- AMM halt-lifting wired (2026-12-17): the named slice
+  above. Both pools (`prototype/amm.py`,
+  `prototype/amm_ranges.py`, shared `BreakerHaltMixin`,
+  judges in `prototype/decisions.py`) now latch the
+  section 5.3 halt on an uncorroborated >10% oracle move
+  (trigger / since-minute / clean-round record; trading
+  and deposits stop, LP withdrawal never does) instead of
+  unhalting on the next accepted update. Reading of
+  ORACLE_SPEC.md section 5: the breaker halts trading, not
+  oracle ingestion, so an accepted update while halted
+  (corroborated or within 10%) moves the oracle price --
+  and recentres the auto-centred pool -- but never lifts
+  the halt and never counts as a clean round. Trading
+  reopens only after two consecutive clean rounds
+  (`report_oracle_round`: spread strictly under 100 bps,
+  second source corroborating; exactly 100 bps and any
+  dirty round reset the count, as does a fresh tripping
+  move, which keeps the original start minute) or a
+  7-of-11 vote (`lift_breaker_halt`) strictly more than
+  60 minutes after the trip (exactly 60 refused; a halt
+  latched without a clock input fails closed for the vote
+  while clean rounds still lift it). Malformed inputs
+  refuse as `AmmError` without mutating state. The tier
+  router broadcasts round/vote inputs, the emulated
+  testnet deployment passes them per symbol and reports
+  the halt record in `status()`, and the Phase 2 driver
+  lifts its scheduled halts with two modelled clean rounds
+  the hour after corroboration (run numbers unchanged).
+  Existing tests that expected a corroborated update to
+  clear the halt were renamed and rewritten to the new
+  regime. Honest limits: rounds, votes and the clock are
+  caller inputs, each pool/tier latches separately, and
+  only the price-move trigger reaches the pools (the
+  disagreement and settlement-fix triggers bind the spot
+  and perp books). 16 new Python tests (1,099 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

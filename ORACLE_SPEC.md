@@ -277,6 +277,23 @@ the attempted symbol; the system-wide BTC halt of section 7
 is not wired. Rounds, votes and the clock are caller inputs
 in the emulation, and each book latches separately.
 
+The same halt-lifting rule binds both AMM pools
+(`prototype/amm.py`, `prototype/amm_ranges.py`, wired
+2026-12-17): an uncorroborated >10% oracle move latches the
+pool's halt (trading and deposits stop; LP withdrawal never
+does), keeping the last good oracle. A later accepted update
+-- corroborated, or within 10% -- moves the oracle price
+(and recentres the auto-centred pool) but never lifts the
+halt and never counts as a clean round: the breaker halts
+trading, not oracle ingestion, and a print cannot lift its
+own halt. Trading reopens only through the two lift paths
+above (`report_oracle_round` / `lift_breaker_halt` on the
+pool; the tier router broadcasts them, the emulated testnet
+deployment passes them per symbol). A fresh tripping move
+while halted resets the clean-round count but keeps the
+original start minute, so re-trips cannot postpone the
+vote.
+
 ## 6. Corporate-action oracle
 
 Corporate actions (splits, ex-dates, FII distributions, CRI

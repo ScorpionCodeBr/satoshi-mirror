@@ -419,8 +419,9 @@ exit at the last good TWAP, minus the redeem fee. Halting mint while
 keeping redeem open is the asymmetry that protects holders without
 trapping them.
 
-Emulated so far: the AMM pool halts trading on an uncorroborated
->10% oracle move (`prototype/amm.py`), spot mint (long and short)
+Emulated so far: both AMM pools latch a trading halt on an
+uncorroborated >10% oracle move (`prototype/amm.py`,
+`prototype/amm_ranges.py`; halt-lifting below), spot mint (long and short)
 refuses a print more than 10% from the symbol's last accepted mint
 print unless corroborated (`prototype/mirror_chain.py`, judge in
 `prototype/decisions.py`), and the perp book refuses an open
@@ -480,9 +481,21 @@ once the halt has lasted more than 1 hour (exactly 60
 minutes is not enough; a halt latched without a clock input
 fails closed for the vote). Exits and tier-mates never halt;
 a BTC-leg trip latches the attempted symbol, not yet the
-whole system. The next named slice is the same halt-lifting
-rule for the AMM pool, which still unhalts on a single
-accepted oracle update.
+whole system. The same halt-lifting rule now binds both
+AMM pools (`prototype/amm.py`, `prototype/amm_ranges.py`):
+an uncorroborated >10% oracle move latches the pool's halt
+(trading and deposits stop, LP withdrawal never does), and
+a later accepted update -- corroborated or within 10% --
+moves the oracle price (and recentres the auto-centred
+pool) but never lifts the halt and never counts as a clean
+round, because section 5.3 halts trading, not oracle
+ingestion. Trading reopens only after two consecutive
+clean rounds reported to the pool (`report_oracle_round`)
+or a 7-of-11 vote (`lift_breaker_halt`) once the halt has
+lasted strictly more than 60 minutes; a halt latched
+without a clock input fails closed for the vote. The tier
+router and the emulated testnet deployment broadcast /
+pass through the same round and vote inputs per pool.
 
 ### 5.4 Corporate actions: price only — no income
 
@@ -684,8 +697,11 @@ arithmetic): concentrated liquidity as virtual reserves centred on
 the oracle, the 80/20 LP/insurance fee split, a 1% depeg guard that
 refuses trades pushing the price further from the oracle while
 always allowing corrective arbitrage, the §5.3 circuit breaker
-halting trading (never LP withdrawal) on an uncorroborated >10%
-oracle move, and a router that quotes the pool against the
+latching a trading halt (never LP withdrawal) on an
+uncorroborated >10% oracle move -- lifted only by two
+consecutive clean oracle rounds or a 7-of-11 vote after more
+than 1 hour, never by a single accepted update (§5.3) -- and
+a router that quotes the pool against the
 mint/redeem backstop and names the better path. Recentring for a
 moved oracle preserves real reserves exactly and the invariant
 within integer minor-unit rounding, and refuses

@@ -47,11 +47,28 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
   trade that moves the price back toward the oracle is
   always allowed, however far out the pool starts -- the
   guard must never trap the peg it protects.
-- Circuit breaker (WHITEPAPER.md section 5.3): an oracle
-  move over 10% without corroboration halts trading and
-  keeps the last good oracle; LP withdrawal is never halted
-  (the exit asymmetry: holders can always leave). A
-  corroborated move updates the oracle and recentres.
+- Circuit breaker (WHITEPAPER.md section 5.3, ORACLE_SPEC.md
+  section 5): an oracle move over 10% without corroboration
+  latches a halt -- trading and deposits stop, the last good
+  oracle is kept, LP withdrawal is never halted (the exit
+  asymmetry: holders can always leave). The halt lifts only
+  after two consecutive clean oracle rounds reported through
+  ``report_oracle_round`` (spread strictly under 100 bps
+  with a second source corroborating; exactly 100 bps is
+  not clean, any non-clean round or fresh tripping move
+  resets the count), or by a 7-of-11 oracle vote through
+  ``lift_breaker_halt`` once the halt has lasted strictly
+  more than 60 minutes (a halt latched without a clock
+  input fails closed for the vote; clean rounds still lift
+  it). Reading of the spec: section 5.3 halts minting and
+  trading, not oracle ingestion, so an accepted update
+  while halted (corroborated, or within 10%) still moves
+  the oracle price and recentres -- but it never lifts the
+  halt and never counts as a clean round; only the two
+  lift paths above reopen trading. Judges live in
+  ``decisions.py`` (``breaker_halt_trip`` /
+  ``breaker_halt_round`` / ``breaker_halt_vote_lift``),
+  shared with the spot and perp books.
 - Router (ARCHITECTURE.md): ``quote_router`` compares the
   AMM quote against the mint/redeem backstop (0.10% fee at
   the oracle price) and names the better path with both
@@ -73,11 +90,16 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import isqrt
 
+try:
+    from prototype import decisions as D
+except ImportError:  # running inside prototype/ directly
+    import decisions as D
+
 SWAP_FEE_BPS = 5            # 0.05%, WHITEPAPER.md section 9.1
 MINT_REDEEM_FEE_BPS = 10    # 0.10% backstop fee
 INSURANCE_SHARE_BPS = 2_000  # 20% of the swap fee
 BPS = 10_000
-CIRCUIT_BREAKER_BPS = 1_000  # >10% uncorroborated oracle move halts
+CIRCUIT_BREAKER_BPS = D.CIRCUIT_BREAKER_BPS  # >10% uncorroborated
 DEFAULT_MAX_DEVIATION_BPS = 100  # 1% depeg success criterion
 _SYMBOL = re.compile(r"^m[A-Z0-9]{2,12}$")
 
@@ -131,7 +153,111 @@ class RouterQuote:
     backstop_out: int
 
 
-class AmmPool:
+class BreakerHaltMixin:
+    """Section 5.3 latched halt, shared by both pool shapes.
+
+    The halt record (trigger, since_minute, clean_rounds) is
+    the ``decisions.py`` record the spot and perp books use;
+    ``halted`` / ``halt_reason`` stay plain attributes for
+    router/testnet consumers. Exits never consult the halt.
+    """
+
+    def _init_breaker_halt(self):
+        self._breaker_halt = None
+        self.halted = False
+        self.halt_reason = None
+
+    def breaker_halt(self):
+        """Latched section 5.3 halt record, or None."""
+        if self._breaker_halt is None:
+            return None
+        return dict(self._breaker_halt)
+
+    def _check_oracle_inputs(self, corroborated, minute):
+        # Refuse malformed inputs before any state changes,
+        # whether or not this update ends up tripping.
+        if not isinstance(corroborated, bool):
+            raise AmmError("corroborated must be a bool")
+        if minute is not None and (
+                isinstance(minute, bool)
+                or not isinstance(minute, int) or minute < 0):
+            raise AmmError(
+                "minute must be None or a non-negative integer "
+                "number of minutes")
+
+    def _trip_breaker_halt(self, move_bps, minute):
+        """Latch (or re-trip) the halt; the price is not taken.
+
+        A re-trip resets the clean-round count but keeps the
+        original trigger, start minute and reason, so repeated
+        trips cannot postpone the vote-lift clock.
+        """
+        try:
+            record, _result = D.breaker_halt_trip(
+                self._breaker_halt, "price_move", minute)
+        except ValueError as exc:
+            raise AmmError(str(exc)) from exc
+        if self._breaker_halt is None:
+            self.halt_reason = (
+                f"oracle move of {float(move_bps):.0f} bps without "
+                "corroboration (WHITEPAPER.md section 5.3); halt "
+                "latched until two consecutive clean oracle "
+                "rounds or a 7-of-11 vote after 1 hour "
+                "(ORACLE_SPEC.md section 5)")
+        self._breaker_halt = record
+        self.halted = True
+        return False
+
+    def report_oracle_round(self, spread_bps, corroborated):
+        """Report one oracle round against a latched halt.
+
+        A clean round (spread strictly under 100 bps -- exactly
+        100 does not trip the breaker but is not "back under
+        1%" -- and a second source corroborating) advances the
+        count; two consecutive clean rounds lift the halt
+        automatically. Any non-clean round resets the count.
+        With no active halt this is a no-op. Oracle updates
+        never count as rounds -- the oracle layer reports
+        rounds, a price print cannot lift its own halt.
+        Malformed inputs raise ``AmmError`` and mutate nothing.
+        """
+        try:
+            record, result = D.breaker_halt_round(
+                self._breaker_halt, spread_bps, corroborated)
+        except ValueError as exc:
+            raise AmmError(str(exc)) from exc
+        self._breaker_halt = record
+        if record is None:
+            self.halted = False
+            self.halt_reason = None
+        return {"kind": "oracle_round", "symbol": self.symbol,
+                "spread_bps": spread_bps,
+                "corroborated": corroborated, **result}
+
+    def lift_breaker_halt(self, attesting_operators, minute):
+        """Lift a latched halt by 7-of-11 vote after >1 hour.
+
+        The escape hatch when the oracle never produces two
+        clean rounds; exactly 60 minutes is not enough, and a
+        halt latched without a clock input cannot prove its
+        age and fails closed. A refused lift mutates nothing;
+        malformed inputs raise ``AmmError``.
+        """
+        try:
+            record, result = D.breaker_halt_vote_lift(
+                self._breaker_halt, attesting_operators, minute)
+        except ValueError as exc:
+            raise AmmError(str(exc)) from exc
+        self._breaker_halt = record
+        if record is None:
+            self.halted = False
+            self.halt_reason = None
+        return {"kind": "breaker_halt_lift", "symbol": self.symbol,
+                "attesting_operators": attesting_operators,
+                "minute": minute, **result}
+
+
+class AmmPool(BreakerHaltMixin):
     """One mASSET/qBTC pool. Amounts are integer minor units."""
 
     def __init__(self, symbol, oracle_price, concentration=10):
@@ -151,8 +277,7 @@ class AmmPool:
         self.shares = {}
         self.insurance_m = 0
         self.insurance_q = 0
-        self.halted = False
-        self.halt_reason = None
+        self._init_breaker_halt()
 
     # -- views -------------------------------------------------------
 
@@ -258,28 +383,37 @@ class AmmPool:
 
     # -- oracle / circuit breaker ------------------------------------
 
-    def update_oracle(self, new_price, corroborated=False):
+    def update_oracle(self, new_price, corroborated=False,
+                      minute=None):
         """Accept a TWAP update, or trip the circuit breaker.
 
-        A move over 10% without corroboration halts trading and
-        keeps the last good oracle (returns False). Otherwise
-        the oracle updates and the pool recentres (returns True);
-        if the move is beyond the recentring range the oracle
-        still updates -- the truth is the truth -- and the pool
-        stays off-centre until arbitraged, with the deviation
-        guard refusing trades that push it further out.
+        A move over 10% without corroboration latches the
+        section 5.3 halt and keeps the last good oracle
+        (returns False); ``minute`` is the caller's logical
+        minute for the vote-lift clock, or None when the
+        caller supplied no clock (the halt still latches and
+        clean rounds can lift it, but a vote lift then fails
+        closed). Otherwise the oracle updates and the pool
+        recentres (returns True); if the move is beyond the
+        recentring range the oracle still updates -- the truth
+        is the truth -- and the pool stays off-centre until
+        arbitraged, with the deviation guard refusing trades
+        that push it further out.
+
+        While halted, an accepted update still moves the
+        oracle price and recentres -- section 5.3 halts
+        trading, not oracle ingestion -- but it never lifts
+        the halt and never counts as a clean round: trading
+        reopens only through ``report_oracle_round`` (two
+        consecutive clean rounds) or ``lift_breaker_halt``
+        (7-of-11 after more than 1 hour).
         """
         new_price = _require_price(new_price, "new oracle price")
+        self._check_oracle_inputs(corroborated, minute)
         move_bps = abs(_deviation_bps(new_price, self.oracle_price))
         if move_bps > CIRCUIT_BREAKER_BPS and not corroborated:
-            self.halted = True
-            self.halt_reason = (
-                f"oracle move of {float(move_bps):.0f} bps without "
-                "corroboration (WHITEPAPER.md section 5.3)")
-            return False
+            return self._trip_breaker_halt(move_bps, minute)
         self.oracle_price = new_price
-        self.halted = False
-        self.halt_reason = None
         if self.total_shares:
             try:
                 self.recentre()

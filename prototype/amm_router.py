@@ -42,7 +42,11 @@ half-executed route never exists. ``update_oracle``
 broadcasts one oracle update to every tier so the pools
 cannot drift onto different oracle prices through the
 router; each pool's section 5.3 breaker still decides for
-itself.
+itself, and an accepted update never lifts a latched halt.
+``report_oracle_round`` and ``lift_breaker_halt`` broadcast
+the halt-lifting inputs the same way (two consecutive clean
+rounds, or a 7-of-11 vote after more than 1 hour); each
+tier's halt record still lifts on its own count.
 
 Honest limits -- emulation, not deployment: the split
 search is a coarse grid over pairs plus one equal split,
@@ -120,11 +124,41 @@ class TierRouter:
             raise AmmError(
                 f"no {fee_tier_bps} bps pool for {self.symbol}") from None
 
-    def update_oracle(self, new_sqrt_price, corroborated=False):
-        """Broadcast an oracle update; returns {tier: accepted}."""
+    def update_oracle(self, new_sqrt_price, corroborated=False,
+                      minute=None):
+        """Broadcast an oracle update; returns {tier: accepted}.
+
+        An accepted update never lifts a latched section 5.3
+        halt -- see ``report_oracle_round`` /
+        ``lift_breaker_halt``.
+        """
         return {
             tier: self._pools[tier].update_oracle(
-                new_sqrt_price, corroborated=corroborated)
+                new_sqrt_price, corroborated=corroborated,
+                minute=minute)
+            for tier in self.tiers
+        }
+
+    def report_oracle_round(self, spread_bps, corroborated):
+        """Broadcast one oracle round; returns {tier: result}.
+
+        Two consecutive clean rounds (spread strictly under
+        100 bps, second source corroborating) lift each
+        tier's latched halt; malformed inputs raise
+        ``AmmError`` before any tier mutates (the first pool
+        refuses the same inputs every tier would).
+        """
+        return {
+            tier: self._pools[tier].report_oracle_round(
+                spread_bps, corroborated)
+            for tier in self.tiers
+        }
+
+    def lift_breaker_halt(self, attesting_operators, minute):
+        """Broadcast a 7-of-11 vote lift; returns {tier: result}."""
+        return {
+            tier: self._pools[tier].lift_breaker_halt(
+                attesting_operators, minute)
             for tier in self.tiers
         }
 

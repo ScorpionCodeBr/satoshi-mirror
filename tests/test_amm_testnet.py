@@ -83,12 +83,28 @@ class TestHaltIsolation(unittest.TestCase):
         self.assertGreater(out_m, 0)
         self.assertGreater(out_q, 0)
 
-    def test_corroborated_move_clears_halt(self):
+    def test_corroborated_move_alone_does_not_clear_halt(self):
+        # Renamed from test_corroborated_move_clears_halt:
+        # under the section 5.3 halt-lifting regime the
+        # corroborated price is accepted but the halt stays
+        # latched until two consecutive clean rounds (or a
+        # 7-of-11 vote after more than 1 hour) lift it.
         net = make_testnet()
-        net.update_oracle("mPETR4", Fraction(3, 5))
+        net.update_oracle("mPETR4", Fraction(3, 5), minute=100)
         self.assertTrue(net.update_oracle(
             "mPETR4", Fraction(3, 5), corroborated=True))
+        self.assertEqual(net.status()["halted"], ["mPETR4"])
+        self.assertEqual(
+            net.status()["pools"]["mPETR4"]["breaker_halt"],
+            {"trigger": "price_move", "since_minute": 100,
+             "clean_rounds": 0})
+        net.report_oracle_round("mPETR4", 50, True)
+        self.assertEqual(net.status()["halted"], ["mPETR4"])
+        lifted = net.report_oracle_round("mPETR4", 50, True)
+        self.assertTrue(lifted["lifted"])
         self.assertEqual(net.status()["halted"], [])
+        self.assertIsNone(
+            net.status()["pools"]["mPETR4"]["breaker_halt"])
 
 
 class TestCrossRouting(unittest.TestCase):

@@ -215,6 +215,140 @@ class TestGuardBreakerRouter(unittest.TestCase):
         self.assertEqual(routed.path, "redeem")
 
 
+class TestBreakerHaltLifting(unittest.TestCase):
+    """Section 5.3 halt-lifting regime on the range pool.
+
+    Hand literals: oracle sqrt 2 (price 4); sqrt 23/10 is
+    price 529/100, a +32% move; clean means spread strictly
+    under 100 bps corroborated; the vote needs 7-of-11
+    strictly more than 60 minutes after the trip minute.
+    """
+
+    def tripped_pool(self, minute=100):
+        pool = make_pool()
+        pool.add_position("narrow", *NARROW, LIQ)
+        pool.add_position("wide", *WIDE, LIQ)
+        accepted = pool.update_oracle(Fraction(23, 10),
+                                      minute=minute)
+        self.assertFalse(accepted)
+        return pool
+
+    def test_trip_latches_record_and_keeps_last_good_oracle(self):
+        pool = self.tripped_pool()
+        self.assertTrue(pool.halted)
+        self.assertEqual(pool.oracle_price, 4)
+        self.assertEqual(pool.breaker_halt(),
+                         {"trigger": "price_move",
+                          "since_minute": 100, "clean_rounds": 0})
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 10_000)
+        with self.assertRaises(AmmError):
+            pool.add_position("lp2", *WIDE, LIQ)
+
+    def test_single_corroborated_update_does_not_lift(self):
+        # The old behaviour unhalted here; ORACLE_SPEC.md
+        # section 5 lifts a halt only on two consecutive
+        # clean rounds or the 7-of-11 vote, so the oracle
+        # price updates but trading stays halted.
+        pool = self.tripped_pool()
+        accepted = pool.update_oracle(Fraction(23, 10),
+                                      corroborated=True)
+        self.assertTrue(accepted)
+        self.assertEqual(pool.oracle_price, Fraction(529, 100))
+        self.assertTrue(pool.halted)
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 10_000)
+        first = pool.report_oracle_round(50, True)
+        self.assertEqual(
+            (first["clean"], first["clean_rounds"],
+             first["lifted"], first["halted"]),
+            (True, 1, False, True))
+        second = pool.report_oracle_round(99, True)
+        self.assertEqual(
+            (second["clean_rounds"], second["lifted"],
+             second["halted"]), (2, True, False))
+        self.assertFalse(pool.halted)
+        self.assertIsNone(pool.halt_reason)
+        self.assertIsNone(pool.breaker_halt())
+
+    def test_dirty_round_and_exactly_100_bps_reset_count(self):
+        pool = self.tripped_pool()
+        pool.report_oracle_round(50, True)
+        boundary = pool.report_oracle_round(100, True)
+        self.assertEqual(
+            (boundary["clean"], boundary["clean_rounds"]),
+            (False, 0))
+        pool.report_oracle_round(99, True)
+        uncorroborated = pool.report_oracle_round(50, False)
+        self.assertEqual(
+            (uncorroborated["clean"],
+             uncorroborated["clean_rounds"]), (False, 0))
+        self.assertTrue(pool.halted)
+        pool.report_oracle_round(10, True)
+        lifted = pool.report_oracle_round(10, True)
+        self.assertTrue(lifted["lifted"])
+        self.assertFalse(pool.halted)
+
+    def test_vote_needs_7_of_11_and_strictly_over_60_minutes(self):
+        pool = self.tripped_pool(minute=100)
+        early = pool.lift_breaker_halt(7, 160)  # exactly 60
+        self.assertEqual(
+            (early["lifted"], early["halted"]), (False, True))
+        short = pool.lift_breaker_halt(6, 161)
+        self.assertEqual(short["reason"], "below 7-of-11")
+        self.assertTrue(pool.halted)
+        lifted = pool.lift_breaker_halt(7, 161)
+        self.assertTrue(lifted["lifted"])
+        self.assertFalse(pool.halted)
+        self.assertIsNone(pool.breaker_halt())
+
+    def test_unknown_clock_vote_fails_closed_clean_rounds_lift(self):
+        pool = make_pool()
+        pool.add_position("narrow", *NARROW, LIQ)
+        pool.update_oracle(Fraction(23, 10))  # minute=None
+        self.assertEqual(pool.breaker_halt()["since_minute"], None)
+        vote = pool.lift_breaker_halt(11, 100_000)
+        self.assertEqual(vote["reason"], "halt start minute unknown")
+        self.assertTrue(pool.halted)
+        pool.report_oracle_round(10, True)
+        lifted = pool.report_oracle_round(10, True)
+        self.assertTrue(lifted["lifted"])
+        self.assertFalse(pool.halted)
+
+    def test_malformed_inputs_refuse_without_mutating(self):
+        pool = self.tripped_pool(minute=100)
+        pool.report_oracle_round(50, True)  # one clean round banked
+        before = pool.breaker_halt()
+        for call in (
+                lambda: pool.report_oracle_round(-1, True),
+                lambda: pool.report_oracle_round(50, "yes"),
+                lambda: pool.report_oracle_round(True, True),
+                lambda: pool.lift_breaker_halt(12, 200),
+                lambda: pool.lift_breaker_halt(7, -1),
+                lambda: pool.lift_breaker_halt(True, 200),
+                lambda: pool.update_oracle(Fraction(23, 10),
+                                           corroborated="yes"),
+                lambda: pool.update_oracle(Fraction(3), minute=-5),
+                lambda: pool.update_oracle(2.5)):
+            with self.assertRaises(AmmError):
+                call()
+        self.assertEqual(pool.breaker_halt(), before)
+        self.assertEqual(pool.oracle_price, 4)
+        self.assertTrue(pool.halted)
+
+    def test_exit_open_and_other_pool_unaffected_while_halted(self):
+        pool = self.tripped_pool()
+        other = RangePool("mAAPL", SQRT)
+        other.add_position("lp", *NARROW, LIQ)
+        self.assertFalse(other.halted)
+        other.swap("q_to_m", 1_000)
+        narrow_id = min(pool.positions)
+        out_m, out_q = pool.remove_position("narrow", narrow_id)
+        self.assertGreater(out_m + out_q, 0)
+        self.assertTrue(pool.halted)  # exit does not lift either
+
+
+
 class TestFeeTiersAndTickGrid(unittest.TestCase):
     def test_default_tier_is_documented_5bps(self):
         pool = make_pool()

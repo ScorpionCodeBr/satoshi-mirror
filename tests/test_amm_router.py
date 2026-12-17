@@ -160,18 +160,33 @@ class TestExecution(unittest.TestCase):
         del pools[1].swap
         self.assertEqual([state(p) for p in pools], before)
 
-    def test_oracle_broadcast_halts_and_clears_together(self):
+    def test_oracle_broadcast_halts_together_clean_rounds_lift(self):
+        # Renamed from "...halts_and_clears_together": under
+        # the section 5.3 halt-lifting regime a corroborated
+        # update no longer clears a latched halt -- only two
+        # consecutive clean rounds (or the 7-of-11 vote) do.
         pools = [make_pool(5), make_pool(30)]
         router = TierRouter(pools)
-        accepted = router.update_oracle(Fraction(5, 2))
+        accepted = router.update_oracle(Fraction(5, 2), minute=100)
         self.assertEqual(accepted, {5: False, 30: False})
         self.assertTrue(all(p.halted for p in pools))
         accepted = router.update_oracle(Fraction(5, 2),
                                         corroborated=True)
         self.assertEqual(accepted, {5: True, 30: True})
-        self.assertTrue(all(not p.halted for p in pools))
         self.assertEqual({p.oracle_price for p in pools},
                          {Fraction(25, 4)})
+        self.assertTrue(all(p.halted for p in pools))
+        with self.assertRaises(AmmError):
+            router.report_oracle_round(-1, True)
+        self.assertTrue(all(p.halted for p in pools))
+        first = router.report_oracle_round(50, True)
+        self.assertEqual(
+            {tier: r["clean_rounds"] for tier, r in first.items()},
+            {5: 1, 30: 1})
+        self.assertTrue(all(p.halted for p in pools))
+        second = router.report_oracle_round(50, True)
+        self.assertTrue(all(r["lifted"] for r in second.values()))
+        self.assertTrue(all(not p.halted for p in pools))
 
 
 if __name__ == "__main__":

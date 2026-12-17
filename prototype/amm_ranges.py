@@ -59,9 +59,18 @@ Rules carried over unchanged from ``amm.py``: swap fee
 rounded up, split 80% to (active) LPs / 20% to the insurance
 accumulator; the 1% depeg guard refuses trades that push
 the price further from the oracle while always allowing
-corrective arbitrage; the section 5.3 circuit breaker halts
-trading and deposits on an uncorroborated >10% oracle move
-but never withdrawal. One rule deliberately differs: a
+corrective arbitrage; the section 5.3 circuit breaker
+latches a halt on an uncorroborated >10% oracle move --
+trading and deposits stop, withdrawal never does -- and
+the halt lifts only after two consecutive clean oracle
+rounds reported through ``report_oracle_round`` (spread
+strictly under 100 bps with a second source
+corroborating) or a 7-of-11 vote through
+``lift_breaker_halt`` once the halt has lasted strictly
+more than 60 minutes, exactly as in ``amm.py`` (judges in
+``decisions.py``). An accepted oracle update while halted
+moves the oracle price but never lifts the halt and never
+counts as a clean round. One rule deliberately differs: a
 corroborated oracle move does NOT recentre anything -- LP
 ranges are the LPs' choice, the spot only moves by trading,
 and a pool whose ranges no longer cover the oracle simply
@@ -92,6 +101,7 @@ from amm import (
     INSURANCE_SHARE_BPS,
     SWAP_FEE_BPS,
     AmmError,
+    BreakerHaltMixin,
     _deviation_bps,
     _require_int,
     _require_price,
@@ -161,7 +171,7 @@ class RangeQuote:
                                    compare=False)
 
 
-class RangePool:
+class RangePool(BreakerHaltMixin):
     """One mASSET/qBTC pool of per-LP range positions."""
 
     def __init__(self, symbol, oracle_sqrt_price,
@@ -184,8 +194,7 @@ class RangePool:
         self.reserve_q = 0
         self.insurance_m = 0
         self.insurance_q = 0
-        self.halted = False
-        self.halt_reason = None
+        self._init_breaker_halt()
 
     # -- views -------------------------------------------------------
 
@@ -325,8 +334,23 @@ class RangePool:
 
     # -- oracle / circuit breaker ------------------------------------
 
-    def update_oracle(self, new_sqrt_price, corroborated=False):
+    def update_oracle(self, new_sqrt_price, corroborated=False,
+                      minute=None):
         """Accept an oracle update, or trip the circuit breaker.
+
+        A move over 10% without corroboration latches the
+        section 5.3 halt and keeps the last good oracle
+        (returns False); ``minute`` is the caller's logical
+        minute for the vote-lift clock, or None when the
+        caller supplied no clock (clean rounds can still lift
+        the halt; a vote lift then fails closed). While
+        halted, an accepted update still moves the oracle
+        price -- section 5.3 halts trading, not oracle
+        ingestion -- but it never lifts the halt and never
+        counts as a clean round: trading reopens only
+        through ``report_oracle_round`` (two consecutive
+        clean rounds) or ``lift_breaker_halt`` (7-of-11 after
+        more than 1 hour).
 
         Unlike ``amm.py`` nothing recentres: ranges belong to
         the LPs and the spot moves only by trading, so a
@@ -335,16 +359,11 @@ class RangePool:
         ``active_liquidity()``, not hidden by a re-solve.
         """
         new_sqrt = _require_sqrt(new_sqrt_price, "new oracle sqrt price")
+        self._check_oracle_inputs(corroborated, minute)
         move_bps = abs(_deviation_bps(new_sqrt ** 2, self.oracle_price))
         if move_bps > CIRCUIT_BREAKER_BPS and not corroborated:
-            self.halted = True
-            self.halt_reason = (
-                f"oracle move of {float(move_bps):.0f} bps without "
-                "corroboration (WHITEPAPER.md section 5.3)")
-            return False
+            return self._trip_breaker_halt(move_bps, minute)
         self._oracle_sqrt = new_sqrt
-        self.halted = False
-        self.halt_reason = None
         return True
 
     # -- swaps ---------------------------------------------------------

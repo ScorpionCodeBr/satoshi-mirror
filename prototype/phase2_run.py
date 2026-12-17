@@ -33,8 +33,9 @@ it:
   mVALE3/mMSFT/mQQQ, second wave mMXRF11). Each logical
   hour: a small seeded oracle walk in exact Fraction bps,
   scheduled stress (corroborated few-percent jumps;
-  uncorroborated >10% moves that halt one pool and are
-  corroborated the next hour; oversized swap attempts the
+  uncorroborated >10% moves that halt one pool, are
+  corroborated the next hour and lift after two clean
+  oracle rounds that same hour; oversized swap attempts the
   depeg guard refuses, counted rather than hidden),
   alternating-direction swaps sized at 1/200 of the qBTC
   reserve in value in both directions (sizing each leg by
@@ -125,7 +126,8 @@ _WALK_BPS = 25                    # hourly walk bound, +/- bps
 
 # Scheduled stress, by logical hour. Corroborated jumps are a
 # few percent (accepted, pool recentres); halts are
-# uncorroborated +12% moves corroborated the next hour;
+# uncorroborated +12% moves corroborated the next hour
+# and lifted by two clean oracle rounds;
 # oversized attempts are a full-reserve swap the depeg guard
 # must refuse. All three kinds land inside the first 48
 # hours as well as repeating across the full run, so a short
@@ -485,15 +487,22 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     for hour in range(hours):
         # A halted pool's move is corroborated the next hour,
         # before that hour's walk: the breaker costs one
-        # bucket of trading, not the run. On a shared path the
-        # corroborated price is the path price -- the halted
-        # print was the bad one, not the path.
+        # bucket of trading, not the run. Corroboration alone
+        # does not lift the latched halt (ORACLE_SPEC.md
+        # section 5): the oracle then produces two consecutive
+        # clean rounds (10 bps spread, second source
+        # corroborating -- modelled inputs), which lift it.
+        # On a shared path the corroborated price is the path
+        # price -- the halted print was the bad one, not the
+        # path.
         corroborated_this_hour = None
         if pending_corroboration is not None:
             symbol, price = pending_corroboration
             if path is not None:
                 price = path_oracle_price(symbol, hour + 1)
             net.update_oracle(symbol, price, corroborated=True)
+            net.report_oracle_round(symbol, 10, True)
+            net.report_oracle_round(symbol, 10, True)
             corroborated_this_hour = symbol
             pending_corroboration = None
 
@@ -503,7 +512,8 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             pool = net.pool(symbol)
             if symbol == halt_symbol:
                 attempted = _moved_price(pool.oracle_price, 1_200)
-                if not net.update_oracle(symbol, attempted):
+                if not net.update_oracle(symbol, attempted,
+                                         minute=hour * 60):
                     halts += 1
                     halt_events.append((hour, symbol))
                     pending_corroboration = (symbol, attempted)
