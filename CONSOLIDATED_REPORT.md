@@ -16,7 +16,8 @@ evidence (20/20)** as of 2026-12-17.
   the documentation fix, not a green demo run (section 5).
 - Total tests: **1,200 Python tests in 34 modules (946 + 254),
   all passing 2026-12-17**, plus 72 Rust tests in the vault crate
-  (not re-run at closure).
+  (not re-run at closure; see the dated maintenance amendment in
+  section 5, which re-ran them and the shock demo the same day).
 
 ## Mandatory honest label
 
@@ -211,6 +212,21 @@ README quickstart and `prototype/RUNBOOK.md` §1:
 Full suite: green 2026-12-17 — test_ledger 254/254 in 62 class
 chunks and the other 33 modules 946/946, durable logs;
 1,200/1,200 Python tests. Rust vault tests not re-run at closure.
+
+**Maintenance amendment, 2026-12-17 (after closure, same day).**
+The two legs left unclaimed above were run and are green, with
+durable logs kept by the operator: `cargo test` in `prototype/`
+passed **72/72 Rust vault tests** (0 failed, 0 ignored), and in a
+fresh clean `git archive` copy the corrected quickstart worked
+exactly as written — `(cd prototype && cargo build --bin
+mirror-mldsa)` exit 0, then `python3 prototype/wp6_shock_demo.py`
+exit 0, ending "WP6 demo OK: draw visible, haircut recorded,
+matches simulate.py section (d)", with the shocked vault DEFAULTED
+as designed. (The build used the local cargo cache, `--offline`;
+a first-time user downloads the crates instead, which this run did
+not test.) This amendment changes no slice count — 20/20 was
+already closed on the Python criterion — and does not change the
+mandatory label: not a product, adoption zero, real peg unproven.
 
 ## 6. Who pays: complete fee ledger and honest comparison
 
