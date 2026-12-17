@@ -14,6 +14,12 @@ BTC = 4_750_000      # US$ 47,500 in cents
 SPY = 68_000         # US$ 680 in cents
 VALUE = 1_000_000    # US$ 10,000 notional in cents
 
+def lift_breaker(book, symbol="mSPY"):
+    """Two consecutive clean rounds lift a latched halt."""
+    book.report_oracle_round(symbol, 99, True)
+    book.report_oracle_round(symbol, 99, True)
+
+
 
 def pair(engine, asset_class="A", leverage=2, symbol="mSPY",
          notional=VALUE, asset=SPY):
@@ -910,7 +916,8 @@ class PerpCircuitBreaker(unittest.TestCase):
                     engine.open("bob", "mSPY", "A", side, VALUE, 2,
                                 BTC, print_cents)
             self.assertEqual(len(engine.positions), 1)
-            self.assertEqual(len(engine.events), events)
+            # Each trip appended a halt audit event.
+            self.assertEqual(len(engine.events), events + 2)
             engine.conservation_check()
 
     def test_refused_open_does_not_settle_existing_book(self):
@@ -929,9 +936,12 @@ class PerpCircuitBreaker(unittest.TestCase):
             engine.positions[short_pid].margin * BTC, 900_000)
         self.assertEqual(
             engine.positions[long_pid].last_asset_cents, self.REF)
-        self.assertEqual(len(engine.events), events)
-        # Corroborated, the same open lands and settles first:
+        self.assertEqual(len(engine.events), events + 1)
+        # The trip latched a halt; corroboration alone cannot
+        # open until two clean rounds lift it. Then the same
+        # corroborated open lands and settles first:
         # 20 units x US$ 100.00 move = US$ 2,000.00 to the long.
+        lift_breaker(engine)
         engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
                     60_000, corroborated=True)
         self.assertEqual(
@@ -955,6 +965,7 @@ class PerpCircuitBreaker(unittest.TestCase):
         with self.assertRaises(PerpError):
             engine.open("carol", "mSPY", "A", "long", VALUE, 2,
                         BTC, 60_000)
+        lift_breaker(engine)
         engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
                     60_000, corroborated=True)
         # The corroborated open moved the reference: exactly
@@ -1035,7 +1046,7 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
                     engine.open("bob", "mSPY", "A", side, VALUE, 2,
                                 btc_cents, self.REF)
             self.assertEqual(len(engine.positions), 1)
-            self.assertEqual(len(engine.events), events)
+            self.assertEqual(len(engine.events), events + 2)
             engine.conservation_check()
 
     def test_refused_open_does_not_settle_existing_book(self):
@@ -1055,7 +1066,7 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
             engine.positions[short_pid].margin * BTC, 900_000)
         self.assertEqual(
             engine.positions[long_pid].last_asset_cents, self.REF)
-        self.assertEqual(len(engine.events), events)
+        self.assertEqual(len(engine.events), events + 1)
         engine.conservation_check()
 
     def test_corroboration_never_crosses_legs(self):
@@ -1072,7 +1083,14 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(PerpError):
             engine.open("bob", "mSPY", "A", "short", VALUE, 2,
                         5_700_000, 60_000, btc_corroborated=True)
-        # Both legs corroborated: opens, reference follows.
+        # Both legs corroborated still cannot open through
+        # the latched halt; after two clean rounds it opens
+        # and the reference follows.
+        with self.assertRaises(PerpError):
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                        5_700_000, 60_000, corroborated=True,
+                        btc_corroborated=True)
+        lift_breaker(engine)
         engine.open("bob", "mSPY", "A", "short", VALUE, 2,
                     5_700_000, 60_000, corroborated=True,
                     btc_corroborated=True)
@@ -1090,6 +1108,7 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(PerpError):
             engine.open("carol", "mSPY", "A", "long", VALUE, 2,
                         5_700_000, self.REF)
+        lift_breaker(engine)
         engine.open("carol", "mSPY", "A", "long", VALUE, 2,
                     5_700_000, self.REF, btc_corroborated=True)
         engine.conservation_check()
@@ -1104,6 +1123,9 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(PerpError):
             engine.open("bob", "mAAPL", "A", "long", VALUE, 2,
                         BTC, self.REF)
+        # The BTC-leg trip latched mAAPL (the attempted
+        # symbol); two clean rounds lift it.
+        lift_breaker(engine, "mAAPL")
         engine.open("bob", "mAAPL", "A", "long", VALUE, 2,
                     5_700_000, self.REF)
         engine.conservation_check()
@@ -1148,7 +1170,7 @@ class PerpOracleDisagreementBreaker(unittest.TestCase):
             engine.positions[long_pid].margin * BTC, 900_000)
         self.assertEqual(
             engine.positions[short_pid].margin * BTC, 900_000)
-        self.assertEqual(len(engine.events), events)
+        self.assertEqual(len(engine.events), events + 4)
         engine.conservation_check()
 
     def test_corroboration_never_overrides_and_bad_spread(self):
@@ -1191,7 +1213,7 @@ class PerpSettlementFixBreaker(unittest.TestCase):
             engine.positions[long_pid].margin * BTC, 900_000)
         self.assertEqual(
             engine.positions[short_pid].margin * BTC, 900_000)
-        self.assertEqual(len(engine.events), events)
+        self.assertEqual(len(engine.events), events + 2)
         engine.conservation_check()
 
     def test_corroboration_never_overrides_and_bad_fix(self):
@@ -1213,4 +1235,108 @@ class PerpSettlementFixBreaker(unittest.TestCase):
                 engine.open("bob", "mSPY", "A", "short", VALUE, 2,
                             BTC, self.REF, **kwargs)
         self.assertEqual(len(engine.positions), 1)
+        engine.conservation_check()
+
+
+class PerpBreakerHaltLifting(unittest.TestCase):
+    """ORACLE_SPEC section 5 on the perp book: a tripped
+    trigger latches a per-symbol halt (refused opens settle
+    nothing); two consecutive clean rounds lift it, or a
+    7-of-11 vote after more than 1 hour. Exits never halt."""
+
+    REF = 50_000
+
+    def test_halt_latches_until_two_clean_rounds(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine, asset=self.REF)
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, self.REF, oracle_spread_bps=101)
+        self.assertEqual(engine.breaker_halt("mSPY")["trigger"],
+                         "oracle_disagreement")
+        # A clean-looking open at a moved print is refused
+        # before settle-on-open: margins stay US$ 9,000.00.
+        before = (len(engine.positions), len(engine.events))
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, 55_000, corroborated=True,
+                        oracle_spread_bps=0)
+        self.assertEqual(before, (len(engine.positions),
+                                  len(engine.events)))
+        self.assertEqual(
+            engine.positions[long_pid].margin * BTC, 900_000)
+        self.assertEqual(
+            engine.positions[short_pid].margin * BTC, 900_000)
+        # One clean round, a 100 bps non-clean round (reset),
+        # then two clean rounds lift.
+        out = engine.report_oracle_round("mSPY", 99, True)
+        self.assertFalse(out["lifted"])
+        out = engine.report_oracle_round("mSPY", 100, True)
+        self.assertEqual(out["clean_rounds"], 0)
+        engine.report_oracle_round("mSPY", 99, True)
+        out = engine.report_oracle_round("mSPY", 99, True)
+        self.assertTrue(out["lifted"])
+        engine.open("carol", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF)
+        engine.conservation_check()
+
+    def test_exits_and_tier_mates_never_halt(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine, asset=self.REF)
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, 60_000)
+        self.assertEqual(engine.breaker_halt("mSPY")["trigger"],
+                         "price_move")
+        # Tier-mate opens; top-up and close run during the halt.
+        engine.open("carol", "mAAPL", "A", "long", VALUE, 2, BTC,
+                    999_999)
+        engine.top_up(short_pid, Fraction(1, 100))
+        self.assertGreater(engine.close(long_pid, BTC, self.REF), 0)
+        self.assertIsNotNone(engine.breaker_halt("mSPY"))
+        engine.conservation_check()
+
+    def test_vote_lift_after_more_than_an_hour(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF)
+        with self.assertRaises(PerpError):
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                        BTC, self.REF, fix_delay_minutes=31,
+                        fix_window_minutes=30, minute=1_000)
+        self.assertEqual(engine.breaker_halt("mSPY")["trigger"],
+                         "settlement_fix")
+        out = engine.lift_breaker_halt("mSPY", 6, 2_000)
+        self.assertFalse(out["lifted"])
+        out = engine.lift_breaker_halt("mSPY", 7, 1_060)
+        self.assertFalse(out["lifted"])
+        out = engine.lift_breaker_halt("mSPY", 7, 1_061)
+        self.assertTrue(out["lifted"])
+        engine.open("bob", "mSPY", "A", "short", VALUE, 2, BTC,
+                    self.REF)
+        engine.conservation_check()
+
+    def test_hour_sets_trip_clock_and_malformed_never_latches(self):
+        engine = PerpEngine()
+        engine.open("alice", "mSPY", "A", "long", VALUE, 2, BTC,
+                    self.REF)
+        for kwargs in ({"oracle_spread_bps": "wide"},
+                       {"corroborated": "yes"},
+                       {"minute": -1},
+                       {"fix_delay_minutes": 31}):
+            with self.assertRaises(PerpError):
+                engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                            BTC, self.REF, **kwargs)
+            self.assertIsNone(engine.breaker_halt("mSPY"))
+        # Hour 10 on the tripping open = trip minute 600.
+        with self.assertRaises(PerpError):
+            engine.open("bob", "mSPY", "A", "short", VALUE, 2,
+                        BTC, self.REF, oracle_spread_bps=101,
+                        hour=10)
+        self.assertEqual(
+            engine.breaker_halt("mSPY")["since_minute"], 600)
+        out = engine.lift_breaker_halt("mSPY", 7, 660)
+        self.assertFalse(out["lifted"])
+        out = engine.lift_breaker_halt("mSPY", 7, 661)
+        self.assertTrue(out["lifted"])
         engine.conservation_check()

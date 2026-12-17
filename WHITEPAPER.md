@@ -464,9 +464,25 @@ schedules, declared at listing), never a universal constant;
 due time and window are caller inputs in the emulation, and
 the two must be reported together or not at all — a delay
 without its window judges nothing and is refused rather than
-silently accepted. With all three triggers wired, the next
-named slice is the halt-lifting rule (two consecutive clean
-rounds, ORACLE_SPEC §5) in the emulated books.
+silently accepted. A tripped trigger now latches a
+per-symbol halt in both books instead of refusing one
+mint/open and forgetting (ORACLE_SPEC §5): any of the three
+triggers latches, the uncorroborated >10% move included, so
+a later corroborated print still waits -- corroboration
+arriving after the trip is what clean rounds exist to prove.
+The halt lifts automatically after two consecutive clean
+oracle rounds reported to the book (disagreement strictly
+under 1% -- exactly 1% does not trip but is not clean --
+with a second source corroborating; any non-clean round or
+fresh tripping attempt resets the count, and mint/open
+attempts never count as rounds), or by a 7-of-11 oracle vote
+once the halt has lasted more than 1 hour (exactly 60
+minutes is not enough; a halt latched without a clock input
+fails closed for the vote). Exits and tier-mates never halt;
+a BTC-leg trip latches the attempted symbol, not yet the
+whole system. The next named slice is the same halt-lifting
+rule for the AMM pool, which still unhalts on a single
+accepted oracle update.
 
 ### 5.4 Corporate actions: price only — no income
 

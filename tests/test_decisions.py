@@ -381,5 +381,108 @@ class LaunchInsurancePauseBond(unittest.TestCase):
         self.assertEqual(D.challenge_bond_cents("A"), 50_00)
 
 
+class BreakerHaltLifting(unittest.TestCase):
+    """ORACLE_SPEC section 5 halt-lifting judges, hand literals:
+    clean is spread strictly under 100 bps with corroboration;
+    two consecutive clean rounds lift; a 7-of-11 vote lifts
+    only after strictly more than 60 minutes."""
+
+    def test_clean_round_boundary(self):
+        self.assertTrue(D.breaker_round_clean(99, True))
+        self.assertTrue(D.breaker_round_clean(0, True))
+        # Exactly 100 does not trip the breaker but is not
+        # clean ("back under 1%"); 101 trips and is not clean.
+        self.assertFalse(D.breaker_round_clean(100, True))
+        self.assertFalse(D.breaker_round_clean(101, True))
+        # No second source, no clean round, however tight.
+        self.assertFalse(D.breaker_round_clean(99, False))
+        self.assertFalse(D.breaker_round_clean(0, False))
+        for bad in (-1, True, 1.5, "wide", None):
+            with self.assertRaises(ValueError):
+                D.breaker_round_clean(bad, True)
+        for bad in (1, "yes", None):
+            with self.assertRaises(ValueError):
+                D.breaker_round_clean(99, bad)
+
+    def test_two_consecutive_clean_rounds_lift_dirty_resets(self):
+        record, out = D.breaker_halt_trip(
+            None, "oracle_disagreement", 1_000)
+        self.assertTrue(out["halted"])
+        self.assertFalse(out["already_halted"])
+        record, out = D.breaker_halt_round(record, 99, True)
+        self.assertEqual(out["clean_rounds"], 1)
+        self.assertFalse(out["lifted"])
+        # A dirty round resets the count to zero.
+        record, out = D.breaker_halt_round(record, 101, True)
+        self.assertEqual(out["clean_rounds"], 0)
+        record, out = D.breaker_halt_round(record, 99, True)
+        self.assertFalse(out["lifted"])
+        # Exactly 100 bps is not clean and resets again.
+        record, out = D.breaker_halt_round(record, 100, True)
+        self.assertEqual(out["clean_rounds"], 0)
+        record, out = D.breaker_halt_round(record, 50, True)
+        self.assertFalse(out["lifted"])
+        record, out = D.breaker_halt_round(record, 50, True)
+        self.assertTrue(out["lifted"])
+        self.assertFalse(out["halted"])
+        self.assertIsNone(record)
+        # Rounds with no halt are a no-op, not an error.
+        record, out = D.breaker_halt_round(None, 50, True)
+        self.assertIsNone(record)
+        self.assertFalse(out["lifted"])
+
+    def test_vote_lift_needs_seven_and_more_than_an_hour(self):
+        record, _ = D.breaker_halt_trip(None, "price_move", 1_000)
+        # 6 of 11 never lifts, however old the halt.
+        kept, out = D.breaker_halt_vote_lift(record, 6, 10_000)
+        self.assertFalse(out["lifted"])
+        self.assertIs(kept, record)
+        # Exactly 60 minutes is not "more than 1 hour".
+        kept, out = D.breaker_halt_vote_lift(record, 7, 1_060)
+        self.assertFalse(out["lifted"])
+        self.assertIs(kept, record)
+        # 61 minutes with 7 of 11 lifts.
+        gone, out = D.breaker_halt_vote_lift(record, 7, 1_061)
+        self.assertTrue(out["lifted"])
+        self.assertIsNone(gone)
+        # No halt, no lift; malformed votes raise.
+        gone, out = D.breaker_halt_vote_lift(None, 11, 10_000)
+        self.assertFalse(out["lifted"])
+        for bad in (-1, 12, True, 1.5):
+            with self.assertRaises(ValueError):
+                D.breaker_halt_vote_lift(record, bad, 2_000)
+        with self.assertRaises(ValueError):
+            D.breaker_halt_vote_lift(record, 7, -1)
+
+    def test_unknown_age_and_retrip_keep_original_clock(self):
+        # Latched without a clock: vote fails closed, clean
+        # rounds still lift.
+        record, _ = D.breaker_halt_trip(None, "settlement_fix",
+                                        None)
+        kept, out = D.breaker_halt_vote_lift(record, 11, 10**9)
+        self.assertFalse(out["lifted"])
+        self.assertIs(kept, record)
+        record, _ = D.breaker_halt_round(record, 99, True)
+        record, out = D.breaker_halt_round(record, 99, True)
+        self.assertTrue(out["lifted"])
+        # A re-trip resets clean rounds but keeps the first
+        # trigger and start minute, so trips cannot postpone
+        # the vote clock.
+        record, _ = D.breaker_halt_trip(None, "price_move", 1_000)
+        record, _ = D.breaker_halt_round(record, 99, True)
+        record, out = D.breaker_halt_trip(
+            record, "oracle_disagreement", 1_050)
+        self.assertTrue(out["already_halted"])
+        self.assertEqual(record["trigger"], "price_move")
+        self.assertEqual(record["since_minute"], 1_000)
+        self.assertEqual(record["clean_rounds"], 0)
+        gone, out = D.breaker_halt_vote_lift(record, 7, 1_061)
+        self.assertTrue(out["lifted"])
+        with self.assertRaises(ValueError):
+            D.breaker_halt_trip(None, "bad_trigger", 0)
+        with self.assertRaises(ValueError):
+            D.breaker_halt_trip(None, "price_move", -1)
+
+
 if __name__ == "__main__":
     unittest.main()

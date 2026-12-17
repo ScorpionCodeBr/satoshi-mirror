@@ -246,8 +246,7 @@ publication window (exactly at the window's end passes, one
 minute beyond halts; the window is per fix, declared at
 listing, and due time/window are caller inputs reported
 together or not at all). Corroboration overrides only the
-first trigger. Exits never halt. The halt-lifting rule below
-is not yet wired in the emulated books.
+first trigger. Exits never halt.
 
 **Redemption never halts for a circuit breaker alone:** a holder can
 always exit at the last good TWAP, minus the redeem fee. Halting mint
@@ -256,6 +255,27 @@ while keeping redeem open protects holders without trapping them.
 A halt is lifted automatically when two consecutive clean rounds pass
 (disagreement back under 1%, second source corroborating), or by a
 7-of-11 oracle vote if the halt lasts more than 1 hour.
+
+Wired in the emulated spot and perp books (2026-12-17): a
+tripped trigger latches a per-symbol halt -- any of the three
+triggers, the uncorroborated >10% move included, because "a
+halt" above follows the full trigger list and a later
+corroborated print is exactly what clean rounds exist to
+prove -- so later mints/opens for that symbol are refused
+however clean they look until the halt lifts. A clean round
+is reported to the book (`report_oracle_round`): spread
+strictly under 100 bps (exactly 100 does not trip, but is not
+"back under 1%" and does not count as clean) with a second
+source corroborating; any non-clean round, or a fresh
+tripping attempt, resets the count, and mint/open attempts
+never count as rounds. The vote (`lift_breaker_halt`) needs
+7-of-11 and strictly more than 60 minutes since the trip
+(exactly 60 is not enough); a halt latched without a clock
+input cannot prove its age and fails closed for the vote,
+while clean rounds still lift it. A BTC/USD-leg trip latches
+the attempted symbol; the system-wide BTC halt of section 7
+is not wired. Rounds, votes and the clock are caller inputs
+in the emulation, and each book latches separately.
 
 ## 6. Corporate-action oracle
 

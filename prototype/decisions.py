@@ -49,6 +49,25 @@ INSURANCE_TARGET_BPS = 500       # 5% of class supply (spot) / open notional (pe
 # halts minting/trading for that asset; redemption never halts.
 CIRCUIT_BREAKER_BPS = 1_000      # strictly more than 10% trips
 ORACLE_DISAGREEMENT_BPS = 100    # section 5.3: spread exceeding 1% halts
+# Halt-lifting rule (ORACLE_SPEC.md section 5): a tripped section
+# 5.3 trigger latches a per-symbol halt -- any of the three
+# triggers, the uncorroborated >10% move included, because the
+# spec's "a halt" follows the full trigger list and a later
+# corroborated print is exactly what clean rounds exist to
+# prove. The halt lifts automatically after two consecutive
+# clean oracle rounds (disagreement back UNDER 1% -- strictly
+# below 100 bps, so exactly 100 does not count as clean even
+# though it does not trip -- with a second source
+# corroborating), or by a 7-of-11 oracle vote once the halt has
+# lasted more than 1 hour (strictly: exactly 60 minutes is not
+# enough). Exits never halt.
+BREAKER_HALT_TRIGGERS = ("price_move", "btc_price_move",
+                         "oracle_disagreement",
+                         "btc_oracle_disagreement",
+                         "settlement_fix")
+BREAKER_HALT_CLEAN_ROUNDS = 2
+BREAKER_HALT_VOTE_THRESHOLD = 7      # of 11, as the asset halt
+BREAKER_HALT_VOTE_AFTER_MINUTES = 60  # strictly more than 1 hour
 INSURANCE_OVERFLOW_BPS = 750     # sweep above 7.5% to treasury
 # Perp replenishment (tribunal 2026-12-16, DECISIONS.md section 5):
 # 0.05% on opening and on voluntary closing notional, each side
@@ -339,6 +358,133 @@ def settlement_fix_tripped(minutes_since_due, window_minutes):
             raise ValueError(f"{name} must be a non-negative "
                              "integer number of minutes")
     return minutes_since_due > window_minutes
+
+
+def _check_minute(name, value, allow_none=False):
+    if value is None and allow_none:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer "
+                         "number of minutes")
+
+
+def breaker_halt_trip(record, trigger, minute):
+    """Latch (or re-trip) a section 5.3 circuit-breaker halt.
+
+    ``record`` is None or the dict a previous transition
+    returned (``trigger``, ``since_minute``, ``clean_rounds``).
+    ``minute`` is the caller's logical minute, or None when the
+    caller supplied no clock -- then the halt still latches and
+    clean rounds can lift it, but a vote lift can never prove
+    the halt lasted more than 1 hour and fails closed. A
+    re-trip while halted resets the clean-round count (the
+    tripping attempt is itself a dirty round) but keeps the
+    original trigger and start minute, so repeated trips
+    cannot postpone the vote-lift clock. Returns
+    ``(new_record, result)``.
+    """
+    if trigger not in BREAKER_HALT_TRIGGERS:
+        raise ValueError(f"unknown breaker trigger: {trigger!r}")
+    _check_minute("minute", minute, allow_none=True)
+    if record is None:
+        new = {"trigger": trigger, "since_minute": minute,
+               "clean_rounds": 0}
+        return new, {"halted": True, "already_halted": False,
+                     "trigger": trigger, "since_minute": minute,
+                     "clean_rounds": 0}
+    new = dict(record, clean_rounds=0)
+    return new, {"halted": True, "already_halted": True,
+                 "trigger": trigger,
+                 "since_minute": record["since_minute"],
+                 "clean_rounds": 0}
+
+
+def breaker_round_clean(spread_bps, corroborated):
+    """Whether an oracle round counts as clean (ORACLE_SPEC 5).
+
+    Clean means disagreement back under 1% -- strictly below
+    100 bps; exactly 100 does not trip the breaker but is not
+    clean either, so a symbol hovering at the boundary cannot
+    lift its halt -- and a second independent source
+    corroborating. Both inputs are the oracle layer's report
+    (caller inputs in the emulation).
+    """
+    if isinstance(spread_bps, bool) \
+            or not isinstance(spread_bps, int) or spread_bps < 0:
+        raise ValueError("spread_bps must be a non-negative "
+                         "integer number of basis points")
+    if not isinstance(corroborated, bool):
+        raise ValueError("corroborated must be a bool")
+    return spread_bps < ORACLE_DISAGREEMENT_BPS and corroborated
+
+
+def breaker_halt_round(record, spread_bps, corroborated):
+    """One reported oracle round against a latched halt.
+
+    Two consecutive clean rounds lift the halt automatically;
+    any non-clean round resets the count to zero. With no
+    active halt the round is a no-op (it neither pre-arms a
+    future lift nor is it an error). Returns
+    ``(new_record_or_None, result)``.
+    """
+    clean = breaker_round_clean(spread_bps, corroborated)
+    if record is None:
+        return None, {"halted": False, "clean": clean,
+                      "clean_rounds": 0, "lifted": False,
+                      "reason": "no active halt"}
+    if not clean:
+        new = dict(record, clean_rounds=0)
+        return new, {"halted": True, "clean": False,
+                     "clean_rounds": 0, "lifted": False,
+                     "reason": None}
+    count = record["clean_rounds"] + 1
+    if count >= BREAKER_HALT_CLEAN_ROUNDS:
+        return None, {"halted": False, "clean": True,
+                      "clean_rounds": count, "lifted": True,
+                      "reason": None}
+    new = dict(record, clean_rounds=count)
+    return new, {"halted": True, "clean": True,
+                 "clean_rounds": count, "lifted": False,
+                 "reason": None}
+
+
+def breaker_halt_vote_lift(record, attesting_operators, minute):
+    """Lift a latched halt by 7-of-11 vote after more than 1 hour.
+
+    The vote is the escape hatch for a halt whose oracle never
+    produces two clean rounds; the 1-hour wait (strictly more
+    than 60 minutes from the trip) keeps it from becoming the
+    routine path that bypasses the clean-round proof. The
+    operator count follows the codebase's attestation pattern
+    (a count of distinct operators, 0..11, as in the asset
+    halt). A halt latched without a clock cannot prove its
+    age and fails closed. Returns ``(new_record_or_None,
+    result)``; a refused lift returns the record unchanged.
+    """
+    if isinstance(attesting_operators, bool) \
+            or not isinstance(attesting_operators, int) \
+            or not 0 <= attesting_operators <= 11:
+        raise ValueError("attesting operators must be 0..11")
+    _check_minute("minute", minute)
+    result = {"lifted": False, "halted": record is not None,
+              "threshold": BREAKER_HALT_VOTE_THRESHOLD,
+              "reason": None}
+    if record is None:
+        result["reason"] = "no active halt"
+        return None, result
+    if attesting_operators < BREAKER_HALT_VOTE_THRESHOLD:
+        result["reason"] = "below 7-of-11"
+        return record, result
+    if record["since_minute"] is None:
+        result["reason"] = "halt start minute unknown"
+        return record, result
+    if minute - record["since_minute"] \
+            <= BREAKER_HALT_VOTE_AFTER_MINUTES:
+        result["reason"] = "halt has not lasted more than 1 hour"
+        return record, result
+    result.update(lifted=True, halted=False)
+    return None, result
 
 
 def insurance_overflow_cents(subfund_cents, asset_supply_cents):

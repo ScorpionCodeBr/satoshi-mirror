@@ -4812,6 +4812,36 @@
   no universal constant invented -- and the halt-lifting rule
   (two consecutive clean rounds, ORACLE_SPEC section 5) is
   the next named slice. 5 new Python tests (1,069 total).
+- Halt-lifting rule wired (2026-12-17): a tripped section 5.3
+  trigger refused one mint/open and was forgotten -- the next
+  clean-looking attempt proceeded, so the "halt" never halted
+  anything beyond a single call. Now any of the three
+  triggers (uncorroborated >10% move on either leg, >1%
+  disagreement on either leg, fix beyond its window) latches
+  a per-symbol halt in each emulated book: later mints/opens
+  for that symbol are refused (perp: before settle-on-open)
+  however clean they look, exits and tier-mates never halt.
+  The halt lifts automatically after two consecutive clean
+  oracle rounds reported to the book (`report_oracle_round`:
+  spread strictly under 100 bps -- exactly 100 does not trip
+  but is not clean -- with a second source corroborating; any
+  non-clean round or fresh tripping attempt resets the count,
+  mint/open attempts never count as rounds), or by a 7-of-11
+  oracle vote (`lift_breaker_halt`) once the halt has lasted
+  strictly more than 60 minutes (trip minute from the
+  mint/open `minute` input, else `hour` x 60, else unknown
+  and the vote fails closed). Judges in
+  `prototype/decisions.py` (`breaker_halt_trip` /
+  `breaker_halt_round` / `breaker_halt_vote_lift`);
+  malformed inputs refuse without latching. Existing breaker
+  tests that tripped then minted/opened now lift the halt
+  first -- the semantics change is the slice. Honest limits:
+  rounds, votes and the clock are caller inputs, each book
+  latches separately, a BTC-leg trip latches the attempted
+  symbol (the system-wide BTC halt, ORACLE_SPEC section 7, is
+  not wired), and the AMM pool still unhalts on a single
+  accepted oracle update -- the next named slice. 14 new
+  Python tests (1,083 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

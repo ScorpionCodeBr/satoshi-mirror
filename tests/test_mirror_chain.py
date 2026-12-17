@@ -15,6 +15,12 @@ BTC = 4_750_000      # US$ 47,500 in cents
 SPY = 68_000         # US$ 680 in cents
 VALUE = 1_000_000    # US$ 10,000 notional in cents
 
+def lift_breaker(book, symbol="mSPY"):
+    """Two consecutive clean rounds lift a latched halt."""
+    book.report_oracle_round(symbol, 99, True)
+    book.report_oracle_round(symbol, 99, True)
+
+
 
 class MintRedeem(unittest.TestCase):
     def setUp(self):
@@ -825,6 +831,9 @@ class CircuitBreaker(unittest.TestCase):
         # Reference is now 55,000; +10% exactly is 60,500.
         with self.assertRaises(MirrorChainError):
             self.chain.mint("carol", "mSPY", "A", VALUE, BTC, 60_501)
+        # The trip latched a halt (ORACLE_SPEC section 5); two
+        # clean rounds lift it before the boundary mint.
+        lift_breaker(self.chain)
         self.chain.mint("carol", "mSPY", "A", VALUE, BTC, 60_500)
         self.chain.conservation_check()
 
@@ -833,9 +842,14 @@ class CircuitBreaker(unittest.TestCase):
                   self.chain.insurance["A"], len(self.chain.events))
         with self.assertRaises(MirrorChainError):
             self.chain.mint("bob", "mSPY", "A", VALUE, BTC, 60_000)
+        # No position, fee or reference moved; the one change
+        # is the latched halt and its audit event.
         after = (len(self.chain.positions), self.chain.treasury,
                  self.chain.insurance["A"], len(self.chain.events))
-        self.assertEqual(before, after)
+        self.assertEqual(before[:3], after[:3])
+        self.assertEqual(after[3], before[3] + 1)
+        self.assertIsNotNone(self.chain.breaker_halt("mSPY"))
+        lift_breaker(self.chain)
         # Still judged against 50,000, not the refused 60,000:
         # 55,000 is exactly +10% and mints.
         self.chain.mint("bob", "mSPY", "A", VALUE, BTC, 55_000)
@@ -848,6 +862,7 @@ class CircuitBreaker(unittest.TestCase):
         # -10% exactly from 60,000 is 54,000; one cent below trips.
         with self.assertRaises(MirrorChainError):
             self.chain.mint("carol", "mSPY", "A", VALUE, BTC, 53_999)
+        lift_breaker(self.chain)
         self.chain.mint("carol", "mSPY", "A", VALUE, BTC, 54_000)
         self.chain.conservation_check()
 
@@ -889,6 +904,7 @@ class BtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(MirrorChainError):
             self.chain.mint("carol", "mSPY", "A", VALUE,
                             4_702_499, SPY)
+        lift_breaker(self.chain)
         self.chain.mint("carol", "mSPY", "A", VALUE, 4_702_500,
                         SPY)
         self.chain.conservation_check()
@@ -902,7 +918,10 @@ class BtcCircuitBreaker(unittest.TestCase):
                             5_700_000, SPY)
         after = (len(self.chain.positions), self.chain.treasury,
                  self.chain.insurance["A"], len(self.chain.events))
-        self.assertEqual(before, after)
+        # Only the latched halt (and its audit event) changed.
+        self.assertEqual(before[:3], after[:3])
+        self.assertEqual(after[3], before[3] + 1)
+        lift_breaker(self.chain)
         # Reference still 4,750,000: exactly +10% mints.
         self.chain.mint("bob", "mSPY", "A", VALUE, 5_225_000, SPY)
         self.chain.conservation_check()
@@ -911,13 +930,20 @@ class BtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(MirrorChainError):
             self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
                             SPY, corroborated=True)
-        # The BTC leg's own corroboration accepts and resets:
-        # -10% exactly from 5,700,000 is 5,130,000.
+        # The trip latched a halt: even the BTC leg's own
+        # corroboration cannot mint until it lifts.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
+                            SPY, btc_corroborated=True)
+        lift_breaker(self.chain)
+        # Now the BTC leg's own corroboration accepts and
+        # resets: -10% exactly from 5,700,000 is 5,130,000.
         self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000, SPY,
                         btc_corroborated=True)
         with self.assertRaises(MirrorChainError):
             self.chain.mint("carol", "mSPY", "A", VALUE,
                             5_129_999, SPY)
+        lift_breaker(self.chain)
         self.chain.mint("carol", "mSPY", "A", VALUE, 5_130_000,
                         SPY)
         self.chain.conservation_check()
@@ -972,8 +998,11 @@ class OracleDisagreementBreaker(unittest.TestCase):
             with self.assertRaises(MirrorChainError):
                 self.chain.mint_short("carol", "mSPY", "A", VALUE,
                                       BTC, SPY, **kwargs)
-        self.assertEqual(before, (len(self.chain.positions),
-                                  len(self.chain.events)))
+        # Positions untouched; each tripping attempt appended
+        # a halt audit event (the first latches, the rest
+        # re-trip).
+        self.assertEqual(before[0], len(self.chain.positions))
+        self.assertEqual(len(self.chain.events), before[1] + 4)
         self.chain.conservation_check()
 
     def test_corroboration_never_overrides_disagreement(self):
@@ -1019,8 +1048,8 @@ class SettlementFixBreaker(unittest.TestCase):
             with self.assertRaises(MirrorChainError):
                 mint("carol", "mSPY", "A", VALUE, BTC, SPY,
                      fix_delay_minutes=31, fix_window_minutes=30)
-        self.assertEqual(before, (len(self.chain.positions),
-                                  len(self.chain.events)))
+        self.assertEqual(before[0], len(self.chain.positions))
+        self.assertEqual(len(self.chain.events), before[1] + 2)
         self.chain.conservation_check()
 
     def test_corroboration_never_overrides_missing_fix(self):
@@ -1050,4 +1079,149 @@ class SettlementFixBreaker(unittest.TestCase):
         # Redemption takes no fix input and is never halted.
         pid = next(iter(self.chain.positions))
         self.assertGreater(self.chain.redeem(pid, 100, BTC, SPY), 0)
+        self.chain.conservation_check()
+
+
+class BreakerHaltLifting(unittest.TestCase):
+    """ORACLE_SPEC section 5: a tripped trigger latches a
+    per-symbol halt; two consecutive clean rounds (spread
+    strictly under 100 bps, second source corroborating) lift
+    it, or a 7-of-11 vote after more than 1 hour. Exits never
+    halt; tier-mates keep minting."""
+
+    def setUp(self):
+        self.chain = MirrorChain()
+        self.pid = self.chain.mint("alice", "mSPY", "A", VALUE,
+                                   BTC, SPY)
+
+    def trip_disagreement(self, **kwargs):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                            oracle_spread_bps=101, **kwargs)
+
+    def test_halt_latches_until_two_clean_rounds(self):
+        self.trip_disagreement()
+        halt = self.chain.breaker_halt("mSPY")
+        self.assertEqual(halt["trigger"], "oracle_disagreement")
+        self.assertEqual(halt["clean_rounds"], 0)
+        # A clean-looking mint (and short) is still refused,
+        # mutating nothing.
+        before = (len(self.chain.positions),
+                  len(self.chain.events), self.chain.treasury)
+        for mint in (self.chain.mint, self.chain.mint_short):
+            with self.assertRaises(MirrorChainError):
+                mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                     corroborated=True, oracle_spread_bps=0)
+        self.assertEqual(before, (len(self.chain.positions),
+                                  len(self.chain.events),
+                                  self.chain.treasury))
+        # One clean round is not enough.
+        out = self.chain.report_oracle_round("mSPY", 99, True)
+        self.assertEqual(out["clean_rounds"], 1)
+        self.assertFalse(out["lifted"])
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        # Exactly 100 bps is not clean: the count resets.
+        out = self.chain.report_oracle_round("mSPY", 100, True)
+        self.assertEqual(out["clean_rounds"], 0)
+        self.chain.report_oracle_round("mSPY", 99, True)
+        # No corroboration is not clean either.
+        out = self.chain.report_oracle_round("mSPY", 99, False)
+        self.assertEqual(out["clean_rounds"], 0)
+        self.chain.report_oracle_round("mSPY", 99, True)
+        out = self.chain.report_oracle_round("mSPY", 99, True)
+        self.assertTrue(out["lifted"])
+        self.assertIsNone(self.chain.breaker_halt("mSPY"))
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.conservation_check()
+
+    def test_exits_and_tier_mates_never_halt(self):
+        self.trip_disagreement()
+        # Tier-mate mints; the halt is per symbol.
+        self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, 999_999)
+        # Top-up and redeem run during the halt.
+        self.chain.top_up(self.pid, Fraction(1, 100))
+        self.assertGreater(
+            self.chain.redeem(self.pid, 100, BTC, SPY), 0)
+        # Liquidation too: asset doubles, ratio falls to ~90%,
+        # below the 150% line, and the keeper can still act.
+        out = self.chain.liquidate(self.pid, BTC, SPY * 2)
+        self.assertTrue(out["full"])
+        self.assertGreater(out["keeper_cents"], 0)
+        self.assertIsNotNone(self.chain.breaker_halt("mSPY"))
+        self.chain.conservation_check()
+
+    def test_price_move_and_fix_trips_also_latch(self):
+        # Uncorroborated +20% print latches; a later corroborated
+        # mint at the same print still waits for clean rounds.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC,
+                            SPY * 6 // 5)
+        self.assertEqual(self.chain.breaker_halt("mSPY")["trigger"],
+                         "price_move")
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC,
+                            SPY * 6 // 5, corroborated=True)
+        lift_breaker(self.chain)
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC,
+                        SPY * 6 // 5, corroborated=True)
+        # A missing fix latches the same way.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("carol", "mSPY", "A", VALUE, BTC,
+                            SPY * 6 // 5, fix_delay_minutes=31,
+                            fix_window_minutes=30)
+        self.assertEqual(self.chain.breaker_halt("mSPY")["trigger"],
+                         "settlement_fix")
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("carol", "mSPY", "A", VALUE, BTC,
+                            SPY * 6 // 5)
+        lift_breaker(self.chain)
+        self.chain.mint("carol", "mSPY", "A", VALUE, BTC,
+                        SPY * 6 // 5)
+        self.chain.conservation_check()
+
+    def test_vote_lift_after_more_than_an_hour(self):
+        self.trip_disagreement(minute=1_000)
+        # 6 of 11 never lifts; 7 at exactly +60 does not either.
+        out = self.chain.lift_breaker_halt("mSPY", 6, 2_000)
+        self.assertFalse(out["lifted"])
+        out = self.chain.lift_breaker_halt("mSPY", 7, 1_060)
+        self.assertFalse(out["lifted"])
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        out = self.chain.lift_breaker_halt("mSPY", 7, 1_061)
+        self.assertTrue(out["lifted"])
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.conservation_check()
+
+    def test_unknown_age_vote_fails_closed_hour_sets_clock(self):
+        # No minute/hour on the trip: age unprovable, vote
+        # refused however late; clean rounds still lift.
+        self.trip_disagreement()
+        out = self.chain.lift_breaker_halt("mSPY", 11, 10**9)
+        self.assertFalse(out["lifted"])
+        lift_breaker(self.chain)
+        # An hour input sets the trip minute (hour 10 = 600).
+        self.trip_disagreement(hour=10)
+        self.assertEqual(
+            self.chain.breaker_halt("mSPY")["since_minute"], 600)
+        out = self.chain.lift_breaker_halt("mSPY", 7, 660)
+        self.assertFalse(out["lifted"])
+        out = self.chain.lift_breaker_halt("mSPY", 7, 661)
+        self.assertTrue(out["lifted"])
+        self.chain.conservation_check()
+
+    def test_malformed_inputs_never_latch(self):
+        for kwargs in ({"oracle_spread_bps": "wide"},
+                       {"corroborated": "yes"},
+                       {"minute": -1},
+                       {"fix_delay_minutes": 31}):
+            with self.assertRaises(MirrorChainError):
+                self.chain.mint("bob", "mSPY", "A", VALUE, BTC,
+                                SPY, **kwargs)
+            self.assertIsNone(self.chain.breaker_halt("mSPY"))
+        # A round reported with no halt is a no-op.
+        out = self.chain.report_oracle_round("mSPY", 99, True)
+        self.assertFalse(out["lifted"])
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
         self.chain.conservation_check()

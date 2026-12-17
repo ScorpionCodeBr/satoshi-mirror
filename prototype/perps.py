@@ -189,6 +189,27 @@ Mechanics modelled:
   Exits never halt. Honest limit: due time and window are
   caller inputs (both ``None`` = unreported); the window is
   per fix, declared at listing.
+- Halt-lifting rule (ORACLE_SPEC.md section 5, mirroring the
+  spot book): a tripped section 5.3 trigger -- any of the
+  three, the uncorroborated >10% move included -- latches a
+  per-symbol halt instead of refusing one open and forgetting:
+  later opens (long or short) for that symbol are refused
+  before settle-on-open, however clean they look, until the
+  halt lifts. It lifts automatically after two consecutive
+  clean oracle rounds reported through ``report_oracle_round``
+  (spread strictly under 100 bps -- exactly 100 is not clean
+  -- with a second source corroborating; any non-clean round,
+  or a fresh tripping attempt, resets the count), or by a
+  7-of-11 oracle vote (``lift_breaker_halt``) once the halt
+  has lasted more than 1 hour. The trip minute is the open's
+  ``minute`` input, else ``hour`` x 60. A BTC-leg trip latches
+  the attempted symbol (the system-wide BTC halt of
+  ORACLE_SPEC section 7 is not wired); tier-mates keep
+  opening, and close, top-up, liquidation, settlement and
+  funding never consult the halt. Judges in ``decisions.py``.
+  Honest limits: rounds, votes and the clock are caller
+  inputs; the halt is per book (a perp halt does not halt the
+  spot book).
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
@@ -311,6 +332,10 @@ class PerpEngine:
         # BTC/USD breaker reference: last accepted open's BTC
         # print, global across symbols. Exits never move it.
         self._breaker_btc_ref_cents = None
+        # Latched section 5.3 circuit-breaker halts:
+        # symbol -> decisions halt record (trigger, since_minute,
+        # clean_rounds). Exits never consult this.
+        self._breaker_halts = {}
         self.unallocated_haircut = Fraction(0)  # qBTC, see liquidate
         self._in = Fraction(0)
         self._out = Fraction(0)
@@ -614,6 +639,80 @@ class PerpEngine:
             self.events.append(result)
         return result
 
+    def breaker_halt(self, symbol):
+        """Latched section 5.3 halt record for a symbol, or None."""
+        record = self._breaker_halts.get(symbol)
+        return None if record is None else dict(record)
+
+    def _trip_breaker(self, symbol, trigger, minute, message):
+        """Latch the symbol's halt, audit it, refuse the open."""
+        record, result = D.breaker_halt_trip(
+            self._breaker_halts.get(symbol), trigger, minute)
+        self._breaker_halts[symbol] = record
+        self.events.append({"kind": "breaker_halt",
+                            "symbol": symbol, **result})
+        raise PerpError(
+            message + "; halt latched until two consecutive "
+            "clean oracle rounds or a 7-of-11 vote after "
+            "1 hour (ORACLE_SPEC.md section 5)")
+
+    def report_oracle_round(self, symbol, spread_bps, corroborated):
+        """Report one oracle round against a latched halt.
+
+        A clean round (spread strictly under 100 bps and a
+        second source corroborating) advances the count; two
+        consecutive clean rounds lift the halt automatically.
+        Any non-clean round resets the count. With no active
+        halt this is a no-op. Open attempts never count as
+        rounds -- the oracle layer reports rounds, a minter
+        cannot lift its own halt by trying.
+        """
+        if not isinstance(symbol, str) or not symbol:
+            raise PerpError("symbol must be a non-empty name")
+        try:
+            record, result = D.breaker_halt_round(
+                self._breaker_halts.get(symbol), spread_bps,
+                corroborated)
+        except ValueError as exc:
+            raise PerpError(str(exc)) from exc
+        if symbol in self._breaker_halts:
+            if record is None:
+                del self._breaker_halts[symbol]
+            else:
+                self._breaker_halts[symbol] = record
+            self.events.append({"kind": "oracle_round",
+                                "symbol": symbol,
+                                "spread_bps": spread_bps,
+                                "corroborated": corroborated,
+                                **result})
+        return {"kind": "oracle_round", "symbol": symbol,
+                "spread_bps": spread_bps,
+                "corroborated": corroborated, **result}
+
+    def lift_breaker_halt(self, symbol, attesting_operators, minute):
+        """Lift a latched halt by 7-of-11 vote after >1 hour.
+
+        The escape hatch when the oracle never produces two
+        clean rounds; exactly 60 minutes is not enough, and a
+        halt latched without a clock cannot prove its age. A
+        refused lift mutates nothing.
+        """
+        if not isinstance(symbol, str) or not symbol:
+            raise PerpError("symbol must be a non-empty name")
+        try:
+            record, result = D.breaker_halt_vote_lift(
+                self._breaker_halts.get(symbol),
+                attesting_operators, minute)
+        except ValueError as exc:
+            raise PerpError(str(exc)) from exc
+        out = {"kind": "breaker_halt_lift", "symbol": symbol,
+               "attesting_operators": attesting_operators,
+               "minute": minute, **result}
+        if result["lifted"]:
+            del self._breaker_halts[symbol]
+            self.events.append(out)
+        return out
+
     def record_oracle_print(self, asset_class, symbol, hour):
         """Record a verified oracle print; lifts staleness settlement.
 
@@ -888,7 +987,8 @@ class PerpEngine:
              leverage, btc_usd_cents, asset_usd_cents, hour=0,
              corroborated=False, btc_corroborated=False,
              oracle_spread_bps=None, btc_spread_bps=None,
-             fix_delay_minutes=None, fix_window_minutes=None):
+             fix_delay_minutes=None, fix_window_minutes=None,
+             minute=None):
         """Post decided margin and open a long/short perp.
 
         Margin is supplied from outside and booked as inflow.
@@ -898,7 +998,9 @@ class PerpEngine:
         elapsed / ex-date drop); ``btc_corroborated`` is the
         same input for the BTC/USD margin leg. Both must be
         bools, a truthy string must not silently disable a
-        breaker. Returns the new position id.
+        breaker. ``minute`` is the logical minute a tripped
+        breaker latches its halt at (else ``hour`` x 60).
+        Returns the new position id.
         """
         D._check_class(asset_class)
         if asset_class in self._closed_classes:
@@ -921,12 +1023,40 @@ class PerpEngine:
                 "opening halted until a fresh verified oracle "
                 "print, exits open")
         self._check_prices(btc_usd_cents, asset_usd_cents)
+        # Validate every breaker input (and the order itself)
+        # before judging any trigger: a malformed input refuses
+        # the open but must never latch a halt. A well-formed
+        # tripping input latches the symbol's halt
+        # (ORACLE_SPEC section 5), before settle-on-open.
         if not isinstance(corroborated, bool) \
                 or not isinstance(btc_corroborated, bool):
             raise PerpError(
                 "corroborated and btc_corroborated must be bools")
-        for label, spread in (("oracle", oracle_spread_bps),
-                              ("BTC/USD oracle", btc_spread_bps)):
+        if minute is not None and (isinstance(minute, bool)
+                                   or not isinstance(minute, int)
+                                   or minute < 0):
+            raise PerpError(
+                "minute must be a non-negative integer")
+        if side not in ("long", "short"):
+            raise PerpError(f"unknown side: {side!r}")
+        if notional_cents <= 0:
+            raise PerpError("notional must be positive")
+        if not isinstance(leverage, int) or isinstance(leverage, bool):
+            raise PerpError("leverage must be an integer")
+        try:
+            margin_cents = D.perp_margin_cents(
+                notional_cents, asset_class, leverage)
+        except ValueError as exc:
+            raise PerpError(str(exc)) from exc
+        trip_minute = minute if minute is not None else (
+            hour * 60 if isinstance(hour, int)
+            and not isinstance(hour, bool) and hour >= 0 else None)
+        trips = []
+        for trigger, label, spread in (
+                ("oracle_disagreement", "oracle",
+                 oracle_spread_bps),
+                ("btc_oracle_disagreement", "BTC/USD oracle",
+                 btc_spread_bps)):
             if spread is None:
                 continue
             try:
@@ -934,10 +1064,11 @@ class PerpEngine:
             except ValueError as exc:
                 raise PerpError(str(exc)) from exc
             if tripped:
-                raise PerpError(
+                trips.append((
+                    trigger,
                     f"{label} disagreement {spread} bps exceeds "
                     f"1%; circuit breaker halts opening, exits "
-                    f"open (WHITEPAPER.md section 5.3)")
+                    f"open (WHITEPAPER.md section 5.3)"))
         if (fix_delay_minutes is None) \
                 != (fix_window_minutes is None):
             raise PerpError(
@@ -950,13 +1081,14 @@ class PerpEngine:
             except ValueError as exc:
                 raise PerpError(str(exc)) from exc
             if fix_tripped:
-                raise PerpError(
+                trips.append((
+                    "settlement_fix",
                     f"{symbol} settlement fix is "
                     f"{fix_delay_minutes} minutes past due, "
                     f"beyond its {fix_window_minutes}-minute "
                     "publication window; circuit breaker halts "
                     "opening, exits open "
-                    "(WHITEPAPER.md section 5.3)")
+                    "(WHITEPAPER.md section 5.3)"))
         reference = self._breaker_ref_cents.get(symbol)
         if reference is not None and not corroborated:
             try:
@@ -965,13 +1097,14 @@ class PerpEngine:
             except ValueError as exc:
                 raise PerpError(str(exc)) from exc
             if tripped:
-                raise PerpError(
-                    f"{symbol} print {asset_usd_cents} cents moved "
-                    f"more than 10% from the last accepted open "
-                    f"print {reference} cents without "
+                trips.append((
+                    "price_move",
+                    f"{symbol} print {asset_usd_cents} cents "
+                    "moved more than 10% from the last accepted "
+                    f"open print {reference} cents without "
                     "corroboration; circuit breaker halts "
                     "opening, exits open "
-                    "(WHITEPAPER.md section 5.3)")
+                    "(WHITEPAPER.md section 5.3)"))
         btc_reference = self._breaker_btc_ref_cents
         if btc_reference is not None and not btc_corroborated:
             try:
@@ -980,24 +1113,26 @@ class PerpEngine:
             except ValueError as exc:
                 raise PerpError(str(exc)) from exc
             if btc_tripped:
-                raise PerpError(
+                trips.append((
+                    "btc_price_move",
                     f"BTC/USD print {btc_usd_cents} cents moved "
-                    f"more than 10% from the last accepted open "
+                    "more than 10% from the last accepted open "
                     f"print {btc_reference} cents without "
                     "corroboration; circuit breaker halts "
                     "opening, exits open "
-                    "(WHITEPAPER.md section 5.3)")
-        if side not in ("long", "short"):
-            raise PerpError(f"unknown side: {side!r}")
-        if notional_cents <= 0:
-            raise PerpError("notional must be positive")
-        if not isinstance(leverage, int) or isinstance(leverage, bool):
-            raise PerpError("leverage must be an integer")
-        try:
-            margin_cents = D.perp_margin_cents(
-                notional_cents, asset_class, leverage)
-        except ValueError as exc:
-            raise PerpError(str(exc)) from exc
+                    "(WHITEPAPER.md section 5.3)"))
+        if trips:
+            trigger, message = trips[0]
+            self._trip_breaker(symbol, trigger, trip_minute,
+                               message)
+        halt = self._breaker_halts.get(symbol)
+        if halt is not None:
+            raise PerpError(
+                f"{symbol} is under a latched circuit-breaker "
+                f"halt ({halt['trigger']}); opening halted until "
+                "two consecutive clean oracle rounds or a "
+                "7-of-11 vote after 1 hour, exits open "
+                "(ORACLE_SPEC.md section 5)")
         cap = self.oi_caps[asset_class]
         if cap is not None:
             projected = self._projected_matched_cents(
