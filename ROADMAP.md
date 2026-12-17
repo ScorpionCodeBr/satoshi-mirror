@@ -4623,6 +4623,22 @@
   closure BTC print can understate (bounded by the cap and
   100% retention, not eliminated). 5 new Python tests
   (1,006 total).
+- Reversible asset halt, stage one (2026-12-16, tribunal
+  adopting the emergency-closure dissent, DECISIONS.md section
+  5): 7-of-11 operators, a qualifying trigger and anchored
+  evidence halt ONE symbol's spot mints / perp opens and perp
+  funding for 72 logical hours while a 9-of-11 closure vote
+  assembles -- tier-mates keep minting/opening, unlike the
+  global pause, and redeem/close/top-up/liquidation never
+  halt. The same 7-of-11 lifts it early, expiry is automatic,
+  and at most two extensions with renewed evidence are allowed
+  (216 hours per episode; a re-halt inside the 72-hour
+  cooldown after expiry or a lift counts as an extension), so
+  7 operators can never make a halt permanent: escalate to
+  9-of-11 closure or let it lapse. Honest limits: triggers are
+  attestations, and a mint call without a logical hour cannot
+  prove expiry, so it fails closed for that symbol only.
+  4 new Python tests (1,010 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

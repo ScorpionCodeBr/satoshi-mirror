@@ -420,6 +420,50 @@ hardware, a supplier, a regulator, or any external actor.
   `prototype/mirror_chain.py` and `prototype/perps.py`,
   parameters in `prototype/decisions.py`).
 
+- **Reversible asset halt, stage one (tribunal 2026-12-16,
+  adopting the emergency-closure round's recorded dissent):
+  7-of-11 operators, a qualifying trigger (the closure
+  triggers) and an anchored evidence hash halt one symbol --
+  spot mints (long and short), perp opens and perp funding --
+  for 72 logical hours while a 9-of-11 closure vote
+  assembles.** The gap it closes: before it, the only 7-of-11
+  instrument was the section 6 global pause, so stopping one
+  fraudulent or dead-oracle symbol from minting to new
+  entrants meant halting every asset's minting, and the only
+  symbol-scoped instrument was irreversible closure at 9.
+  Scope is the symbol only: tier-mates keep minting/opening,
+  redeem, perp close, top-up, liquidation and forced exit
+  never halt, and nothing is force-settled. Reversibility is
+  symmetric: the same 7-of-11 lifts it early (a false alarm
+  must not need a higher bar to undo than to declare, unlike
+  the quantum pause whose resume bar is 9), expiry is
+  automatic at 72 hours with no vote, and at most two
+  extensions with renewed evidence are allowed -- 216 hours
+  per episode at most, with a re-halt inside the 72-hour
+  cooldown after expiry or a lift counting as an extension,
+  so 7 operators can never keep a symbol halted indefinitely
+  by re-declaring: past the cap the choice is 9-of-11 closure
+  or the halt lapses. Numbers: declared at hour 100, the halt
+  runs to 172, extensions to 244 and 316, a third declaration
+  at 250 or a cooldown re-halt at 350 is refused, and a fresh
+  episode may start at 388. Rejected: resume at 9 (above);
+  unlimited 7-of-11 extensions (a permanent censorship switch
+  at the lower bar); class-scoped stage one (the global pause
+  already covers the all-mint case, and halting healthy
+  tier-mates is the harm being removed); halting exits or
+  funding-free perp opens (funding halts with opens, as in
+  settlement, so a stale premium cannot bleed margin while
+  the symbol is suspect). Honest limits: triggers are
+  attestations the evidence hash makes auditable, not true;
+  a mint call without a logical hour cannot prove expiry and
+  fails closed for that symbol only; the halt buys vote time,
+  it does not repair a dead oracle. Coded in
+  `prototype/decisions.py` (`asset_halt_transition` /
+  `asset_halt_lift`) and both engines
+  (`declare_asset_halt` / `lift_asset_halt`). The remaining
+  recorded dissent is the 90-day oracle-staleness fallback if
+  operators themselves die.
+
 ## 6. qBTC emergency pause
 
 - **Proponent:** Give the operator set a pause switch for a quantum

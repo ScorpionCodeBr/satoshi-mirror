@@ -97,6 +97,24 @@ EMERGENCY_CLOSURE_NEVER_HALTS = ("redeem", "burn", "perp_close",
 DUST_TAIL_SETTLEMENT_HOURS = 180 * 24   # 4,320 logical hours
 DUST_TAIL_MAX_CENTS = 1_000_00          # US$ 1,000 aggregate
 DUST_TAIL_RESERVE_BPS = 10_000          # retain 100% of the dust
+# Reversible asset halt, stage one (tribunal 2026-12-16, adopting
+# the emergency-closure round's recorded dissent): 7-of-11 plus a
+# qualifying trigger and anchored evidence halt ONE symbol for
+# 72 hours while a 9-of-11 closure vote assembles -- unlike the
+# section 6 pause, tier-mates keep minting/opening. The same
+# 7-of-11 lifts it (a false alarm must not need a higher bar to
+# undo than to declare), expiry is automatic, and at most two
+# extensions with renewed evidence are allowed, so 7 operators
+# can never halt a symbol for more than 216 hours in one episode
+# (a re-halt inside the 72-hour cooldown after expiry or a lift
+# counts as an extension, not a fresh episode): beyond that the
+# choice is 9-of-11 closure or the halt lapses. Exits never halt.
+ASSET_HALT_THRESHOLD = 7        # of 11, to declare or lift
+ASSET_HALT_HOURS = 72
+ASSET_HALT_MAX_EXTENSIONS = 2   # 72 + 2 x 72 = 216 hours at most
+ASSET_HALT_COOLDOWN_HOURS = 72
+ASSET_HALT_HALTS = ("masset_mint", "perp_open", "perp_funding")
+ASSET_HALT_NEVER_HALTS = EMERGENCY_CLOSURE_NEVER_HALTS
 
 # 6. qBTC emergency pause.
 PAUSE_TRIGGERS = ("ec_break_demonstrated", "unexplained_vault_spend",
@@ -369,6 +387,99 @@ def closure_decision(trigger, attesting_operators, evidence_hash):
             "halts": EMERGENCY_CLOSURE_HALTS if declared else (),
             "never_halts": EMERGENCY_CLOSURE_NEVER_HALTS,
             "threshold": EMERGENCY_CLOSURE_THRESHOLD}
+
+
+def _check_operators_and_evidence(attesting_operators, evidence_hash):
+    if isinstance(attesting_operators, bool) \
+            or not isinstance(attesting_operators, int) \
+            or not 0 <= attesting_operators <= 11:
+        raise ValueError("attesting operators must be 0..11")
+    if not isinstance(evidence_hash, str) \
+            or len(evidence_hash) != 64 \
+            or any(c not in "0123456789abcdef" for c in evidence_hash):
+        raise ValueError("evidence hash must be 64 lowercase hex")
+
+
+def asset_halt_transition(record, trigger, attesting_operators,
+                          evidence_hash, hour):
+    """One reversible asset-halt declaration against prior state.
+
+    ``record`` is None or the dict a previous transition returned
+    (``until_hour``, ``extensions``, ``evidence_hash``). Returns
+    ``(new_record, result)``; a refused declaration returns the
+    record unchanged. Extensions need renewed evidence and are
+    capped (see the constants above), so a 7-of-11 halt can
+    never become permanent by re-declaration: escalate to the
+    9-of-11 closure or let it lapse.
+    """
+    _check_operators_and_evidence(attesting_operators, evidence_hash)
+    if isinstance(hour, bool) or not isinstance(hour, int) or hour < 0:
+        raise ValueError("hour must be a non-negative integer")
+    result = {"declared": False, "extension": False,
+              "until_hour": None if record is None
+              else record["until_hour"],
+              "extensions": 0 if record is None
+              else record["extensions"],
+              "halts": (), "never_halts": ASSET_HALT_NEVER_HALTS,
+              "threshold": ASSET_HALT_THRESHOLD, "reason": None}
+    if trigger not in EMERGENCY_CLOSURE_TRIGGERS:
+        result["reason"] = "unknown trigger"
+        return record, result
+    if attesting_operators < ASSET_HALT_THRESHOLD:
+        result["reason"] = "below 7-of-11"
+        return record, result
+    if record is not None and hour < record["until_hour"] \
+            + ASSET_HALT_COOLDOWN_HOURS:
+        # Still halted, or inside the cooldown after expiry/lift:
+        # this is an extension of the same episode.
+        if record["extensions"] >= ASSET_HALT_MAX_EXTENSIONS:
+            result["reason"] = "extension cap reached; escalate " \
+                "to 9-of-11 closure or let the halt lapse"
+            return record, result
+        if evidence_hash == record["evidence_hash"]:
+            result["reason"] = "extension needs renewed evidence"
+            return record, result
+        until = max(record["until_hour"], hour) + ASSET_HALT_HOURS
+        new = {"until_hour": until,
+               "extensions": record["extensions"] + 1,
+               "evidence_hash": evidence_hash, "trigger": trigger}
+        result.update(declared=True, extension=True,
+                      until_hour=until,
+                      extensions=new["extensions"],
+                      halts=ASSET_HALT_HALTS)
+        return new, result
+    new = {"until_hour": hour + ASSET_HALT_HOURS, "extensions": 0,
+           "evidence_hash": evidence_hash, "trigger": trigger}
+    result.update(declared=True, until_hour=new["until_hour"],
+                  extensions=0, halts=ASSET_HALT_HALTS)
+    return new, result
+
+
+def asset_halt_lift(record, attesting_operators, evidence_hash, hour):
+    """Lift a reversible asset halt early; same 7-of-11 bar.
+
+    The record is kept with ``until_hour`` moved to the lift
+    hour, so an immediate re-halt counts against the episode's
+    extension cap instead of starting a fresh 216 hours.
+    Returns ``(new_record, result)``.
+    """
+    _check_operators_and_evidence(attesting_operators, evidence_hash)
+    if isinstance(hour, bool) or not isinstance(hour, int) or hour < 0:
+        raise ValueError("hour must be a non-negative integer")
+    result = {"lifted": False,
+              "until_hour": None if record is None
+              else record["until_hour"],
+              "never_halts": ASSET_HALT_NEVER_HALTS,
+              "threshold": ASSET_HALT_THRESHOLD, "reason": None}
+    if record is None or hour >= record["until_hour"]:
+        result["reason"] = "no active halt"
+        return record, result
+    if attesting_operators < ASSET_HALT_THRESHOLD:
+        result["reason"] = "below 7-of-11"
+        return record, result
+    new = dict(record, until_hour=hour, evidence_hash=evidence_hash)
+    result.update(lifted=True, until_hour=hour)
+    return new, result
 
 
 def listing_bond_sats(asset_class, btc_usd_cents):

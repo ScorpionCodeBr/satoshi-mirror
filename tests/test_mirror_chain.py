@@ -585,3 +585,54 @@ class EmergencyClosure(unittest.TestCase):
         self.assertEqual(self.chain.insurance["A"], 0)
         self.assertEqual(self.chain.treasury * BTC, 154_000)
         self.chain.conservation_check()
+
+
+class ReversibleAssetHalt(unittest.TestCase):
+    """Stage-one 7-of-11 symbol halt: tier-mates mint, exits open."""
+
+    def test_halt_scopes_to_symbol_and_expires(self):
+        chain = MirrorChain()
+        pid = chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY,
+                         hour=0)
+        out = chain.declare_asset_halt(
+            "A", "mSPY", "oracle_dead", 7, "a" * 64, hour=10)
+        self.assertTrue(out["declared"])
+        self.assertEqual(out["until_hour"], 82)
+        # Halted symbol refuses long and short, with or without
+        # an hour (no hour cannot prove expiry); tier-mate mints.
+        with self.assertRaises(MirrorChainError):
+            chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY, hour=11)
+        with self.assertRaises(MirrorChainError):
+            chain.mint_short("bob", "mSPY", "A", VALUE, BTC, SPY)
+        chain.mint("bob", "mAAPL", "A", VALUE, BTC, SPY, hour=11)
+        # Exits never halt: top-up and full redeem during halt.
+        chain.top_up(pid, Fraction(1, 100))
+        paid = chain.redeem(pid, VALUE, BTC, SPY, hour=12)
+        self.assertGreater(paid, 0)
+        # 6-of-11 cannot lift; 7-of-11 lifts, minting resumes.
+        self.assertFalse(chain.lift_asset_halt(
+            "A", "mSPY", 6, "b" * 64, hour=20)["lifted"])
+        self.assertTrue(chain.lift_asset_halt(
+            "A", "mSPY", 7, "b" * 64, hour=20)["lifted"])
+        chain.mint("carol", "mSPY", "A", VALUE, BTC, SPY, hour=21)
+        chain.conservation_check()
+
+    def test_expiry_and_escalation_to_closure(self):
+        chain = MirrorChain()
+        chain.declare_asset_halt("A", "mSPY", "listing_fraud", 7,
+                                 "a" * 64, hour=0)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("a", "mSPY", "A", VALUE, BTC, SPY, hour=71)
+        # Automatic expiry at hour 72: no lift vote needed.
+        chain.mint("a", "mSPY", "A", VALUE, BTC, SPY, hour=72)
+        # Escalation: 9-of-11 closure supersedes a live halt.
+        chain.declare_asset_halt("A", "mAAPL", "oracle_dead", 8,
+                                 "a" * 64, hour=80)
+        out = chain.declare_emergency_closure(
+            "A", "oracle_dead", 9, "c" * 64, symbol="mAAPL",
+            hour=90)
+        self.assertTrue(out["declared"])
+        with self.assertRaises(MirrorChainError):
+            chain.mint("a", "mAAPL", "A", VALUE, BTC, SPY,
+                       hour=10_000)
+        chain.conservation_check()

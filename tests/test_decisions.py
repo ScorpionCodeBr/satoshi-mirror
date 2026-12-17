@@ -294,6 +294,63 @@ class LaunchInsurancePauseBond(unittest.TestCase):
         with self.assertRaises(ValueError):
             D.closure_decision("oracle_dead", 12, evidence)
 
+    def test_asset_halt_seven_of_eleven_capped_extensions(self):
+        # Hand literals: declared at hour 100 -> until 172; two
+        # renewed-evidence extensions -> 244, then 316 (216 hours
+        # total); a third is refused however fresh the evidence.
+        rec, out = D.asset_halt_transition(
+            None, "oracle_dead", 7, "a" * 64, 100)
+        self.assertTrue(out["declared"])
+        self.assertEqual(out["until_hour"], 172)
+        for action in ("redeem", "perp_close", "liquidation"):
+            self.assertIn(action, out["never_halts"])
+            self.assertNotIn(action, out["halts"])
+        # Same evidence cannot extend; 6-of-11 cannot declare.
+        rec2, out = D.asset_halt_transition(
+            rec, "oracle_dead", 11, "a" * 64, 150)
+        self.assertFalse(out["declared"])
+        self.assertIs(rec2, rec)
+        self.assertFalse(D.asset_halt_transition(
+            None, "oracle_dead", 6, "a" * 64, 0)[1]["declared"])
+        self.assertFalse(D.asset_halt_transition(
+            None, "rumour", 11, "a" * 64, 0)[1]["declared"])
+        rec, out = D.asset_halt_transition(
+            rec, "oracle_dead", 7, "b" * 64, 150)
+        self.assertEqual((out["until_hour"], out["extensions"]),
+                         (244, 1))
+        rec, out = D.asset_halt_transition(
+            rec, "oracle_dead", 7, "c" * 64, 200)
+        self.assertEqual((out["until_hour"], out["extensions"]),
+                         (316, 2))
+        rec2, out = D.asset_halt_transition(
+            rec, "oracle_dead", 11, "d" * 64, 250)
+        self.assertFalse(out["declared"])
+        self.assertIs(rec2, rec)
+        # Cooldown: re-halt at 350 (inside 316+72) still counts
+        # against the cap; at 388 a fresh episode may start.
+        self.assertFalse(D.asset_halt_transition(
+            rec, "oracle_dead", 11, "d" * 64, 350)[1]["declared"])
+        rec, out = D.asset_halt_transition(
+            rec, "oracle_dead", 7, "d" * 64, 388)
+        self.assertEqual((out["until_hour"], out["extensions"]),
+                         (460, 0))
+        # Lift needs the same 7; immediate re-halt is an
+        # extension of the lifted episode, not a fresh 216h.
+        rec2, out = D.asset_halt_lift(rec, 6, "e" * 64, 400)
+        self.assertFalse(out["lifted"])
+        self.assertIs(rec2, rec)
+        rec, out = D.asset_halt_lift(rec, 7, "e" * 64, 400)
+        self.assertTrue(out["lifted"])
+        rec, out = D.asset_halt_transition(
+            rec, "oracle_dead", 7, "f" * 64, 410)
+        self.assertEqual((out["until_hour"], out["extensions"]),
+                         (482, 1))
+        with self.assertRaises(ValueError):
+            D.asset_halt_transition(None, "oracle_dead", 7, "x", 0)
+        with self.assertRaises(ValueError):
+            D.asset_halt_transition(None, "oracle_dead", 7,
+                                    "a" * 64, -1)
+
     def test_listing_bond_tiers_and_slash(self):
         # At BTC US$ 50,000 the Class A bond is exactly 0.01 BTC.
         self.assertEqual(D.listing_bond_sats("A", 50_000_00), 1_000_000)

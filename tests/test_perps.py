@@ -681,3 +681,32 @@ class DustTailReserve(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReversibleAssetHalt(unittest.TestCase):
+    """Stage-one 7-of-11 symbol halt: opens/funding stop, exits open."""
+
+    def test_halt_scopes_to_symbol_funding_and_expiry(self):
+        engine = PerpEngine()
+        long_pid, short_pid = pair(engine)
+        out = engine.declare_asset_halt(
+            "A", "mSPY", "oracle_dead", 7, "a" * 64, hour=0)
+        self.assertTrue(out["declared"])
+        self.assertEqual(out["until_hour"], 72)
+        with self.assertRaises(PerpError):
+            engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                        BTC, SPY, hour=1)
+        # Tier-mate opens; funding on the halted symbol stops so
+        # a stale premium cannot bleed margin.
+        engine.open("carol", "mAAPL", "A", "long", VALUE, 2,
+                    BTC, SPY, hour=1)
+        with self.assertRaises(PerpError):
+            engine.settle_funding("mSPY", BTC, SPY, SPY, hour=8)
+        # Exits never halt: top-up and close during the halt.
+        engine.top_up(long_pid, Fraction(1, 100))
+        engine.close(long_pid, BTC, SPY, hour=9)
+        engine.close(short_pid, BTC, SPY, hour=9)
+        # After automatic expiry the symbol opens again.
+        engine.open("dave", "mSPY", "A", "long", VALUE, 2,
+                    BTC, SPY, hour=72)
+        engine.conservation_check()

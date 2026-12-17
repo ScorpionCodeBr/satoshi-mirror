@@ -115,7 +115,13 @@ Mechanics modelled:
   known prices (bounded by the US$ 1,000 cap and 100%
   reserve, not eliminated), and a declaration recorded
   without an hour cannot prove the wait until re-declared
-  with one.
+  with one. Reversible asset halt, stage one (tribunal
+  2026-12-16, DECISIONS.md section 5): 7-of-11 plus a trigger
+  and evidence halt one symbol's opens and funding for 72
+  hours (tier-mates keep trading) while a closure vote
+  assembles; the same 7-of-11 lifts it, at most two renewed-
+  evidence extensions (216 hours per episode), exits never
+  halt.
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents. Honest limits -- emulation only: no rollup or L1 movement,
@@ -204,6 +210,9 @@ class PerpEngine:
         # (first recorded hour wins) and the dust-tail reserve
         # retained at a dust closure, qBTC.
         self._settlement_since = {}
+        # Reversible 7-of-11 asset halts (stage one):
+        # (class, symbol) -> decisions halt record.
+        self._asset_halts = {}
         self._dust_reserve = {c: Fraction(0) for c in D.CLASSES}
         self.events = []
         self._last_funding_hour = {}   # symbol -> logical hour
@@ -354,6 +363,73 @@ class PerpEngine:
                 (asset_class, symbol) in self._settlement_symbols
             self._settlement_symbols.add((asset_class, symbol))
         if not result["already_declared"]:
+            self.events.append(result)
+        return result
+
+
+    def _asset_halted(self, asset_class, symbol, hour):
+        """Whether a reversible halt covers this symbol now.
+
+        A missing hour cannot prove expiry, so it fails closed
+        for new opening only; exits never consult this.
+        """
+        record = self._asset_halts.get((asset_class, symbol))
+        return record is not None and \
+            (hour is None or hour < record["until_hour"])
+
+    def declare_asset_halt(self, asset_class, symbol, trigger,
+                           attesting_operators, evidence_hash, hour):
+        """Stage-one reversible halt of one symbol (7-of-11).
+
+        Halts new opening for this symbol only for 72 logical
+        hours (tier-mates keep going, unlike the global pause)
+        while a 9-of-11 closure vote assembles; at most two
+        extensions with renewed evidence (216 hours per episode,
+        cooldown re-halts count), then closure or lapse. Exits
+        never halt. A refused declaration mutates nothing.
+        """
+        D._check_class(asset_class)
+        if not isinstance(symbol, str) or not symbol:
+            raise PerpError("symbol must be a non-empty name")
+        if asset_class in self._closed_classes:
+            raise PerpError(f"class {asset_class} is formally closed")
+        key = (asset_class, symbol)
+        try:
+            record, decision = D.asset_halt_transition(
+                self._asset_halts.get(key), trigger,
+                attesting_operators, evidence_hash, hour)
+        except ValueError as exc:
+            raise PerpError(str(exc)) from exc
+        result = {"kind": "asset_halt", "class": asset_class,
+                  "symbol": symbol, "trigger": trigger,
+                  "attesting_operators": attesting_operators,
+                  "evidence_hash": evidence_hash, "hour": hour,
+                  **decision}
+        if decision["declared"]:
+            self._asset_halts[key] = record
+            self.events.append(result)
+        return result
+
+    def lift_asset_halt(self, asset_class, symbol,
+                        attesting_operators, evidence_hash, hour):
+        """Lift a reversible asset halt early (same 7-of-11 bar)."""
+        D._check_class(asset_class)
+        if not isinstance(symbol, str) or not symbol:
+            raise PerpError("symbol must be a non-empty name")
+        key = (asset_class, symbol)
+        try:
+            record, decision = D.asset_halt_lift(
+                self._asset_halts.get(key), attesting_operators,
+                evidence_hash, hour)
+        except ValueError as exc:
+            raise PerpError(str(exc)) from exc
+        result = {"kind": "asset_halt_lift", "class": asset_class,
+                  "symbol": symbol,
+                  "attesting_operators": attesting_operators,
+                  "evidence_hash": evidence_hash, "hour": hour,
+                  **decision}
+        if decision["lifted"]:
+            self._asset_halts[key] = record
             self.events.append(result)
         return result
 
@@ -570,6 +646,12 @@ class PerpEngine:
             raise PerpError(
                 f"{symbol} is in emergency settlement; "
                 "opening halted permanently, exits open")
+        if self._asset_halted(asset_class, symbol, hour):
+            raise PerpError(
+                f"{symbol} is under a reversible asset halt; "
+                "opening halted until hour "
+                f"{self._asset_halts[(asset_class, symbol)]['until_hour']}, "
+                "exits open")
         self._check_prices(btc_usd_cents, asset_usd_cents)
         if side not in ("long", "short"):
             raise PerpError(f"unknown side: {side!r}")
@@ -757,6 +839,11 @@ class PerpEngine:
             raise PerpError(
                 f"{symbol} is in emergency settlement; "
                 "funding halted")
+        if any(self._asset_halted(p.asset_class, symbol, hour)
+               for p in self._book(symbol)):
+            raise PerpError(
+                f"{symbol} is under a reversible asset halt; "
+                "funding halted, exits open")
         last = self._last_funding_hour.get(symbol)
         if last is not None and hour < last + FUNDING_INTERVAL_HOURS:
             raise PerpError(
