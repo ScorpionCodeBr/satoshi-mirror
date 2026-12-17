@@ -4906,6 +4906,26 @@
   pool/tier latches separately, and the system-wide BTC
   halt (ORACLE_SPEC section 7) is still not wired -- the
   next named slice. 12 new Python tests (1,111 total).
+- System-wide BTC halt wired (ORACLE_SPEC section 7,
+  2026-12-17): a BTC-leg trip in the emulated spot or perp
+  book -- uncorroborated >10% BTC/USD move or BTC oracle
+  disagreement over 1% -- now latches one system-wide halt
+  instead of the attempted symbol, so minting/opening stops
+  for every symbol in that book (the collateral/margin leg
+  is common to all) while exits never halt. It lifts only
+  on two consecutive clean BTC oracle rounds
+  (`report_btc_oracle_round`; exactly 100 bps is not clean,
+  a dirty round resets) or a 7-of-11 vote after more than
+  1 hour (`lift_btc_breaker_halt`); symbol rounds never
+  lift it and BTC rounds never lift a symbol halt. An
+  attempt tripping both scopes latches both, each lifting
+  independently -- previously only the first trigger's
+  halt stood. Asset-leg disagreement and settlement-fix
+  trips stay per symbol. Honest limits: rounds, votes and
+  the clock are caller inputs, halts are per book (spot
+  BTC halt does not halt the perp book; cross-book wiring
+  is a launch integration), and the AMM pools take no
+  BTC/USD leg input. 10 new Python tests (1,121 total).
 - Listing proposal flow live on testnet: bond, 7-day challenge,
   oracle-diversity review (external-actor form; the emulated
   flow above is the v1.0 form).

@@ -21,6 +21,12 @@ def lift_breaker(book, symbol="mSPY"):
     book.report_oracle_round(symbol, 99, True)
 
 
+def lift_btc_breaker(book):
+    """Two consecutive clean BTC rounds lift the systemic halt."""
+    book.report_btc_oracle_round(99, True)
+    book.report_btc_oracle_round(99, True)
+
+
 
 class MintRedeem(unittest.TestCase):
     def setUp(self):
@@ -904,7 +910,7 @@ class BtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(MirrorChainError):
             self.chain.mint("carol", "mSPY", "A", VALUE,
                             4_702_499, SPY)
-        lift_breaker(self.chain)
+        lift_btc_breaker(self.chain)
         self.chain.mint("carol", "mSPY", "A", VALUE, 4_702_500,
                         SPY)
         self.chain.conservation_check()
@@ -921,7 +927,7 @@ class BtcCircuitBreaker(unittest.TestCase):
         # Only the latched halt (and its audit event) changed.
         self.assertEqual(before[:3], after[:3])
         self.assertEqual(after[3], before[3] + 1)
-        lift_breaker(self.chain)
+        lift_btc_breaker(self.chain)
         # Reference still 4,750,000: exactly +10% mints.
         self.chain.mint("bob", "mSPY", "A", VALUE, 5_225_000, SPY)
         self.chain.conservation_check()
@@ -935,7 +941,7 @@ class BtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(MirrorChainError):
             self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
                             SPY, btc_corroborated=True)
-        lift_breaker(self.chain)
+        lift_btc_breaker(self.chain)
         # Now the BTC leg's own corroboration accepts and
         # resets: -10% exactly from 5,700,000 is 5,130,000.
         self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000, SPY,
@@ -943,7 +949,7 @@ class BtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(MirrorChainError):
             self.chain.mint("carol", "mSPY", "A", VALUE,
                             5_129_999, SPY)
-        lift_breaker(self.chain)
+        lift_btc_breaker(self.chain)
         self.chain.mint("carol", "mSPY", "A", VALUE, 5_130_000,
                         SPY)
         self.chain.conservation_check()
@@ -1224,4 +1230,110 @@ class BreakerHaltLifting(unittest.TestCase):
         out = self.chain.report_oracle_round("mSPY", 99, True)
         self.assertFalse(out["lifted"])
         self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.conservation_check()
+
+
+class SystemicBtcHalt(unittest.TestCase):
+    """ORACLE_SPEC.md section 7: a corrupted BTC/USD feed halts
+    minting system-wide, not only the attempted symbol.
+
+    Hand literals: seed BTC US$ 47,500 (4,750,000 cents); a
+    +20% print is 5,700,000. Clean round spread 99 bps.
+    """
+
+    def setUp(self):
+        self.chain = MirrorChain()
+        self.pid = self.chain.mint("alice", "mSPY", "A", VALUE,
+                                   BTC, SPY)
+
+    def test_btc_trip_halts_every_symbol_not_the_symbol_record(self):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
+                            SPY)
+        self.assertEqual(self.chain.btc_breaker_halt()["trigger"],
+                         "btc_price_move")
+        self.assertIsNone(self.chain.breaker_halt("mSPY"))
+        # A tier-mate at the last good BTC print is refused too:
+        # the collateral leg is common to every asset.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, 20_000)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint_short("bob", "mPETR4", "B", VALUE, BTC,
+                                  1_000)
+        # Exits never consult the systemic halt.
+        self.assertGreater(
+            self.chain.redeem(self.pid, 100, BTC, SPY), 0)
+        self.chain.conservation_check()
+
+    def test_btc_disagreement_is_systemic_asset_disagreement_is_not(self):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                            btc_spread_bps=101)
+        self.assertEqual(self.chain.btc_breaker_halt()["trigger"],
+                         "btc_oracle_disagreement")
+        lift_btc_breaker(self.chain)
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY,
+                            oracle_spread_bps=101)
+        self.assertIsNone(self.chain.btc_breaker_halt())
+        # Asset-leg halt stays per symbol: the tier-mate mints.
+        self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, 20_000)
+        self.chain.conservation_check()
+
+    def test_symbol_rounds_never_lift_btc_halt_and_vice_versa(self):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
+                            SPY)
+        lift_breaker(self.chain)
+        self.assertIsNotNone(self.chain.btc_breaker_halt())
+        # One clean BTC round is not enough; a dirty one resets.
+        self.chain.report_btc_oracle_round(99, True)
+        self.chain.report_btc_oracle_round(100, True)
+        self.assertEqual(
+            self.chain.btc_breaker_halt()["clean_rounds"], 0)
+        lift_btc_breaker(self.chain)
+        self.assertIsNone(self.chain.btc_breaker_halt())
+        self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, 20_000)
+        self.chain.conservation_check()
+
+    def test_both_scopes_latch_and_lift_independently(self):
+        # Asset +20% (81,600 from 68,000) and BTC +20% in one
+        # attempt: both halts stand.
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
+                            81_600)
+        self.assertIsNotNone(self.chain.breaker_halt("mSPY"))
+        self.assertIsNotNone(self.chain.btc_breaker_halt())
+        lift_btc_breaker(self.chain)
+        # Systemic lift does not clear the symbol halt...
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        # ...but the tier-mate is free again.
+        self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, 20_000)
+        lift_breaker(self.chain)
+        self.chain.mint("bob", "mSPY", "A", VALUE, BTC, SPY)
+        self.chain.conservation_check()
+
+    def test_vote_lift_needs_seven_and_more_than_an_hour(self):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
+                            SPY, minute=1_000)
+        self.assertFalse(
+            self.chain.lift_btc_breaker_halt(6, 2_000)["lifted"])
+        self.assertFalse(
+            self.chain.lift_btc_breaker_halt(7, 1_060)["lifted"])
+        self.assertTrue(
+            self.chain.lift_btc_breaker_halt(7, 1_061)["lifted"])
+        self.chain.mint("bob", "mAAPL", "A", VALUE, BTC, 20_000)
+        self.chain.conservation_check()
+
+    def test_malformed_btc_round_never_lifts(self):
+        with self.assertRaises(MirrorChainError):
+            self.chain.mint("bob", "mSPY", "A", VALUE, 5_700_000,
+                            SPY)
+        for args in (("wide", True), (99, "yes"), (-1, True)):
+            with self.assertRaises(MirrorChainError):
+                self.chain.report_btc_oracle_round(*args)
+        self.assertIsNotNone(self.chain.btc_breaker_halt())
+        lift_btc_breaker(self.chain)
         self.chain.conservation_check()

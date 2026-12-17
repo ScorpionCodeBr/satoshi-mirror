@@ -272,10 +272,21 @@ never count as rounds. The vote (`lift_breaker_halt`) needs
 7-of-11 and strictly more than 60 minutes since the trip
 (exactly 60 is not enough); a halt latched without a clock
 input cannot prove its age and fails closed for the vote,
-while clean rounds still lift it. A BTC/USD-leg trip latches
-the attempted symbol; the system-wide BTC halt of section 7
-is not wired. Rounds, votes and the clock are caller inputs
-in the emulation, and each book latches separately.
+while clean rounds still lift it. A BTC/USD-leg trip -- uncorroborated
+move over 10% or disagreement over 1% on the BTC leg --
+latches the system-wide BTC halt of section 7 instead of
+the attempted symbol: minting/opening stops for every
+symbol in the book, because the collateral/margin leg is
+common to all, until two consecutive clean BTC oracle
+rounds or a 7-of-11 vote after more than 1 hour. Symbol
+rounds never lift the BTC halt and BTC rounds never lift
+a symbol halt; an attempt tripping both scopes latches
+both, and each lifts independently. Exits never halt.
+Rounds, votes and the clock are caller inputs in the
+emulation, and each book latches separately (a spot-book
+BTC halt does not halt the perp book; cross-book wiring
+is a launch integration, and the AMM pools take no
+BTC/USD leg input).
 
 The same halt-lifting rule binds both AMM pools
 (`prototype/amm.py`, `prototype/amm_ranges.py`, wired
@@ -355,3 +366,5 @@ share count and the NAV per share, never the price per share.
   collateral leg is common to every asset). This is the core residual
   risk, stated in WHITEPAPER.md §12 — which is why BTC/USD gets the
   strongest diversity requirement.
+  Wired in the emulated spot and perp books (2026-12-17): a
+  BTC-leg breaker trip latches the system-wide halt above.

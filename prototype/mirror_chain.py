@@ -182,14 +182,22 @@ the events themselves, under the decided parameters
   1 hour. The trip minute is the mint's ``minute`` input, else
   ``hour`` x 60, else unknown -- an unknown-age halt fails
   closed for the vote but still lifts on clean rounds. A
-  BTC-leg trip latches the attempted symbol (the system-wide
-  BTC halt of ORACLE_SPEC section 7 is not wired); tier-mates
-  keep minting, and redeem, top-up and liquidation never
-  consult the halt. Judges in ``decisions.py``
+  BTC-leg trip (uncorroborated >10% BTC/USD move, or BTC
+  disagreement over 1%) latches the system-wide BTC halt of
+  ORACLE_SPEC section 7 instead of the attempted symbol:
+  minting stops for every symbol -- the collateral leg is
+  common to all -- until two consecutive clean BTC oracle
+  rounds (``report_btc_oracle_round``) or a 7-of-11 vote
+  after 1 hour (``lift_btc_breaker_halt``); symbol rounds
+  never lift it and BTC rounds never lift a symbol halt.
+  An attempt tripping both scopes latches both. Redeem,
+  top-up and liquidation never consult either halt.
+  Judges in ``decisions.py``
   (``breaker_halt_trip`` / ``breaker_halt_round`` /
   ``breaker_halt_vote_lift``). Honest limits: rounds, votes
-  and the clock are caller inputs; the halt is per book (a
-  spot halt does not halt the perp book).
+  and the clock are caller inputs; halts are per book (a
+  spot halt, system-wide BTC included, does not halt the
+  perp book -- cross-book wiring is a launch integration).
 - Per-class supply caps with the seeding gate (DECISIONS.md
   section 5): a mint (long or short) that would take the class's
   open debt at current prices above its cap is refused with state
@@ -297,6 +305,12 @@ class MirrorChain:
         # symbol -> decisions halt record (trigger, since_minute,
         # clean_rounds). Exits never consult this.
         self._breaker_halts = {}
+        # System-wide BTC/USD halt (ORACLE_SPEC section 7):
+        # one record or None. A BTC-leg trip latches this,
+        # not the attempted symbol -- the collateral leg is
+        # common to every asset, so every symbol's minting
+        # stops until it lifts. Exits never consult it.
+        self._btc_breaker_halt = None
         # Logical hour the class last became empty, or None while
         # live / never opened / unknown (emptied without an hour):
         # wind-down needs proof, as in the perp book.
@@ -618,17 +632,92 @@ class MirrorChain:
         record = self._breaker_halts.get(symbol)
         return None if record is None else dict(record)
 
-    def _trip_breaker(self, symbol, trigger, minute, message):
-        """Latch the symbol's halt, audit it, refuse the mint."""
-        record, result = D.breaker_halt_trip(
-            self._breaker_halts.get(symbol), trigger, minute)
-        self._breaker_halts[symbol] = record
-        self.events.append({"kind": "breaker_halt",
-                            "symbol": symbol, **result})
+    def btc_breaker_halt(self):
+        """Latched system-wide BTC halt record, or None."""
+        record = self._btc_breaker_halt
+        return None if record is None else dict(record)
+
+    def _latch_breaker(self, symbol, trigger, minute):
+        """Latch one tripped trigger at its own scope.
+
+        Asset-leg triggers latch the symbol; BTC-leg triggers
+        latch the system-wide BTC halt (ORACLE_SPEC section 7)
+        instead of the attempted symbol, so lifting it reopens
+        every symbol at once and no symbol carries a second,
+        redundant halt for a collateral-leg fault.
+        """
+        if trigger in ("btc_price_move", "btc_oracle_disagreement"):
+            record, result = D.breaker_halt_trip(
+                self._btc_breaker_halt, trigger, minute)
+            self._btc_breaker_halt = record
+            self.events.append({"kind": "btc_breaker_halt",
+                                "symbol": symbol, **result})
+        else:
+            record, result = D.breaker_halt_trip(
+                self._breaker_halts.get(symbol), trigger, minute)
+            self._breaker_halts[symbol] = record
+            self.events.append({"kind": "breaker_halt",
+                                "symbol": symbol, **result})
+
+    def _trip_breakers(self, symbol, trips, minute):
+        """Latch every tripped scope, audit, refuse the mint.
+
+        All scopes latch, not only the first trigger's: an
+        attempt tripping both an asset trigger and a BTC-leg
+        trigger leaves both halts standing, so lifting one
+        never silently clears the other. The refusal names
+        the first trigger, as before.
+        """
+        for trigger, _message in trips:
+            self._latch_breaker(symbol, trigger, minute)
         raise MirrorChainError(
-            message + "; halt latched until two consecutive "
+            trips[0][1] + "; halt latched until two consecutive "
             "clean oracle rounds or a 7-of-11 vote after "
             "1 hour (ORACLE_SPEC.md section 5)")
+
+    def report_btc_oracle_round(self, spread_bps, corroborated):
+        """Report one BTC/USD oracle round against the BTC halt.
+
+        Same clean rule as a symbol round (spread strictly
+        under 100 bps, second source corroborating); two
+        consecutive clean BTC rounds lift the system-wide
+        halt. A symbol's rounds never lift it, and BTC rounds
+        never lift a symbol halt. No active halt: no-op.
+        """
+        try:
+            record, result = D.breaker_halt_round(
+                self._btc_breaker_halt, spread_bps, corroborated)
+        except ValueError as exc:
+            raise MirrorChainError(str(exc)) from exc
+        if self._btc_breaker_halt is not None:
+            self._btc_breaker_halt = record
+            self.events.append({"kind": "btc_oracle_round",
+                                "spread_bps": spread_bps,
+                                "corroborated": corroborated,
+                                **result})
+        return {"kind": "btc_oracle_round",
+                "spread_bps": spread_bps,
+                "corroborated": corroborated, **result}
+
+    def lift_btc_breaker_halt(self, attesting_operators, minute):
+        """Lift the system-wide BTC halt by 7-of-11 after >1h.
+
+        Same vote rule as a symbol halt; a refused lift
+        mutates nothing.
+        """
+        try:
+            record, result = D.breaker_halt_vote_lift(
+                self._btc_breaker_halt, attesting_operators,
+                minute)
+        except ValueError as exc:
+            raise MirrorChainError(str(exc)) from exc
+        out = {"kind": "btc_breaker_halt_lift",
+               "attesting_operators": attesting_operators,
+               "minute": minute, **result}
+        if result["lifted"]:
+            self._btc_breaker_halt = record
+            self.events.append(out)
+        return out
 
     def report_oracle_round(self, symbol, spread_bps, corroborated):
         """Report one oracle round against a latched halt.
@@ -1046,9 +1135,7 @@ class MirrorChain:
                 "circuit breaker halts minting, exits open "
                 "(WHITEPAPER.md section 5.3)"))
         if trips:
-            trigger, message = trips[0]
-            self._trip_breaker(symbol, trigger, trip_minute,
-                               message)
+            self._trip_breakers(symbol, trips, trip_minute)
         halt = self._breaker_halts.get(symbol)
         if halt is not None:
             raise MirrorChainError(
@@ -1057,6 +1144,14 @@ class MirrorChain:
                 "two consecutive clean oracle rounds or a "
                 "7-of-11 vote after 1 hour, exits open "
                 "(ORACLE_SPEC.md section 5)")
+        if self._btc_breaker_halt is not None:
+            raise MirrorChainError(
+                "system-wide BTC/USD circuit-breaker halt "
+                f"({self._btc_breaker_halt['trigger']}); minting "
+                "halted for every symbol until two consecutive "
+                "clean BTC oracle rounds or a 7-of-11 vote "
+                "after 1 hour, exits open "
+                "(ORACLE_SPEC.md section 7)")
         if self.paused:
             raise MirrorChainError("minting halted by emergency pause")
         cap = self.supply_caps[asset_class]

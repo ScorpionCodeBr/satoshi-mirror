@@ -20,6 +20,12 @@ def lift_breaker(book, symbol="mSPY"):
     book.report_oracle_round(symbol, 99, True)
 
 
+def lift_btc_breaker(book):
+    """Two consecutive clean BTC rounds lift the systemic halt."""
+    book.report_btc_oracle_round(99, True)
+    book.report_btc_oracle_round(99, True)
+
+
 
 def pair(engine, asset_class="A", leverage=2, symbol="mSPY",
          notional=VALUE, asset=SPY):
@@ -1084,12 +1090,15 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
             engine.open("bob", "mSPY", "A", "short", VALUE, 2,
                         5_700_000, 60_000, btc_corroborated=True)
         # Both legs corroborated still cannot open through
-        # the latched halt; after two clean rounds it opens
-        # and the reference follows.
+        # the latched halts (the first attempt latched the
+        # system-wide BTC halt, the second the symbol halt);
+        # after two clean rounds of each it opens and the
+        # reference follows.
         with self.assertRaises(PerpError):
             engine.open("bob", "mSPY", "A", "short", VALUE, 2,
                         5_700_000, 60_000, corroborated=True,
                         btc_corroborated=True)
+        lift_btc_breaker(engine)
         lift_breaker(engine)
         engine.open("bob", "mSPY", "A", "short", VALUE, 2,
                     5_700_000, 60_000, corroborated=True,
@@ -1108,7 +1117,7 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
         with self.assertRaises(PerpError):
             engine.open("carol", "mSPY", "A", "long", VALUE, 2,
                         5_700_000, self.REF)
-        lift_breaker(engine)
+        lift_btc_breaker(engine)
         engine.open("carol", "mSPY", "A", "long", VALUE, 2,
                     5_700_000, self.REF, btc_corroborated=True)
         engine.conservation_check()
@@ -1125,7 +1134,7 @@ class PerpBtcCircuitBreaker(unittest.TestCase):
                         BTC, self.REF)
         # The BTC-leg trip latched mAAPL (the attempted
         # symbol); two clean rounds lift it.
-        lift_breaker(engine, "mAAPL")
+        lift_btc_breaker(engine)
         engine.open("bob", "mAAPL", "A", "long", VALUE, 2,
                     5_700_000, self.REF)
         engine.conservation_check()
@@ -1340,3 +1349,80 @@ class PerpBreakerHaltLifting(unittest.TestCase):
         out = engine.lift_breaker_halt("mSPY", 7, 661)
         self.assertTrue(out["lifted"])
         engine.conservation_check()
+
+
+class SystemicBtcHalt(unittest.TestCase):
+    """ORACLE_SPEC.md section 7 in the perp book: a BTC-leg trip
+    halts opening for every symbol, exits never halt.
+
+    Hand literals: seed BTC US$ 47,500 (4,750,000 cents); a
+    +20% print is 5,700,000. Clean round spread 99 bps.
+    """
+
+    def setUp(self):
+        self.engine = PerpEngine()
+        self.long_pid, self.short_pid = pair(self.engine)
+
+    def test_btc_trip_halts_every_symbol_exits_open(self):
+        with self.assertRaises(PerpError):
+            self.engine.open("carol", "mSPY", "A", "long", VALUE,
+                             2, 5_700_000, SPY)
+        self.assertEqual(
+            self.engine.btc_breaker_halt()["trigger"],
+            "btc_price_move")
+        self.assertIsNone(self.engine.breaker_halt("mSPY"))
+        with self.assertRaises(PerpError):
+            self.engine.open("carol", "mAAPL", "A", "long", VALUE,
+                             2, BTC, 20_000)
+        # Voluntary close at the last good print never halts.
+        self.assertGreater(
+            self.engine.close(self.long_pid, BTC, SPY), 0)
+        self.engine.conservation_check()
+
+    def test_btc_disagreement_systemic_asset_disagreement_not(self):
+        with self.assertRaises(PerpError):
+            self.engine.open("carol", "mSPY", "A", "long", VALUE,
+                             2, BTC, SPY, btc_spread_bps=101)
+        self.assertEqual(
+            self.engine.btc_breaker_halt()["trigger"],
+            "btc_oracle_disagreement")
+        lift_btc_breaker(self.engine)
+        with self.assertRaises(PerpError):
+            self.engine.open("carol", "mSPY", "A", "long", VALUE,
+                             2, BTC, SPY, oracle_spread_bps=101)
+        self.assertIsNone(self.engine.btc_breaker_halt())
+        self.engine.open("carol", "mAAPL", "A", "long", VALUE, 2,
+                         BTC, 20_000)
+        self.engine.conservation_check()
+
+    def test_symbol_rounds_never_lift_btc_halt_vote_does(self):
+        with self.assertRaises(PerpError):
+            self.engine.open("carol", "mSPY", "A", "long", VALUE,
+                             2, 5_700_000, SPY, minute=1_000)
+        lift_breaker(self.engine)
+        self.assertIsNotNone(self.engine.btc_breaker_halt())
+        self.assertFalse(
+            self.engine.lift_btc_breaker_halt(7, 1_060)["lifted"])
+        self.assertTrue(
+            self.engine.lift_btc_breaker_halt(7, 1_061)["lifted"])
+        self.engine.open("carol", "mAAPL", "A", "long", VALUE, 2,
+                         BTC, 20_000)
+        self.engine.conservation_check()
+
+    def test_both_scopes_latch_and_lift_independently(self):
+        # Asset +20% (81,600 from 68,000) and BTC +20% together.
+        with self.assertRaises(PerpError):
+            self.engine.open("carol", "mSPY", "A", "long", VALUE,
+                             2, 5_700_000, 81_600)
+        self.assertIsNotNone(self.engine.breaker_halt("mSPY"))
+        self.assertIsNotNone(self.engine.btc_breaker_halt())
+        lift_btc_breaker(self.engine)
+        with self.assertRaises(PerpError):
+            self.engine.open("carol", "mSPY", "A", "long", VALUE,
+                             2, BTC, SPY)
+        self.engine.open("carol", "mAAPL", "A", "long", VALUE, 2,
+                         BTC, 20_000)
+        lift_breaker(self.engine)
+        self.engine.open("carol", "mSPY", "A", "long", VALUE, 2,
+                         BTC, SPY)
+        self.engine.conservation_check()
