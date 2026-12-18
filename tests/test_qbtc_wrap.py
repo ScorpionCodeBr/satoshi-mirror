@@ -17,6 +17,7 @@ TX2 = "bb" * 32
 TX3 = "cc" * 32
 EVIDENCE = "dd" * 32
 EVIDENCE2 = "ee" * 32
+EVIDENCE3 = "ff" * 32
 
 
 def funded():
@@ -295,7 +296,7 @@ class ForcedExit(unittest.TestCase):
         req = wrap.request_forced_exit("bob", 50_000, "bob-l1", hour=10)
         # Pause extended across the whole window; exit still runs.
         wrap.extend_pause(9, EVIDENCE2, hour=20)
-        wrap.extend_pause(9, EVIDENCE2, hour=30)
+        wrap.extend_pause(9, EVIDENCE3, hour=30)
         out = wrap.execute_forced_exit(req["forced_exit_id"], hour=178)
         self.assertEqual(out["release_sats"], 50_000)
         self.assertTrue(wrap.conservation_check())
@@ -331,6 +332,66 @@ class ForcedExit(unittest.TestCase):
         with self.assertRaises(W.QbtcWrapError):
             wrap.request_forced_exit("alice", 100_001, "alice-l1",
                                      hour=0)
+
+
+class ImpairedWrapAndRenewedEvidence(unittest.TestCase):
+    """Maintenance fixes, 2026-12-17, both reproduced first.
+
+    (1) Minting 1:1 into a wrap with a recorded vault loss
+    transferred value at once: 100,000 sats locked into a
+    50%-backed 100,000-sat wrap redeemed for 75,000, the old
+    holders gaining 25,000. (2) One anchored evidence hash
+    extended the emergency pause indefinitely, although
+    DECISIONS.md section 6 requires renewed evidence (the asset
+    halt in decisions.py already enforced it).
+    """
+
+    def test_mint_refused_while_backing_below_circulation(self):
+        wrap = W.QbtcWrap()
+        wrap.mint("old", TX1, 0, 100_000, "vault-1", hour=0)
+        wrap.record_vault_loss(TX1, 0, 50_000, hour=1)
+        with self.assertRaises(W.QbtcWrapError):
+            wrap.mint("new", TX2, 0, 100_000, "vault-2", hour=2)
+        # State unchanged; the refused evidence is not burned.
+        self.assertEqual(wrap.circulation(), 100_000)
+        self.assertEqual(wrap.backing(), 50_000)
+        self.assertEqual(wrap.balance("new"), 0)
+        self.assertTrue(wrap.conservation_check())
+        # Exits never halt: the impaired wrap winds down.
+        out = wrap.burn("old", 100_000, "old-l1", hour=3)
+        self.assertEqual(out["release_sats"], 50_000)
+        self.assertEqual(out["haircut_sats"], 50_000)
+        self.assertEqual(wrap.circulation(), 0)
+        # Nothing impaired circulates: the same evidence mints now.
+        out = wrap.mint("new", TX2, 0, 100_000, "vault-2", hour=4)
+        self.assertEqual(out["minted_sats"], 100_000)
+        self.assertEqual(wrap.redemption_value(100_000), 100_000)
+        self.assertTrue(wrap.conservation_check())
+
+    def test_one_sat_loss_also_halts_mint(self):
+        wrap = W.QbtcWrap()
+        wrap.mint("old", TX1, 0, 10_000, "vault-1", hour=0)
+        wrap.record_vault_loss(TX1, 0, 1, hour=1)
+        with self.assertRaises(W.QbtcWrapError):
+            wrap.mint("new", TX2, 0, 10_000, "vault-2", hour=2)
+
+    def test_extension_needs_renewed_evidence(self):
+        wrap = funded()
+        wrap.declare_pause("unexplained_vault_spend", 7, EVIDENCE,
+                           hour=0)
+        # The declaration's own hash cannot extend it.
+        with self.assertRaises(W.QbtcWrapError):
+            wrap.extend_pause(9, EVIDENCE, hour=10)
+        out = wrap.extend_pause(9, EVIDENCE2, hour=10)
+        self.assertEqual(out["until_hour"], 144)
+        # Neither can any hash already used in the episode (A-B-A).
+        for reused in (EVIDENCE, EVIDENCE2):
+            with self.assertRaises(W.QbtcWrapError):
+                wrap.extend_pause(9, reused, hour=20)
+        self.assertEqual(wrap.pause_state(hour=20)["until_hour"], 144)
+        out = wrap.extend_pause(9, EVIDENCE3, hour=20)
+        self.assertEqual(out["until_hour"], 216)
+        self.assertEqual(out["extensions"], 2)
 
 
 if __name__ == "__main__":

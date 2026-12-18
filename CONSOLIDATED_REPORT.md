@@ -247,6 +247,29 @@ floor is declared, because none has been verified — the verified
 version is stated in the README quickstart instead). No slice
 count changes; the mandatory label stands.
 
+**Maintenance amendment 3, 2026-12-17 (adversarial qBTC probe).**
+Two real flaws in `prototype/qbtc_wrap.py`, both reproduced with
+numbers before any fix. (1) **Minting into an impaired wrap
+transferred value**: after a recorded vault loss left 100,000 qBTC
+sats backed by 50,000, a new minter locking 100,000 fresh sats
+received qBTC redeemable for only 75,000 at once — the old holders
+gained the other 25,000, silently. Mint is now refused while
+backing is below circulation, even by 1 sat; burns and forced
+exits never halt, so an impaired wrap winds down, and mint reopens
+only once nothing impaired circulates (any flooring residue left
+in backing stays locked, stated in the module, claimable by no
+operation). (2) **One evidence hash extended the emergency pause
+forever**: DECISIONS.md section 6 requires renewed anchored
+evidence per 72-hour extension, and the asset halt in
+`decisions.py` enforced it, but the wrap accepted the declaration's
+own hash three times running (72 -> 288 hours). Any hash already
+used in the episode is now refused. Three regression tests
+(qBTC wrap 28 tests; suite 1,203 Python tests, the 1,200 above
+being the closure-day count). No slice count changes — slice 5
+reopened on these flaws and closed again on the reverified fix;
+the mandatory label stands: not a product, adoption zero, real peg
+unproven, L1 backing not quantum-protected.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

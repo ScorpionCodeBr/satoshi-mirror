@@ -48,12 +48,25 @@ reopened here:
   un-steal backing (DECISIONS.md section 6); this is the honest
   accounting for that case, and the 5% insurance fund is not
   modelled as covering it (spec section 5.1 says it cannot cover
-  a total loss).
+  a total loss). While backing is below circulation, new mint is
+  refused outright (maintenance fix, 2026-12-17): minting 1:1 into
+  a known-impaired wrap instantly transfers value from the new
+  minter to the old holders -- measured, 100,000 sats locked into
+  a 50%-backed 100,000-sat wrap redeemed for 75,000 at once, the
+  old holders gaining the other 25,000. An impaired wrap winds
+  down through burns and forced exits (which never halt); mint
+  reopens only once nothing impaired circulates. Any flooring
+  residue left in backing after a full wind-down stays locked --
+  no operation here can claim it, which is stated, not hidden.
 - Emergency pause (DECISIONS.md section 6, parameters in
   ``decisions.py``): a qualifying trigger attested by 7-of-11
   operators with an anchored evidence hash halts new qBTC mint
   for 72 logical hours; extension needs 9-of-11 plus renewed
-  evidence, in 72-hour increments; resume needs 9-of-11. Burn,
+  evidence -- a hash already used in the episode, the declaration's
+  included, is refused, so one anchored hash cannot extend the
+  pause forever (maintenance fix, 2026-12-17; the asset halt in
+  ``decisions.py`` already enforced this, the wrap did not) -- in
+  72-hour increments; resume needs 9-of-11. Burn,
   transfer and forced exit never halt. A mint call without a
   logical hour cannot prove the pause has expired and fails
   closed while a pause is recorded; expiry itself is automatic,
@@ -301,6 +314,15 @@ class QbtcWrap:
                 "qBTC mint halted by emergency pause until hour "
                 f"{self._pause['until_hour']} (burn and forced exit"
                 " never halt)")
+        if self.backing() < self.circulation():
+            raise QbtcWrapError(
+                "qBTC mint refused: backing "
+                f"{self.backing()} sats is below circulation "
+                f"{self.circulation()} sats after a recorded vault"
+                " loss; minting 1:1 into an impaired wrap would"
+                " transfer value from the new minter to the old"
+                " holders (burn and forced exit never halt; mint"
+                " reopens once nothing impaired circulates)")
         if (txid, vout) in self._locks:
             raise QbtcWrapError(
                 f"lock evidence {txid}:{vout} already minted against"
@@ -478,7 +500,8 @@ class QbtcWrap:
                 " 9-of-11 with renewed evidence")
         self._pause = {"trigger": trigger,
                        "until_hour": hour + PAUSE_HOURS,
-                       "extensions": 0}
+                       "extensions": 0,
+                       "evidence_hashes": {evidence_hash}}
         result["until_hour"] = self._pause["until_hour"]
         self.events.append(result)
         return result
@@ -496,6 +519,12 @@ class QbtcWrap:
             raise QbtcWrapError(
                 "pause extension needs 9-of-11 operators, got"
                 f" {attesting_operators}")
+        if evidence_hash in self._pause["evidence_hashes"]:
+            raise QbtcWrapError(
+                "pause extension needs renewed anchored evidence;"
+                " this hash was already used in the episode"
+                " (DECISIONS.md section 6)")
+        self._pause["evidence_hashes"].add(evidence_hash)
         self._pause["until_hour"] += PAUSE_HOURS
         self._pause["extensions"] += 1
         result = {"kind": "pause_extension",
