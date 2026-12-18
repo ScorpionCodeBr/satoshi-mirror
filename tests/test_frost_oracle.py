@@ -286,5 +286,42 @@ class TestAttestationIntegration(unittest.TestCase):
                 tampered, public.group_xonly.hex(), NOW)
 
 
+
+class TestPublicPackageRegressions(unittest.TestCase):
+    """2026-12-18 probe: degree-1 commitments relabelled 4-of-4
+    and off-curve points reached sessions; duplicate Lagrange
+    indices silently double-counted."""
+
+    def small(self):
+        return F.trusted_dealer_keygen(
+            2, 4, secret=1234567, coefficients=[99991])
+
+    def test_relabelled_threshold_refused(self):
+        dealt = self.small()
+        with self.assertRaises(F.FrostError):
+            F.PublicKeyPackage(4, 4, dealt.public.commitments)
+        with self.assertRaises(F.FrostError):
+            F.PublicKeyPackage(2, 4, ((5, 5), (6, 6)))
+        with self.assertRaises(F.FrostError):
+            F.PublicKeyPackage(2, 10 ** 9,
+                               dealt.public.commitments)
+
+    def test_verify_share_non_int_index_is_false(self):
+        dealt = self.small()
+        share = dealt.key_packages[0].share
+        self.assertFalse(F.verify_share(1.0, share, dealt.public))
+        self.assertFalse(F.verify_share(True, share, dealt.public))
+
+    def test_lagrange_duplicate_or_foreign_index_refused(self):
+        self.assertEqual(F.lagrange_coefficient(1, (1, 2)), 2)
+        for index, indices in ((1, (1, 2, 2)), (3, (1, 2)),
+                               (1, (1, True)), (1, ())):
+            with self.assertRaises(F.FrostError):
+                F.lagrange_coefficient(index, indices)
+
+    def test_signer_count_capped(self):
+        with self.assertRaises(F.FrostError):
+            F.trusted_dealer_keygen(2, F.MAX_SIGNERS + 1)
+
 if __name__ == "__main__":
     unittest.main()

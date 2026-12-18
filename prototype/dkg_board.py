@@ -191,14 +191,11 @@ def _check_params(threshold, num_signers):
     decoders require them. Without this a threshold-1 transcript
     encoded but never decoded, and an empty board "verified" as
     a complete 999-of-0 ceremony."""
-    if not isinstance(threshold, int) \
-            or isinstance(threshold, bool) \
-            or not isinstance(num_signers, int) \
-            or isinstance(num_signers, bool) \
-            or not 2 <= threshold <= num_signers:
+    if not F._valid_params(threshold, num_signers):
         raise A.TransportError(
-            f"need 2 <= threshold <= num_signers, got "
-            f"{threshold!r}-of-{num_signers!r}")
+            f"need 2 <= threshold <= num_signers <= "
+            f"{F.MAX_SIGNERS}, got {threshold!r}-of-"
+            f"{num_signers!r}")
     return threshold, num_signers
 
 
@@ -320,7 +317,7 @@ def decode_transcript(payload):
 
 
 def board_public_hash(board, *, dealer_index, threshold,
-                      num_signers):
+                      num_signers, _verified_snapshot=None):
     """The public-transcript hash as the BOARD states it.
 
     Reads the dealer's write-once entry back, verifies the
@@ -338,7 +335,12 @@ def board_public_hash(board, *, dealer_index, threshold,
         raise A.TransportError(
             f"dealer {dealer_index} has no transcript on the "
             f"board")
-    BB.verify_snapshot(board.roster, board.snapshot())
+    # A caller that already verified THIS exact snapshot (and
+    # posted nothing since) need not pay a Schnorr verification
+    # per entry per dealer; any change re-verifies in full.
+    if _verified_snapshot is None \
+            or board.snapshot() != _verified_snapshot:
+        BB.verify_snapshot(board.roster, board.snapshot())
     transcript = decode_transcript(entry.payload)
     if transcript["threshold"] != threshold \
             or transcript["num_signers"] != num_signers \
@@ -451,15 +453,19 @@ def _reveal_entries(board, num_signers):
     or opening payload under ANY slot or author. A transcript
     posted as "notes" is just as visible to a rushing dealer as
     one in its canonical slot, so the barrier keys on what the
-    board shows, not on where it was filed."""
+    board shows, not on where it was filed -- the canonical
+    bytes anywhere in a payload, not only at offset 0 (a
+    one-byte prefix used to walk a transcript past the
+    barrier). A re-encoded leak (hex, encryption to a
+    colluder) is undetectable by any board and not claimed."""
     canonical = {(dealer, slot(dealer))
                  for dealer in range(1, num_signers + 1)
                  for slot in (transcript_slot, opening_slot)}
     return tuple(
         entry for entry in board.snapshot()
         if (entry.author_id, bytes(entry.slot)) in canonical
-        or bytes(entry.payload).startswith(
-            (_TRANSCRIPT_MAGIC, _OPENING_MAGIC)))
+        or _TRANSCRIPT_MAGIC in bytes(entry.payload)
+        or _OPENING_MAGIC in bytes(entry.payload))
 
 
 def _reveal_started(board, num_signers):
@@ -788,9 +794,12 @@ def verify_commit_reveal(board, threshold, num_signers):
 
 
 def _validate_ceremony(roster, identities, session_id, board,
-                       num_signers):
+                       num_signers, threshold=2):
     """Shared ceremony preconditions; returns (session_id,
     expected_ids). Nothing is posted before this passes."""
+    # Parameters first: expected_ids below materialises the
+    # signer range, so an uncapped count must be refused here.
+    _check_params(threshold, num_signers)
     if board.roster.hash != roster.hash:
         raise A.TransportError(
             "bulletin board roster does not match the ceremony "
@@ -848,11 +857,18 @@ def _deliver(roster, identities, session_id, board, threshold,
              num_signers, contributions, by_dealer, expected_ids):
     """Authenticated share delivery checked against the
     board-derived public hashes."""
+    # The board does not change during delivery: verify the
+    # snapshot once, not once per dealer (11 dealers x 33
+    # entries was 363 Python Schnorr verifications for 33
+    # entries' worth of evidence).
+    snapshot = board.snapshot()
+    BB.verify_snapshot(board.roster, snapshot)
     expected_hashes = {}
     for dealer in expected_ids:
         board_hash = board_public_hash(
             board, dealer_index=dealer, threshold=threshold,
-            num_signers=num_signers)
+            num_signers=num_signers,
+            _verified_snapshot=snapshot)
         if not hmac.compare_digest(
                 board_hash,
                 A.contribution_public_hash(by_dealer[dealer])):
@@ -890,7 +906,8 @@ def run_board_dkg(roster, identities, session_id, board,
     run_commit_reveal_dkg, which closes it.
     """
     session_id, expected_ids = _validate_ceremony(
-        roster, identities, session_id, board, num_signers)
+        roster, identities, session_id, board, num_signers,
+        threshold)
     contributions, by_dealer, payloads = _prepare_contributions(
         contributions, threshold, num_signers, expected_ids)
     for dealer in expected_ids:
@@ -935,7 +952,8 @@ def run_commit_reveal_dkg(roster, identities, session_id, board,
     (see the module limits).
     """
     session_id, expected_ids = _validate_ceremony(
-        roster, identities, session_id, board, num_signers)
+        roster, identities, session_id, board, num_signers,
+        threshold)
     contributions, by_dealer, _payloads = _prepare_contributions(
         contributions, threshold, num_signers, expected_ids)
     if salts is None:

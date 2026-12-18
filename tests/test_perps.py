@@ -1695,3 +1695,65 @@ class AdversarialFixes20261217(unittest.TestCase):
         self.assertEqual(result["intervals"], 1)
         self.assertEqual(result["longs_pay_cents"], 10_000)
         engine.conservation_check()
+
+
+class RefusedExitMutatesNothing(unittest.TestCase):
+    BTC100K = 10_000_000
+
+    def _pair(self):
+        engine = PerpEngine()
+        long_pid = engine.open("l", "mSPY", "A", "long", 100_00, 1,
+                               self.BTC100K, 100_00, hour=0)
+        short_pid = engine.open("s", "mSPY", "A", "short", 100_00, 1,
+                                self.BTC100K, 100_00, hour=0)
+        return engine, long_pid, short_pid
+
+    def _snapshot(self, engine):
+        return ({pid: (p.margin, p.last_asset_cents, p.closed)
+                 for pid, p in engine.positions.items()},
+                dict(engine._last_asset_cents), len(engine.events),
+                dict(engine.insurance), engine.treasury)
+
+    def test_refused_liquidation_and_close_move_no_margin(self):
+        engine, long_pid, short_pid = self._pair()
+        before = self._snapshot(engine)
+        # Old code settled first: the refused liquidation moved
+        # margins US$ 180/180 -> 190/170 and repriced the symbol
+        # 100_00 -> 110_00 (the price caps/sweeps/dust measure).
+        with self.assertRaises(PerpError):
+            engine.liquidate(long_pid, self.BTC100K, 110_00)
+        self.assertEqual(self._snapshot(engine), before)
+        # Refused negative-margin close likewise (old code left
+        # the book settled at 400_00, margins 480 / -120).
+        with self.assertRaises(PerpError):
+            engine.close(short_pid, self.BTC100K, 400_00)
+        self.assertEqual(self._snapshot(engine), before)
+        # The same print through liquidation still works exactly.
+        result = engine.liquidate(short_pid, self.BTC100K, 400_00)
+        self.assertEqual(result["equity_cents"], -12_000)
+        engine.conservation_check()
+
+    def test_liquidate_all_settles_each_symbol_once(self):
+        engine = PerpEngine()
+        for _ in range(50):
+            engine.open("l", "mSPY", "A", "long", 100_00, 1,
+                        self.BTC100K, 100_00, hour=0)
+        before = len(engine.events)
+        results = engine.liquidate_all(
+            {"mSPY": (self.BTC100K // 2, 100_00)})
+        self.assertEqual(len(results), 50)
+        settles = [e for e in engine.events[before:]
+                   if e["kind"] == "settle"]
+        self.assertEqual(len(settles), 1)  # was one per position+
+        engine.conservation_check()
+
+    def test_matched_notional_many_symbols_exact(self):
+        engine = PerpEngine()
+        for i in range(30):
+            engine.open("l", f"mS{i}", "A", "long", 100_00, 1,
+                        self.BTC100K, 100_00, hour=0)
+            engine.open("s", f"mS{i}", "A", "short", 60_00, 1,
+                        self.BTC100K, 100_00, hour=0)
+        self.assertEqual(engine.matched_open_notional_cents("A"),
+                         30 * 60_00)
+        engine.conservation_check()

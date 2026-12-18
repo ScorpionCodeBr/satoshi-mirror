@@ -53,6 +53,7 @@ Honest limits -- emulation, not deployment:
 """
 
 import hashlib
+import itertools
 import os
 import sys
 from dataclasses import dataclass
@@ -65,6 +66,15 @@ _ENTRY_MAGIC = b"SMBBE001"
 _MAX_SLOT = 128
 _MAX_PAYLOAD = 64 * 1024
 _SIG_LEN = 65
+# Declared board caps (2026-12-18). One ceremony posts tens of
+# small entries (an 11-dealer commit-reveal DKG: 33); without a
+# ceiling one roster author could flood unbounded 64 KiB slots,
+# and every snapshot verification -- which ceremonies run per
+# dealer -- paid a Python Schnorr verification per flooded
+# entry forever. Uncapped is not fast, it is unbounded.
+_MAX_ENTRIES = 1024
+_MAX_TOTAL_PAYLOAD = 8 * 1024 * 1024
+_MAX_VIEWS = 64
 
 
 class BoardError(A.TransportError):
@@ -215,6 +225,29 @@ class Entry:
                    signature)
 
 
+def _check_entry_shape(entry):
+    """BoardError unless every field is wire-shaped. Hand-built
+    entries reach verification directly (snapshots, equivocation
+    evidence): a negative seq or an int signature used to crash
+    the verifier with OverflowError/TypeError instead of a
+    refusal."""
+    if not isinstance(entry, Entry) \
+            or not isinstance(entry.seq, int) \
+            or isinstance(entry.seq, bool) \
+            or not 0 <= entry.seq < 2 ** 64 \
+            or not isinstance(entry.author_id, int) \
+            or isinstance(entry.author_id, bool) \
+            or not 1 <= entry.author_id <= 0xFFFFFFFF \
+            or not isinstance(entry.prev_hash, (bytes, bytearray)) \
+            or len(entry.prev_hash) != 32 \
+            or not isinstance(entry.signature, (bytes, bytearray)) \
+            or len(entry.signature) != _SIG_LEN:
+        raise BoardError("malformed board entry")
+    _check_slot(entry.slot)
+    _check_payload(entry.payload)
+    return entry
+
+
 def _verify_entry_signature(roster, entry):
     if entry.author_id not in roster:
         return False
@@ -230,6 +263,11 @@ def verify_equivocation(roster, first, second):
     """True iff both entries are validly signed by the same
     roster-pinned author for the same slot with different
     payloads -- evidence that stands without the board."""
+    try:
+        _check_entry_shape(first)
+        _check_entry_shape(second)
+    except BoardError:
+        return False
     return (first.author_id == second.author_id
             and first.slot == second.slot
             and first.payload != second.payload
@@ -245,18 +283,22 @@ def verify_snapshot(roster, entries):
     chain from genesis, author in roster, signature valid,
     no author equivocating on a slot inside the snapshot.
     """
+    # Cap before any signature work, and never materialise an
+    # unbounded iterable to count it.
+    entries = tuple(itertools.islice(entries, _MAX_ENTRIES + 1))
+    if len(entries) > _MAX_ENTRIES:
+        raise BoardError(
+            f"snapshot holds more than {_MAX_ENTRIES} entries")
+    if sum(len(e.payload) for e in entries
+           if isinstance(e, Entry)
+           and isinstance(e.payload, (bytes, bytearray))) \
+            > _MAX_TOTAL_PAYLOAD:
+        raise BoardError("snapshot payloads exceed the board cap")
     prev_hash = _genesis_hash(roster)
     slots = {}
     for expected_seq, entry in enumerate(entries):
-        if not isinstance(entry, Entry):
-            raise BoardError("snapshot holds a non-entry")
-        slot = _check_slot(entry.slot)
-        _check_payload(entry.payload)
-        if not isinstance(entry.seq, int) \
-                or isinstance(entry.seq, bool) \
-                or not isinstance(entry.author_id, int) \
-                or isinstance(entry.author_id, bool):
-            raise BoardError("snapshot entry ids must be ints")
+        _check_entry_shape(entry)
+        slot = bytes(entry.slot)
         if entry.seq != expected_seq:
             raise BoardError(
                 f"snapshot sequence gap: expected "
@@ -289,16 +331,45 @@ def check_common_view(roster, snapshots):
     the first conflicting sequence number -- the detection a
     forked board cannot talk its way out of, provided
     participants actually gossip and compare views."""
-    snapshots = [tuple(s) for s in snapshots]
+    snapshots = [tuple(itertools.islice(s, _MAX_ENTRIES + 1))
+                 for s in itertools.islice(snapshots,
+                                           _MAX_VIEWS + 1)]
     if not snapshots:
         raise BoardError("no snapshots to compare")
-    heads = [verify_snapshot(roster, s) for s in snapshots]
-    longest = max(snapshots, key=len)
+    if len(snapshots) > _MAX_VIEWS:
+        raise BoardError(f"more than {_MAX_VIEWS} views to compare")
+    # Gossip mostly delivers the SAME view many times. Identical
+    # entry-hash chains are verified once (the hash binds every
+    # field and the signature, the same assumption the chain
+    # itself rests on); 32 copies of a 40-entry view used to pay
+    # 1,280 Schnorr verifications. Malformed entries skip the
+    # cache and are refused by verify_snapshot itself.
+    verified = {}
+    heads = []
+    hashes = []
     for snapshot in snapshots:
+        try:
+            key = tuple(_check_entry_shape(e).entry_hash
+                        for e in snapshot)
+        except BoardError:
+            key = None
+        if key is not None and key in verified:
+            heads.append(verified[key])
+        else:
+            head = verify_snapshot(roster, snapshot)
+            if key is not None:
+                verified[key] = head
+            heads.append(head)
+        hashes.append(key if key is not None else tuple(
+            e.entry_hash for e in snapshot))
+    longest = max(range(len(snapshots)),
+                  key=lambda i: len(snapshots[i]))
+    for i, snapshot in enumerate(snapshots):
         for seq, entry in enumerate(snapshot):
-            if entry.entry_hash != longest[seq].entry_hash:
-                raise ForkError(seq, longest[seq], entry)
-    return heads[snapshots.index(longest)]
+            if hashes[i][seq] != hashes[longest][seq]:
+                raise ForkError(seq, snapshots[longest][seq],
+                                entry)
+    return heads[longest]
 
 
 class BulletinBoard:
@@ -313,6 +384,7 @@ class BulletinBoard:
         self.roster = roster
         self._entries = []
         self._slots = {}
+        self._payload_bytes = 0
 
     def __len__(self):
         return len(self._entries)
@@ -372,6 +444,15 @@ class BulletinBoard:
             if existing.payload == payload:
                 return existing
             raise EquivocationError(existing, entry)
+        # Caps after the idempotent-repost path: a full board
+        # still answers retries, it just grows no further.
+        if len(self._entries) >= _MAX_ENTRIES \
+                or self._payload_bytes + len(payload) \
+                > _MAX_TOTAL_PAYLOAD:
+            raise BoardError(
+                "board is at its declared entry/payload cap; "
+                "one ceremony never legitimately fills it")
         self._entries.append(entry)
         self._slots[(author_id, slot)] = entry
+        self._payload_bytes += len(payload)
         return entry

@@ -49,7 +49,12 @@ Honest limits -- emulation, not deployment:
   schedule are the owner's economic layer (ORACLE_SPEC.md
   section 1), not decided here. Old shares are not erased by
   this module -- epoch hygiene (deleting old-epoch shares) is
-  an operational duty emulation cannot perform.
+  an operational duty emulation cannot perform. Stated
+  plainly (measured 2026-12-18): resharing does NOT revoke
+  the old set. The group secret is the same, so a full old
+  quorum that kept its shares still produces signatures the
+  pinned key accepts, even after rotation to a larger
+  threshold; only erasure, or a new group key, ends that.
 - Feldman commitments are not hiding; coefficients here are
   CSPRNG scalars. Python curve math is not constant-time.
   Throwaway keys only; no real key material may ever be
@@ -96,14 +101,20 @@ class ReshareOutput:
 
 
 def _check_new_params(new_threshold, new_num_signers):
-    if not isinstance(new_threshold, int) \
-            or isinstance(new_threshold, bool) \
-            or not isinstance(new_num_signers, int) \
-            or isinstance(new_num_signers, bool) \
-            or not 2 <= new_threshold <= new_num_signers:
+    if not F._valid_params(new_threshold, new_num_signers):
         raise ReshareError(
-            f"need 2 <= new_threshold <= new_num_signers, got "
-            f"{new_threshold}-of-{new_num_signers}")
+            f"need 2 <= new_threshold <= new_num_signers <= "
+            f"{F.MAX_SIGNERS}, got {new_threshold!r}-of-"
+            f"{new_num_signers!r}")
+
+
+def _check_quorum(quorum, old_public):
+    quorum = tuple(quorum)
+    if any(not isinstance(i, int) or isinstance(i, bool)
+           or not 1 <= i <= old_public.num_signers for i in quorum) \
+            or len(set(quorum)) != len(quorum):
+        raise ReshareError(f"bad quorum {quorum!r}")
+    return tuple(sorted(quorum))
 
 
 def generate_contribution(key_package, quorum, new_threshold,
@@ -115,7 +126,11 @@ def generate_contribution(key_package, quorum, new_threshold,
     tests can use deterministic throwaway scalars.
     """
     _check_new_params(new_threshold, new_num_signers)
-    quorum = tuple(sorted(quorum))
+    quorum = _check_quorum(quorum, key_package.public)
+    if len(quorum) < key_package.public.threshold:
+        raise ReshareError(
+            f"quorum {quorum} must be duplicate-free, in range "
+            f"and at least the old threshold")
     if key_package.index not in quorum:
         raise ReshareError(
             f"dealer {key_package.index} is not in quorum {quorum}")
@@ -158,8 +173,15 @@ def _dealer_fault(contribution, old_public, quorum, new_threshold,
     provably sharing its true weighted contribution.
     """
     i = contribution.dealer_index
-    if len(contribution.commitments) != new_threshold or any(
-            p is None for p in contribution.commitments):
+    # Shape before algebra, as in chilldkg: a string or
+    # off-curve commitment past the pinned constant term used
+    # to crash the coordinator inside curve math instead of
+    # naming and excluding this dealer.
+    if not isinstance(contribution.commitments, (tuple, list)) \
+            or len(contribution.commitments) != new_threshold \
+            or not all(F._valid_point(p)
+                       for p in contribution.commitments) \
+            or not isinstance(contribution.subshares, dict):
         return "malformed commitments"
     lam = F.lagrange_coefficient(i, quorum)
     pinned = F._point_mul(old_public.verification_share(i), lam)
@@ -189,10 +211,7 @@ def run_reshare(contributions, old_public, quorum, new_threshold,
     package's group point equals the old one exactly.
     """
     _check_new_params(new_threshold, new_num_signers)
-    quorum = tuple(sorted(quorum))
-    if len(set(quorum)) != len(quorum) or any(
-            not 1 <= i <= old_public.num_signers for i in quorum):
-        raise ReshareError(f"bad quorum {quorum}")
+    quorum = _check_quorum(quorum, old_public)
     if len(quorum) < old_public.threshold:
         raise ReshareError(
             f"quorum of {len(quorum)} cannot reshare a "
@@ -259,6 +278,19 @@ def run_reshare(contributions, old_public, quorum, new_threshold,
                          1, transcript.digest())
 
 
+def _deal_or_fault(deal, kp, quorum):
+    """(contribution, None) or (None, fault): a dealer whose
+    stack explodes is a named faulty dealer to exclude and
+    re-deal around, not a coordinator crash. Only the
+    exception type is recorded, never dealer-supplied text.
+    Transport faults happen after dealing and never pass
+    through here."""
+    try:
+        return deal(kp, quorum), None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"dealer raised {type(exc).__name__}"
+
+
 def _sum_points(points):
     result = None
     for p in points:
@@ -319,7 +351,11 @@ def reshare(old_key_packages, new_threshold, new_num_signers, *,
         contributions = []
         fault = None
         for kp in quorum_kps:
-            contribution = deal(kp, quorum)
+            contribution, deal_fault = _deal_or_fault(
+                deal, kp, quorum)
+            if deal_fault is not None:
+                fault = (kp.index, deal_fault)
+                break
             if contribution is None:
                 fault = (kp.index, "silent (no contribution)")
                 break

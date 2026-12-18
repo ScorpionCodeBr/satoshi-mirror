@@ -53,7 +53,7 @@ python3 -m unittest tests.test_runbook tests.test_simulate
 python3 -m unittest discover -s tests -v
 ```
 
-1.272 testes Python em 34 módulos e 72 testes Rust do cofre. Sem fundos reais; o protótipo usa só moedas de teste da Signet.
+1.315 testes Python em 35 módulos e 72 testes Rust do cofre. Sem fundos reais; o protótipo usa só moedas de teste da Signet.
 
 ## Documentos
 

@@ -108,5 +108,23 @@ class TestInputRefusal(unittest.TestCase):
                 run_emulated_perps(**kwargs)
 
 
+class TestAdlLiquidationsCounted(unittest.TestCase):
+    def test_insolvent_counterparty_draw_and_reopening_counted(self):
+        # BTC -90% plus mSPY +20% at hour 1: the mSPY long is
+        # liquidatable and its liquidation resolves the negative
+        # short first (ADL), which carries the insurance draw.
+        # Old driver read only direct returns: 13 liquidations,
+        # no draws, 13 positions open (short never replaced).
+        result = run_emulated_perps(hours=4, btc_shock=(1, -9000),
+                                    asset_shock=(1, "mSPY", 2000))
+        self.assertEqual(result["liquidations"], 14)
+        self.assertEqual(result["reopenings"], 14)
+        self.assertEqual(result["positions_open"], 14)
+        self.assertGreater(result["insurance_draw_total_cents"], 0)
+        self.assertTrue([d for d in result["insurance_draws"]
+                         if d[1] == "mSPY"])
+        self.assertTrue(result["conservation_ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

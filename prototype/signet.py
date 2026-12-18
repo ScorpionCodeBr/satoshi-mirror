@@ -495,8 +495,23 @@ def _legacy_signet_address_type(address):
     """p2pkh/p2sh for a checksum-valid Signet base58 address."""
     alphabet = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
                 "abcdefghijkmnopqrstuvwxyz")
-    if not isinstance(address, str) or not address or \
-            any(c not in alphabet for c in address):
+    if not isinstance(address, str) or not address:
+        return None
+    # Length judged before the alphabet scan and the
+    # big-integer fold below, which
+    # is quadratic in the address length (each step multiplies
+    # the whole accumulated integer): a 180,000-character
+    # address field inside the 8 MiB API/tx-JSON cap took
+    # 59.5 s to refuse (measured 2026-12-18, loaded VM;
+    # 20k/60k/180k = 1.0/6.2/59.5 s). Nothing valid is lost:
+    # a checked address is 25 bytes, each leading "1" is one
+    # zero byte, and 36 non-leading base58 digits already
+    # exceed 58**35 > 256**25, so both bounds only refuse
+    # spellings the 25-byte check below refused anyway.
+    leading = len(address) - len(address.lstrip("1"))
+    if leading > 25 or len(address) - leading > 35:
+        return None
+    if any(c not in alphabet for c in address):
         return None
     number = 0
     for char in address:
@@ -1927,6 +1942,20 @@ def decode_signet_address(address):
             f"address {address!r} is not a Signet tb1 address; "
             "this prototype never touches mainnet")
     data_part = address[3:]
+    # 1 version + at most 64 five-bit groups (a 40-byte
+    # program) + 6 checksum characters: anything longer was
+    # always refused below (padding or program size), but
+    # only after the checksum and an unmasked-accumulator
+    # conversion quadratic in the length -- a checksum-valid
+    # 180,010-character address took 28.5 s to refuse
+    # (measured 2026-12-18, loaded VM). Same accepted set,
+    # refused by length first; the address itself is not
+    # echoed back at attacker-chosen size.
+    if len(data_part) > 71:
+        raise SignetError(
+            f"address is {len(address)} characters; no tb1 "
+            "address with a 2..40-byte witness program is "
+            "longer than 74, refusing it unread")
     if len(data_part) < 6 or any(c not in _BECH32_CHARSET
                                  for c in data_part):
         raise SignetError(f"address {address!r} has invalid bech32 data")
@@ -1950,6 +1979,7 @@ def decode_signet_address(address):
         while bits >= 8:
             bits -= 8
             program.append((acc >> bits) & 0xFF)
+        acc &= (1 << bits) - 1  # spent bits never accumulate
     if bits >= 5 or ((acc << (8 - bits)) & 0xFF):
         raise SignetError(f"address {address!r} has invalid padding")
     if not 2 <= len(program) <= 40:
@@ -1981,6 +2011,7 @@ def encode_signet_address(version, program):
         while bits >= 5:
             bits -= 5
             data.append((acc >> bits) & 31)
+        acc &= (1 << bits) - 1  # spent bits never accumulate
     if bits:
         data.append((acc << (5 - bits)) & 31)
     hrp_expand = [ord(c) >> 5 for c in "tb"] + [0] + \
@@ -2062,6 +2093,32 @@ MAX_RAW_TX_BYTES = 1_000_000
 MAX_MONEY_SATS = 21_000_000 * 100_000_000
 
 
+def _cleaned_raw_hex(raw_hex, max_bytes):
+    """Stripped lowercase raw-tx hex within ``max_bytes``.
+
+    The byte cap is judged on the hex length before the
+    per-character hex scan and ``bytes.fromhex``: until
+    2026-12-18 every raw validator scanned and decoded the
+    whole attacker-sized string first and applied its cap to
+    the result (20 MB of hex against parse_raw_tx's 1 MB cap:
+    3.6 s to refuse, measured on a loaded VM). An over-cap
+    string is refused either way; only the reason changes
+    from "not valid hex" to its size when it is both.
+    """
+    if not isinstance(raw_hex, str):
+        raise SignetError("raw tx must be a hex string")
+    cleaned = raw_hex.strip().lower()
+    if len(cleaned) > 2 * max_bytes:
+        raise SignetError(
+            f"raw tx hex is {len(cleaned)} characters, over "
+            f"twice the {max_bytes}-byte cap; refusing it "
+            "undecoded")
+    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
+                                for c in cleaned):
+        raise SignetError("raw tx is not valid hex")
+    return cleaned
+
+
 def parse_raw_tx(raw_hex):
     """Parse a raw transaction (legacy or SegWit) locally.
 
@@ -2072,11 +2129,8 @@ def parse_raw_tx(raw_hex):
     inclusion + contents are what is being bound here, signature
     validity is the chain's (and the broadcast validators').
     """
-    if not isinstance(raw_hex, str):
-        raise SignetError("raw tx must be a hex string")
-    cleaned = raw_hex.strip().lower()
-    if not cleaned or len(cleaned) % 2 or any(
-            c not in "0123456789abcdef" for c in cleaned):
+    cleaned = _cleaned_raw_hex(raw_hex, MAX_RAW_TX_BYTES)
+    if not cleaned:
         raise SignetError("raw tx is not valid hex")
     raw = bytes.fromhex(cleaned)
     if len(raw) > MAX_RAW_TX_BYTES:
@@ -2376,12 +2430,7 @@ def _validate_raw_vault_spend(raw_hex, lock_txid, lock_vout_index,
     _require_payout_address(user_address, "user",
                             vault_address, "vault")
     user_script = script_pubkey_for_address(user_address)
-    if not isinstance(raw_hex, str):
-        raise SignetError("raw tx must be a hex string")
-    cleaned = raw_hex.strip().lower()
-    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
-                                for c in cleaned):
-        raise SignetError("raw tx is not valid hex")
+    cleaned = _cleaned_raw_hex(raw_hex, 10_000)
     raw = bytes.fromhex(cleaned)
     if not 0 < len(raw) <= 10_000:
         raise SignetError(f"raw tx is {len(raw)} bytes; a {kind} is ~162")
@@ -2573,10 +2622,14 @@ def _ec_add(p1, p2):
     x2, y2 = p2
     if x1 == x2 and (y1 + y2) % _EC_P == 0:
         return None
+    # Extended-Euclid inverse, same value as Fermat's
+    # pow(x, _EC_P - 2, _EC_P) at ~1/200 the measured cost
+    # (2026-12-18); verification only, no constant-time claim
+    # (see ledger._point_add).
     if p1 == p2:
-        slope = 3 * x1 * x1 * pow(2 * y1, _EC_P - 2, _EC_P) % _EC_P
+        slope = 3 * x1 * x1 * pow(2 * y1, -1, _EC_P) % _EC_P
     else:
-        slope = (y2 - y1) * pow(x2 - x1, _EC_P - 2, _EC_P) % _EC_P
+        slope = (y2 - y1) * pow(x2 - x1, -1, _EC_P) % _EC_P
     x3 = (slope * slope - x1 - x2) % _EC_P
     return (x3, (slope * (x1 - x3) - y1) % _EC_P)
 
@@ -2648,7 +2701,7 @@ def _parse_der_signature(raw, label):
 
 def _ecdsa_verify(point, r, s, sighash):
     z = int.from_bytes(sighash, "big")
-    w = pow(s, _EC_N - 2, _EC_N)
+    w = pow(s, -1, _EC_N)  # s in 1..n-1, judged at parse
     result = _ec_add(_ec_mul(_EC_G, z * w % _EC_N),
                      _ec_mul(point, r * w % _EC_N))
     return result is not None and result[0] % _EC_N == r
@@ -2717,12 +2770,7 @@ def validate_raw_p2wsh_release_tx(
     _require_payout_address(user_address, "user",
                             vault_address, "vault")
     user_script = script_pubkey_for_address(user_address)
-    if not isinstance(raw_hex, str):
-        raise SignetError("raw tx must be a hex string")
-    cleaned = raw_hex.strip().lower()
-    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
-                                for c in cleaned):
-        raise SignetError("raw tx is not valid hex")
+    cleaned = _cleaned_raw_hex(raw_hex, 10_000)
     raw = bytes.fromhex(cleaned)
     if not 0 < len(raw) <= 10_000:
         raise SignetError(f"raw tx is {len(raw)} bytes; a release "
@@ -3007,12 +3055,7 @@ def validate_raw_staging_spend_tx(
                             staging_address, "staging")
     destination_script = script_pubkey_for_address(
         destination_address)
-    if not isinstance(raw_hex, str):
-        raise SignetError("raw tx must be a hex string")
-    cleaned = raw_hex.strip().lower()
-    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
-                                for c in cleaned):
-        raise SignetError("raw tx is not valid hex")
+    cleaned = _cleaned_raw_hex(raw_hex, 10_000)
     raw = bytes.fromhex(cleaned)
     if not 0 < len(raw) <= 10_000:
         raise SignetError(f"raw tx is {len(raw)} bytes; a "
@@ -3418,12 +3461,7 @@ def validate_raw_seizure_tx(raw_hex, lock_txid, lock_vout_index,
             "raw seizure broadcast covers the Taproot (v1) vault "
             "only; the WP2b P2WSH witness shape is not broadcast here")
     vault_script = script_pubkey_for_address(vault_address)
-    if not isinstance(raw_hex, str):
-        raise SignetError("raw tx must be a hex string")
-    cleaned = raw_hex.strip().lower()
-    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
-                                for c in cleaned):
-        raise SignetError("raw tx is not valid hex")
+    cleaned = _cleaned_raw_hex(raw_hex, 10_000)
     raw = bytes.fromhex(cleaned)
     if not 0 < len(raw) <= 10_000:
         raise SignetError(f"raw tx is {len(raw)} bytes; a seizure is ~200")
@@ -3733,12 +3771,7 @@ def validate_raw_lock_tx(raw_hex, vault_address, required_sats):
             "vault address is not a vault shape (Taproot P2TR or "
             "P2WSH); refusing to fund a non-vault output")
     vault_script = script_pubkey_for_address(vault_address)
-    if not isinstance(raw_hex, str):
-        raise SignetError("raw tx must be a hex string")
-    cleaned = raw_hex.strip().lower()
-    if len(cleaned) % 2 or any(c not in "0123456789abcdef"
-                                for c in cleaned):
-        raise SignetError("raw tx is not valid hex")
+    cleaned = _cleaned_raw_hex(raw_hex, 100_000)
     raw = bytes.fromhex(cleaned)
     if not 0 < len(raw) <= 100_000:
         raise SignetError(f"raw tx is {len(raw)} bytes; a lock is ~200")

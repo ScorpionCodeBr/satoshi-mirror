@@ -42,9 +42,10 @@ gas, so a real gap could draw where this run does not);
 replacement entrants always arrive with full margin (a
 real book after a crash may stay one-sided, and unmatched
 interest here would then neither gain nor lose); the
-funding clamp is proposed, not decided; no perp fee is
-decided, so none is charged and the sub-funds only
-deplete; launch gate unchanged (no perps before spot
+funding clamp is proposed, not decided; the decided 0.05%
+opening fee is charged on every (re)opening and credited
+to the class sub-fund (liquidation is exempt, and this
+driver never closes voluntarily); launch gate unchanged (no perps before spot
 has 6 clean months). Exact Fraction accounting, throwaway
 amounts, never real funds or mainnet.
 """
@@ -276,12 +277,20 @@ def run_emulated_perps(hours=DEFAULT_HOURS, seed=DEFAULT_SEED,
         # just-settled margins (liquidate() re-settles, a no-op
         # at the same price); liquidate_all would re-settle
         # every book once per position, every hour.
-        results = [
-            engine.liquidate(pid, btc_cents,
-                             asset_cents[pos.symbol])
-            for pid, pos in sorted(engine.positions.items())
-            if not pos.closed
-            and engine.liquidatable(pos, btc_cents)]
+        # Count every liquidation the engine books, including
+        # insolvent counterparties resolved first inside a
+        # liquidation (ADL): those carry the insurance draw and
+        # haircut, so reading only the direct return values
+        # reported a calm run -- no draw, one liquidation fewer,
+        # and the ADL side never replaced, leaving the book
+        # one-sided for the rest of the run.
+        events_before = len(engine.events)
+        for pid, pos in sorted(engine.positions.items()):
+            if not pos.closed and engine.liquidatable(pos, btc_cents):
+                engine.liquidate(pid, btc_cents,
+                                 asset_cents[pos.symbol])
+        results = [event for event in engine.events[events_before:]
+                   if event["kind"] == "liquidation"]
         for result in results:
             liquidations += 1
             key = (result["symbol"], result["side"])

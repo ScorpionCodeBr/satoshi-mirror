@@ -49,6 +49,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import signet  # noqa: E402
 
 POLL_SECS = 60
+# The acceptance state is a handful of vault objects with one
+# presigned final each (kilobytes). Until 2026-12-18 load_vault
+# buffered and parsed it whole with no cap -- the one file in
+# this prototype without the bounded-read discipline every
+# network answer and ledger file already had (a 50 MB state
+# parsed entire before any gate; 200 KB of nesting escaped as
+# RecursionError). 4 MiB is thousands of vault records.
+MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_BACKOFF_SECS = 600
 MAX_FEE_SATS = 10_000
 REQUIRED_FIELDS = (
@@ -159,8 +167,26 @@ class SignetClient:
         except signet.SignetError as exc:
             raise ApiAnswerError(str(exc)) from None
 
+    def _json_answer(self, body, label):
+        """One API body as JSON, or ApiAnswerError to retry.
+
+        A body inside the 1 MB cap can nest ~400,000 deep or
+        carry a 5,000-digit integer; json.loads answers
+        RecursionError / plain ValueError, and until
+        2026-12-18 both escaped tx_status/outspend/tx_known
+        as tracebacks (reproduced) instead of the malformed-
+        answer refusal this watcher retries on.
+        """
+        try:
+            return json.loads(body)
+        except (ValueError, RecursionError):
+            raise ApiAnswerError(
+                f"Signet API {label} answer is not readable "
+                "JSON") from None
+
     def tx_status(self, txid):
-        return json.loads(self._get(f"/tx/{txid}/status"))
+        return self._json_answer(
+            self._get(f"/tx/{txid}/status"), "status")
 
     def tx_known(self, txid):
         """True if the API knows the tx (mempool or chain).
@@ -181,11 +207,7 @@ class SignetClient:
         # a different tx, an error JSON and an HTML page all
         # read as "known" (reproduced), so the watcher waited
         # forever on a final nobody had broadcast.
-        try:
-            tx = json.loads(body)
-        except ValueError:
-            raise ApiAnswerError(
-                "Signet API tx answer is not JSON") from None
+        tx = self._json_answer(body, "tx")
         if not isinstance(tx, dict) \
                 or not signet._is_txid(tx.get("txid")) \
                 or tx["txid"].lower() != txid.lower():
@@ -195,8 +217,8 @@ class SignetClient:
         return True
 
     def outspend(self, txid, vout):
-        return json.loads(
-            self._get(f"/tx/{txid}/outspend/{vout}"))
+        return self._json_answer(
+            self._get(f"/tx/{txid}/outspend/{vout}"), "outspend")
 
     def broadcast_final(self, vault):
         return signet.broadcast_staging_spend_tx(
@@ -216,8 +238,18 @@ def earliest_broadcast_tip(trigger_height, delay_blocks):
 
 
 def load_vault(state_path, vault_key):
-    with open(state_path) as handle:
-        state = json.load(handle)
+    with open(state_path, "rb") as handle:
+        raw = handle.read(MAX_STATE_BYTES + 1)
+    if len(raw) > MAX_STATE_BYTES:
+        raise WatcherError(
+            f"state file is over the {MAX_STATE_BYTES}-byte "
+            "cap; refusing to buffer it whole (an acceptance "
+            "state is kilobytes of vault records)")
+    try:
+        state = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise WatcherError(
+            f"state file is not readable JSON: {exc}") from None
     try:
         vault = state[vault_key]
     except (KeyError, TypeError):

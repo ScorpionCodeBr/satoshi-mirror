@@ -289,5 +289,29 @@ class TestSubsharePayloadBinding(unittest.TestCase):
             self.receive(recipient_ch, frame)
 
 
+
+class TestCrashingDealerRegressions(unittest.TestCase):
+    """2026-12-18 probe: a crashing dealer crashed the
+    authenticated ceremony instead of being excluded; transport
+    faults still abort (they never pass through the deal hook)."""
+
+    def test_crashing_dealer_excluded_and_redealt(self):
+        old = old_key()
+        dealer_ops = {i: 100 + i for i in range(1, 6)}
+        recipient_ops = {i: 200 + i for i in range(1, 5)}
+
+        def deal(kp, quorum):
+            if kp.index == 1:
+                raise RuntimeError("dealer crashed")
+            return RS.generate_contribution(kp, quorum, 2, 4)
+
+        out, _, _ = ceremony(old, dealer_ops, recipient_ops,
+                             deal=deal)
+        self.assertEqual(out.excluded,
+                         ((1, "dealer raised RuntimeError"),))
+        self.assertEqual(out.dealer_quorum, (2, 3, 4))
+        self.assertEqual(out.public.group_point,
+                         old.public.group_point)
+
 if __name__ == "__main__":
     unittest.main()

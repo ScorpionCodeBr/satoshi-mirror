@@ -523,6 +523,13 @@ def parse_nasdaq_json(text, asset, now_unix):
     if not rows:
         raise OracleError("Nasdaq response has no daily bars")
     parsed = []
+    # A set, not a rescan of ``parsed`` per row: the duplicate
+    # check was quadratic in a venue-chosen row count, and
+    # 15,000 distinct rows (645 KB, inside the 1 MiB venue
+    # cap) took 35.1 s against 5.8 s for 5,000 (measured
+    # 2026-12-18, loaded VM). Same rows accepted, same
+    # duplicate refused, in row order.
+    seen_sessions = set()
     for row in rows:
         row = _require_dict(row, "Nasdaq row")
         raw_date = row.get("date")
@@ -550,10 +557,11 @@ def parse_nasdaq_json(text, asset, now_unix):
             raise OracleError(
                 f"Nasdaq close {close} for {session} is not "
                 "positive")
-        if any(seen == session for seen, _ in parsed):
+        if session in seen_sessions:
             raise OracleError(
                 f"Nasdaq printed session {session} twice; "
                 "refusing to let row order pick the close")
+        seen_sessions.add(session)
         parsed.append((session, close))
     session, close = max(parsed, key=lambda item: item[0])
     if close <= 0:

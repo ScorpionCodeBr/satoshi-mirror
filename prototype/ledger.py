@@ -1487,12 +1487,23 @@ def _point_add(p1, p2):
         return p1
     x1, y1 = p1
     x2, y2 = p2
-    if x1 == x2 and y1 != y2:
+    if x1 == x2 and (y1 != y2 or y1 % _P == 0):
+        # P + (-P), and the y == 0 doubling no secp256k1 point
+        # reaches: infinity, never a slope through 0.
         return None
+    # pow(x, -1, _P) is the same modular inverse Fermat's
+    # pow(x, _P - 2, _P) computed, by extended Euclid instead
+    # of a 256-bit exponentiation: measured 2026-12-18 at
+    # 0.222 s vs 0.001 s per 200 inverses, and this inverse
+    # runs once per point addition, ~400 per scalar multiply,
+    # so it was ~95% of status()/mint/verify wall time.
+    # Neither form is constant-time, and _point_mul already
+    # branches on scalar bits; this file verifies only, and
+    # no constant-time claim is made anywhere it is reused.
     if p1 == p2:
-        slope = 3 * x1 * x1 * pow(2 * y1, _P - 2, _P) % _P
+        slope = 3 * x1 * x1 * pow(2 * y1, -1, _P) % _P
     else:
-        slope = (y2 - y1) * pow(x2 - x1, _P - 2, _P) % _P
+        slope = (y2 - y1) * pow(x2 - x1, -1, _P) % _P
     x3 = (slope * slope - x1 - x2) % _P
     return (x3, (slope * (x1 - x3) - y1) % _P)
 
@@ -1635,6 +1646,7 @@ def _bech32_signet(version, program):
         while bits >= 5:
             bits -= 5
             data.append((acc >> bits) & 31)
+        acc &= (1 << bits) - 1  # spent bits never accumulate
     if bits:
         data.append((acc << (5 - bits)) & 31)
     hrp_expand = [ord(c) >> 5 for c in "tb"] + [0] + \
@@ -2058,7 +2070,11 @@ def _strict_json_load(fh, label):
         raise LedgerError(
             f"{label} nests too deeply to be a ledger record; "
             "refusing it")
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError) as exc:
+        # ValueError, not only JSONDecodeError: a 5,000-digit
+        # integer trips Python's int-string limit as a plain
+        # ValueError, which escaped as a traceback instead of
+        # this refusal (reproduced 2026-12-18).
         raise LedgerError(f"{label} is not valid JSON: {exc}")
 
 

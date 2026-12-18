@@ -1456,7 +1456,7 @@ class AdversarialFixes20261217(unittest.TestCase):
         with self.assertRaises(MirrorChainError):
             chain.mint("eve", "mNEW", "C", 100_00, self.BTC100K,
                        100_00)
-        chain.set_pause("unexplained_vault_spend", 6)
+        chain.resume_pause(9)  # resume is 9-of-11, section 6
         # The refused attempt squatted nothing: class A is free.
         chain.mint("eve", "mNEW", "A", 100_00, self.BTC100K, 100_00)
         chain.conservation_check()
@@ -1602,4 +1602,84 @@ class AdversarialFixes20261217(unittest.TestCase):
         chain.top_up(pid, 1)
         self.assertIsInstance(chain.positions[pid].collateral,
                               Fraction)
+        chain.conservation_check()
+
+
+class PauseAndScopeAdversarial(unittest.TestCase):
+    BTC100K = 10_000_000
+
+    def test_short_attestation_never_resumes_a_standing_pause(self):
+        chain = MirrorChain()
+        self.assertTrue(chain.set_pause(
+            "unexplained_vault_spend", 7)["paused"])
+        # Old code: re-calling with 0 (or 6) operators cleared
+        # the pause and minting reopened. Resume is 9-of-11.
+        for operators in (0, 6):
+            self.assertTrue(chain.set_pause(
+                "unexplained_vault_spend", operators)["paused"])
+            with self.assertRaises(MirrorChainError):
+                chain.mint("eve", "mSPY", "A", 100_00,
+                           self.BTC100K, 100_00)
+        with self.assertRaises(MirrorChainError):
+            chain.resume_pause(8)
+        chain.resume_pause(9)
+        chain.mint("alice", "mSPY", "A", 100_00, self.BTC100K, 100_00)
+        with self.assertRaises(MirrorChainError):
+            chain.resume_pause(9)  # nothing standing
+        chain.conservation_check()
+
+    def test_pause_with_clock_expires_after_72_hours(self):
+        chain = MirrorChain()
+        out = chain.set_pause("ec_break_demonstrated", 7, hour=10)
+        self.assertEqual(out["until_hour"], 82)
+        with self.assertRaises(MirrorChainError):
+            chain.mint("a", "mSPY", "A", 100_00, self.BTC100K,
+                       100_00, hour=81)
+        # A fresh 7-of-11 call over the active pause extends nothing.
+        self.assertEqual(chain.set_pause(
+            "ec_break_demonstrated", 7, hour=80)["until_hour"], 82)
+        chain.mint("a", "mSPY", "A", 100_00, self.BTC100K, 100_00,
+                   hour=82)
+        chain.conservation_check()
+
+    def test_wrong_class_symbol_acts_refused(self):
+        chain = MirrorChain()
+        chain.mint("a", "mSPY", "A", 100_00, self.BTC100K, 100_00)
+        # Old code recorded a 9-of-11 closure of mSPY under class
+        # C as declared, and minting in A never consulted it.
+        calls = [
+            lambda: chain.declare_emergency_closure(
+                "C", "oracle_dead", 9, "a" * 64, symbol="mSPY", hour=0),
+            lambda: chain.declare_asset_halt(
+                "C", "mSPY", "oracle_dead", 7, "a" * 64, hour=0),
+            lambda: chain.record_oracle_print("C", "mSPY", 0),
+            lambda: chain.declare_oracle_staleness_settlement(
+                "C", "mSPY", 5000),
+        ]
+        for call in calls:
+            with self.assertRaises(MirrorChainError):
+                call()
+        # The pinned class still works, and actually halts.
+        self.assertTrue(chain.declare_emergency_closure(
+            "A", "oracle_dead", 9, "a" * 64, symbol="mSPY",
+            hour=0)["declared"])
+        with self.assertRaises(MirrorChainError):
+            chain.mint("b", "mSPY", "A", 100_00, self.BTC100K, 100_00)
+        chain.conservation_check()
+
+    def test_fractional_cent_debt_can_close_exactly(self):
+        chain = MirrorChain()
+        pid = chain.mint("a", "mX", "A", 100, self.BTC100K, 300)
+        # Units 1/3; at 301 the debt is 301/3 cents. Integer-only
+        # redeem left 1/3 cent of debt trapping 80 cents of
+        # collateral (100 redeemed at par of 180 locked) forever.
+        self.assertEqual(chain.debt_cents(chain.positions[pid], 301),
+                         Fraction(301, 3))
+        for bad in (100.5, True, "301/3", Fraction(-1, 3)):
+            with self.assertRaises(MirrorChainError):
+                chain.redeem(pid, bad, self.BTC100K, 301)
+        paid = chain.redeem(pid, Fraction(301, 3), self.BTC100K, 301)
+        self.assertTrue(chain.positions[pid].closed)
+        fee = Fraction(301, 3) * 10 / 10_000 / self.BTC100K
+        self.assertEqual(paid, Fraction(180, self.BTC100K) - fee)
         chain.conservation_check()

@@ -517,19 +517,21 @@ class PerpEngine:
         gap against in this book.
         """
         D._check_class(asset_class)
-        total = Fraction(0)
-        symbols = {p.symbol for p in self.positions.values()
-                   if not p.closed and p.asset_class == asset_class}
-        for symbol in symbols:
-            book = [p for p in self._book(symbol)
-                    if p.asset_class == asset_class]
-            long_units = sum((p.units for p in book
-                              if p.side == "long"), Fraction(0))
-            short_units = sum((p.units for p in book
-                               if p.side == "short"), Fraction(0))
-            total += (min(long_units, short_units)
-                      * self._last_asset_cents[symbol])
-        return total
+        # One pass over the book, not one full scan per symbol:
+        # this runs on every fee credit, so a per-symbol rescan
+        # made opening into a many-symbol class quadratic in
+        # symbols x positions for the same exact sum.
+        units = {}
+        for pos in self.positions.values():
+            if pos.closed or pos.asset_class != asset_class:
+                continue
+            sides = units.setdefault(
+                pos.symbol, [Fraction(0), Fraction(0)])
+            sides[0 if pos.side == "long" else 1] += pos.units
+        return sum((min(long_units, short_units)
+                    * self._last_asset_cents[symbol]
+                    for symbol, (long_units, short_units)
+                    in units.items()), Fraction(0))
 
     @staticmethod
     def _check_cap(cap_cents, allow_none=False):
@@ -1521,9 +1523,11 @@ class PerpEngine:
         pos = self._open(pid)
         self._check_prices(btc_usd_cents, asset_usd_cents)
         self._check_hour(hour, allow_none=True)
-        self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
-        if pos.margin < 0:
+        _book, deltas, _m, _t = self._settle_plan(
+            pos.symbol, btc_usd_cents, asset_usd_cents)
+        if pos.margin + deltas.get(pos.pid, Fraction(0)) < 0:
             raise PerpError("negative margin: liquidate, do not close")
+        self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
         adl = self._resolve_insolvent(pos, btc_usd_cents,
                                       asset_usd_cents, hour)
         # Voluntary-closing fee: 0.05% of current notional, taken
@@ -1562,6 +1566,38 @@ class PerpEngine:
         return paid
 
     # -- variation margin -----------------------------------------
+    def _settle_plan(self, symbol, btc_usd_cents, asset_usd_cents):
+        """The settlement ``settle`` would book, mutating nothing.
+
+        Returns (book, {pid: qBTC margin delta}, matched units,
+        cents to longs). Close and liquidation judge their
+        refusal on this plan first, so a refused exit moves no
+        margin -- the module contract -- instead of settling
+        the whole book (and repricing the symbol's last known
+        price, which caps, sweeps and the dust tail measure)
+        at a print whose exit was then refused.
+        """
+        book = self._pinned_book(symbol)
+        long_units = sum((p.units for p in book if p.side == "long"),
+                         Fraction(0))
+        short_units = sum((p.units for p in book if p.side == "short"),
+                          Fraction(0))
+        matched = min(long_units, short_units)
+        to_longs = Fraction(0)
+        deltas = {}
+        for pos in book:
+            delta = asset_usd_cents - pos.last_asset_cents
+            side_units = long_units if pos.side == "long" else short_units
+            pnl_cents = Fraction(0)
+            if matched and side_units:
+                pnl_cents = (pos.units * delta * matched / side_units)
+                if pos.side == "short":
+                    pnl_cents = -pnl_cents
+                if pos.side == "long":
+                    to_longs += pnl_cents
+            deltas[pos.pid] = pnl_cents / btc_usd_cents
+        return book, deltas, matched, to_longs
+
     def settle(self, symbol, btc_usd_cents, asset_usd_cents):
         """Transfer PnL since each position's last settled price.
 
@@ -1573,23 +1609,10 @@ class PerpEngine:
         """
         self._check_name("symbol", symbol)
         self._check_prices(btc_usd_cents, asset_usd_cents)
-        book = self._pinned_book(symbol)
-        long_units = sum((p.units for p in book if p.side == "long"),
-                         Fraction(0))
-        short_units = sum((p.units for p in book if p.side == "short"),
-                          Fraction(0))
-        matched = min(long_units, short_units)
-        to_longs = Fraction(0)
+        book, deltas, matched, to_longs = self._settle_plan(
+            symbol, btc_usd_cents, asset_usd_cents)
         for pos in book:
-            delta = asset_usd_cents - pos.last_asset_cents
-            side_units = long_units if pos.side == "long" else short_units
-            if matched and side_units:
-                pnl_cents = (pos.units * delta * matched / side_units)
-                if pos.side == "short":
-                    pnl_cents = -pnl_cents
-                pos.margin += pnl_cents / btc_usd_cents
-                if pos.side == "long":
-                    to_longs += pnl_cents
+            pos.margin += deltas[pos.pid]
             pos.last_asset_cents = asset_usd_cents
         if book:
             self._last_asset_cents[symbol] = asset_usd_cents
@@ -1860,8 +1883,11 @@ class PerpEngine:
         """Permissionless liquidation at/below the decided level.
 
         Settles variation margin first. A position above its
-        level is refused (settlement at the print stands, as
-        with any settle). Before the keeper/owner payout, other
+        level is refused with nothing settled: the refusal is
+        judged on the settlement plan, so a refused liquidation
+        cannot move the book's margin or last known price at a
+        suspect print (module contract). Before the keeper/owner
+        payout, other
         negative-margin positions in the same symbol and class
         are liquidated first, exactly as in ``close``, so a
         liquidation payout cannot leave ahead of an insolvent
@@ -1873,9 +1899,19 @@ class PerpEngine:
         pos = self._open(pid)
         self._check_prices(btc_usd_cents, asset_usd_cents)
         self._check_hour(hour, allow_none=True)
-        self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
-        if not self.liquidatable(pos, btc_usd_cents):
+        _book, deltas, _m, _t = self._settle_plan(
+            pos.symbol, btc_usd_cents, asset_usd_cents)
+        settled_margin = pos.margin + deltas.get(pos.pid, Fraction(0))
+        if settled_margin * btc_usd_cents \
+                > self.liquidation_level_cents(pos):
             raise PerpError("position is above its liquidation level")
+        self.settle(pos.symbol, btc_usd_cents, asset_usd_cents)
+        return self._liquidate_settled(pos, btc_usd_cents,
+                                       asset_usd_cents, hour)
+
+    def _liquidate_settled(self, pos, btc_usd_cents,
+                           asset_usd_cents, hour):
+        """ADL + liquidation for a book already settled at print."""
         adl = self._resolve_insolvent(pos, btc_usd_cents,
                                       asset_usd_cents, hour)
         result = self._liquidate_one(pos, btc_usd_cents,
@@ -1901,15 +1937,25 @@ class PerpEngine:
                     "prices must map symbol to "
                     "(btc_cents, asset_cents)")
             self._check_prices(pair[0], pair[1])
+        # Settle each symbol once, not once per position (plus
+        # again inside every liquidation): the old loop rescanned
+        # and re-settled the whole book per pid, quadratic in
+        # book size with a zero-delta settle event per pass. The
+        # liquidations, amounts and order are unchanged; only
+        # the redundant zero-delta settle events are gone.
         results = []
+        settled = set()
         for pid in sorted(self.positions):
             pos = self.positions[pid]
             if pos.closed or pos.symbol not in prices:
                 continue
             btc, asset = prices[pos.symbol]
-            self.settle(pos.symbol, btc, asset)
+            if pos.symbol not in settled:
+                self.settle(pos.symbol, btc, asset)
+                settled.add(pos.symbol)
             if not pos.closed and self.liquidatable(pos, btc):
-                results.append(self.liquidate(pid, btc, asset))
+                results.append(
+                    self._liquidate_settled(pos, btc, asset, None))
         return results
 
     # -- accounting -------------------------------------------------

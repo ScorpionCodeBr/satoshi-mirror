@@ -715,5 +715,29 @@ class TestBarrierAndShapeRegressions(unittest.TestCase):
                 DB.abort_report(board, threshold, num,
                                 DB.DeadlinePolicy(1, 2), 99)
 
+
+class TestPrefixedLeakAndCapRegressions(unittest.TestCase):
+    """2026-12-18 probe: a one-byte prefix walked a transcript
+    past the commit barrier; signer counts were uncapped."""
+
+    def test_prefixed_transcript_closes_commit_phase(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        board.post(identities[1], b"notes",
+                   b" " + DB.encode_transcript(
+                       contributions[0], T, N))
+        with self.assertRaises(A.TransportError):
+            DB.post_commitment(board, identities[2],
+                               contributions[1], T, N, b"s" * 32)
+
+    def test_signer_count_capped_before_range(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        with self.assertRaises(A.TransportError):
+            DB.run_board_dkg(roster, identities, SESSION, board,
+                             2, 10 ** 12)
+        with self.assertRaises(A.TransportError):
+            DB._check_params(2, F.MAX_SIGNERS + 1)
+
 if __name__ == "__main__":
     unittest.main()

@@ -349,6 +349,7 @@ class MirrorChain:
         self.insurance = {c: Fraction(0) for c in D.CLASSES}  # qBTC
         self.treasury = Fraction(0)                            # qBTC
         self.paused = False
+        self._pause_until_hour = None  # None: no clock proved
         self.events = []        # dicts: kind, symbol, class, amounts
         # Symbol -> class, fixed by the first accepted mint;
         # a divergent mint is refused (class shopping).
@@ -598,6 +599,22 @@ class MirrorChain:
                 f"{empty_since + D.SPOT_WIND_DOWN_DORMANT_HOURS}")
         return empty_since
 
+    def _check_symbol_class(self, symbol, asset_class):
+        """Refuse a symbol-scoped act naming the wrong class.
+
+        Halts, closures and oracle prints are keyed by
+        (class, symbol), so accepting one under a class the
+        symbol is not fixed to would record a declared halt
+        that minting never consults -- a 9-of-11 closure that
+        halts nothing. Mirrors the perp book's guard. An
+        unpinned symbol (never minted) has no class to check.
+        """
+        pinned = self._symbol_class.get(symbol)
+        if pinned is not None and pinned != asset_class:
+            raise MirrorChainError(
+                f"{symbol} is fixed to class {pinned} by its "
+                f"first accepted mint; class {asset_class} refused")
+
     def declare_emergency_closure(self, asset_class, trigger,
                                   attesting_operators, evidence_hash,
                                   symbol=None, hour=None):
@@ -619,6 +636,8 @@ class MirrorChain:
         if symbol is not None and (not isinstance(symbol, str)
                                    or not symbol):
             raise MirrorChainError("symbol must be a non-empty name")
+        if symbol is not None:
+            self._check_symbol_class(symbol, asset_class)
         if asset_class in self._closed_classes:
             raise MirrorChainError(
                 f"class {asset_class} is formally closed")
@@ -676,6 +695,7 @@ class MirrorChain:
         D._check_class(asset_class)
         if not isinstance(symbol, str) or not symbol:
             raise MirrorChainError("symbol must be a non-empty name")
+        self._check_symbol_class(symbol, asset_class)
         if asset_class in self._closed_classes:
             raise MirrorChainError(f"class {asset_class} is formally closed")
         key = (asset_class, symbol)
@@ -701,6 +721,7 @@ class MirrorChain:
         D._check_class(asset_class)
         if not isinstance(symbol, str) or not symbol:
             raise MirrorChainError("symbol must be a non-empty name")
+        self._check_symbol_class(symbol, asset_class)
         key = (asset_class, symbol)
         try:
             record, decision = D.asset_halt_lift(
@@ -899,6 +920,7 @@ class MirrorChain:
         if isinstance(hour, bool) or not isinstance(hour, int) \
                 or hour < 0:
             raise MirrorChainError("hour must be a non-negative integer")
+        self._check_symbol_class(symbol, asset_class)
         key = (asset_class, symbol)
         last = self._last_oracle_print_hour.get(key)
         if last is not None and hour <= last:
@@ -932,6 +954,7 @@ class MirrorChain:
         D._check_class(asset_class)
         if not isinstance(symbol, str) or not symbol:
             raise MirrorChainError("symbol must be a non-empty name")
+        self._check_symbol_class(symbol, asset_class)
         if asset_class in self._closed_classes:
             raise MirrorChainError(f"class {asset_class} is formally closed")
         key = (asset_class, symbol)
@@ -1268,7 +1291,7 @@ class MirrorChain:
                 "clean BTC oracle rounds or a 7-of-11 vote "
                 "after 1 hour, exits open "
                 "(ORACLE_SPEC.md section 7)")
-        if self.paused:
+        if self._pause_active(hour):
             raise MirrorChainError("minting halted by emergency pause")
         cap = self.supply_caps[asset_class]
         if cap is not None:
@@ -1345,8 +1368,18 @@ class MirrorChain:
         """
         # Validate and compute everything before mutating: a
         # refused redeem leaves the position exactly as it was.
-        self._check_cents(value_cents, "redeem value",
-                          allow_zero=True)
+        # Exact cents, int or Fraction (bool/float/str refused):
+        # debt itself is an exact Fraction of a cent whenever
+        # units x price is not whole, so an integer-only redeem
+        # could never close such a position -- the sub-cent
+        # remainder would trap the surviving collateral and
+        # block dormancy forever.
+        if isinstance(value_cents, bool) or not isinstance(
+                value_cents, (int, Fraction)) or value_cents < 0:
+            raise MirrorChainError(
+                "redeem value must be a non-negative exact "
+                "int/Fraction of cents")
+        value_cents = Fraction(value_cents)
         self._check_prices(btc_usd_cents, asset_usd_cents)
         self._check_hour(hour)
         pos = self._open(pid)
@@ -1514,10 +1547,78 @@ class MirrorChain:
         return results
 
     # -- pause ----------------------------------------------------
-    def set_pause(self, trigger, attesting_operators):
-        decision = D.pause_decision(trigger, attesting_operators)
-        self.paused = decision["paused"]
-        return decision
+    def _pause_active(self, hour=None):
+        """Whether the recorded pause halts minting at ``hour``.
+
+        A pause declared with a clock expires 72 hours later
+        (DECISIONS.md section 6); without an hour on either
+        side expiry cannot be proved, so it fails closed for
+        minting only, as in the qBTC book.
+        """
+        if not self.paused:
+            return False
+        if self._pause_until_hour is not None and hour is not None \
+                and hour >= self._pause_until_hour:
+            self.paused = False
+            self._pause_until_hour = None
+            return False
+        return True
+
+    def set_pause(self, trigger, attesting_operators, hour=None):
+        """Declare the emergency pause (7-of-11); never lift it.
+
+        A short attestation simply does not declare: it must
+        not resume a pause already standing, or anyone could
+        end a 7-of-11 emergency by re-calling with zero
+        operators (resume is 9-of-11, ``resume_pause``, or
+        72-hour expiry when a clock was given). Declaring over
+        an active pause neither shortens nor extends it --
+        extension is likewise the 9-of-11 act, not a fresh
+        7-of-11 call. Honest limit: this engine's call carries
+        no anchored evidence hash (the qBTC book requires
+        one); trigger and attestation are caller inputs.
+        Returns the decision with ``paused`` reporting the
+        state after the call.
+        """
+        self._check_hour(hour)
+        try:
+            decision = D.pause_decision(trigger, attesting_operators)
+        except ValueError as exc:
+            raise MirrorChainError(str(exc)) from exc
+        if decision["paused"] and not self._pause_active(hour):
+            self.paused = True
+            self._pause_until_hour = None if hour is None \
+                else hour + D.PAUSE_HOURS
+            self.events.append(
+                {"kind": "pause", "trigger": trigger,
+                 "attesting_operators": attesting_operators,
+                 "hour": hour,
+                 "until_hour": self._pause_until_hour})
+        return {**decision, "paused": self._pause_active(hour),
+                "until_hour": self._pause_until_hour}
+
+    def resume_pause(self, attesting_operators, hour=None):
+        """Resume minting early: 9-of-11 (section 6). Expiry
+        needs no vote; a refused resume mutates nothing."""
+        self._check_hour(hour)
+        if isinstance(attesting_operators, bool) or not isinstance(
+                attesting_operators, int) \
+                or not 0 <= attesting_operators <= 11:
+            raise MirrorChainError("attesting operators must be 0..11")
+        if not self._pause_active(hour):
+            raise MirrorChainError("no active pause to resume")
+        if attesting_operators < D.PAUSE_EXTEND_THRESHOLD:
+            raise MirrorChainError(
+                "pause resume needs 9-of-11 operators, got "
+                f"{attesting_operators}")
+        until = self._pause_until_hour
+        self.paused = False
+        self._pause_until_hour = None
+        result = {"kind": "pause_resume",
+                  "attesting_operators": attesting_operators,
+                  "hour": hour, "was_until_hour": until}
+        self.events.append(result)
+        return result
 
     # -- accounting -----------------------------------------------
     def _open(self, pid):

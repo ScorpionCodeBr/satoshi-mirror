@@ -182,6 +182,18 @@ def decode_transcript(payload):
             or len(payload) != offset + 33 * commit_len:
         raise A.TransportError(
             "malformed board transcript commitments")
+    # Strict inverse means the parameters must be a ceremony at
+    # all: an all-zero header and a 1-commitment transcript for
+    # a 2-of-3 target both decoded before, and a recipient
+    # deriving its hash from the board alone inherited them.
+    if not F._valid_params(values[0], values[1]) \
+            or not F._valid_params(values[2], values[3]) \
+            or commit_len != values[2] \
+            or len(quorum) < values[0] \
+            or any(not 1 <= i <= values[1] for i in quorum) \
+            or values[4] not in quorum:
+        raise A.TransportError(
+            "board transcript parameters are inconsistent")
     commitments = tuple(
         A._decompress_point(payload[offset + 33 * i:
                                     offset + 33 * i + 33])
@@ -341,6 +353,8 @@ def receive_subshare(channel, frame, *, session_id,
 
 def _check_operator_map(mapping, indices, what):
     if not isinstance(mapping, dict) \
+            or any(not isinstance(k, int) or isinstance(k, bool)
+                   for k in mapping) \
             or sorted(mapping) != sorted(indices):
         raise A.TransportError(
             f"{what} must map exactly the indices "
@@ -450,7 +464,11 @@ def run_authenticated_reshare(old_key_packages, new_threshold,
         contributions = []
         fault = None
         for kp in quorum_kps:
-            contribution = deal(kp, quorum)
+            contribution, deal_fault = RS._deal_or_fault(
+                deal, kp, quorum)
+            if deal_fault is not None:
+                fault = (kp.index, deal_fault)
+                break
             if contribution is None:
                 fault = (kp.index, "silent (no contribution)")
                 break

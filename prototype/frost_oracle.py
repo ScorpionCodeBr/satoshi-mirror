@@ -72,6 +72,12 @@ _G = ledger._G
 
 DEFAULT_THRESHOLD = 7
 DEFAULT_NUM_SIGNERS = 11
+# Declared size cap (2026-12-18): the oracle set is 11, and an
+# uncapped signer count is not "flexible", it is unbounded --
+# a ceremony asked for 10**12 signers built a tuple of that
+# many ids before any check could refuse it. Every parameter
+# check in the threshold modules shares this ceiling.
+MAX_SIGNERS = 256
 
 _DOMAIN = b"satoshi-mirror/frost-oracle/v1/"
 
@@ -200,6 +206,29 @@ def _random_scalar():
     return secrets.randbelow(_N - 1) + 1
 
 
+def _valid_point(point):
+    """True iff ``point`` is an affine secp256k1 point with int
+    coordinates in field range. The boundary every public point
+    from another party must cross before curve math touches it:
+    a string, a None, an off-curve pair or a 300-bit coordinate
+    must be a named refusal, never a crash inside Jacobian
+    arithmetic (which one malformed dealer used to inflict on
+    a whole ceremony) or unbounded big-int work."""
+    return (isinstance(point, tuple) and len(point) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool)
+                    and 0 <= v < _P for v in point)
+            and (point[1] * point[1] - pow(point[0], 3, _P) - 7)
+            % _P == 0)
+
+
+def _valid_params(threshold, num_signers):
+    return (isinstance(threshold, int)
+            and not isinstance(threshold, bool)
+            and isinstance(num_signers, int)
+            and not isinstance(num_signers, bool)
+            and 2 <= threshold <= num_signers <= MAX_SIGNERS)
+
+
 # ------------------------------------------------------------- keys
 
 
@@ -216,6 +245,28 @@ class PublicKeyPackage:
     threshold: int
     num_signers: int
     commitments: tuple  # of affine points, len == threshold
+
+    def __post_init__(self):
+        # A public package is a claim about a threshold, and the
+        # commitment count IS the polynomial degree. Before this
+        # check, degree-1 commitments could be relabelled
+        # "4-of-4" (two shares still reconstruct the secret) and
+        # off-curve commitments reached signing sessions. The
+        # claim and the algebra must agree at construction.
+        if not _valid_params(self.threshold, self.num_signers):
+            raise FrostError(
+                f"need 2 <= threshold <= num_signers <= "
+                f"{MAX_SIGNERS}, got {self.threshold!r}-of-"
+                f"{self.num_signers!r}")
+        if not isinstance(self.commitments, (tuple, list)) \
+                or len(self.commitments) != self.threshold \
+                or not all(_valid_point(p)
+                           for p in self.commitments):
+            raise FrostError(
+                f"commitments must be exactly {self.threshold} "
+                f"on-curve points, one per polynomial coefficient")
+        object.__setattr__(self, "commitments",
+                           tuple(self.commitments))
 
     @property
     def group_point(self):
@@ -239,9 +290,11 @@ class PublicKeyPackage:
     def verification_share(self, index):
         """Y_i = sum_j i^j * C_j, derived from the commitments
         (Horner), never trusted from storage."""
-        if not 1 <= index <= self.num_signers:
+        if not isinstance(index, int) or isinstance(index, bool) \
+                or not 1 <= index <= self.num_signers:
             raise FrostError(
-                f"signer index {index} outside 1..{self.num_signers}")
+                f"signer index {index!r} outside "
+                f"1..{self.num_signers}")
         result = None
         for commitment in reversed(self.commitments):
             result = _point_add(_point_mul(result, index), commitment) \
@@ -271,7 +324,9 @@ class DealerOutput:
 def verify_share(index, share, public):
     """True iff `share` is signer `index`'s Feldman-committed
     share: share * G == Y_i derived from the commitments."""
-    if not isinstance(share, int) or isinstance(share, bool):
+    if not isinstance(share, int) or isinstance(share, bool) \
+            or not isinstance(index, int) \
+            or isinstance(index, bool):
         return False
     if not 1 <= index <= public.num_signers or not 1 <= share < _N:
         return False
@@ -289,13 +344,11 @@ def trusted_dealer_keygen(threshold=DEFAULT_THRESHOLD,
     scalars; production key generation is ChillDKG, a later
     slice, and no real key may be dealt here.
     """
-    if not isinstance(threshold, int) or isinstance(threshold, bool) \
-            or not isinstance(num_signers, int) \
-            or isinstance(num_signers, bool) \
-            or not 2 <= threshold <= num_signers:
+    if not _valid_params(threshold, num_signers):
         raise FrostError(
-            f"need 2 <= threshold <= num_signers, got "
-            f"{threshold}-of-{num_signers}")
+            f"need 2 <= threshold <= num_signers <= "
+            f"{MAX_SIGNERS}, got {threshold!r}-of-"
+            f"{num_signers!r}")
     if secret is None:
         secret = _random_scalar()
     elif not isinstance(secret, int) or isinstance(secret, bool) \
@@ -343,6 +396,19 @@ def trusted_dealer_keygen(threshold=DEFAULT_THRESHOLD,
 def lagrange_coefficient(index, signer_indices):
     """lambda_i for interpolation at x=0 over `signer_indices`:
     the weight signer i's share carries in the group secret."""
+    indices = tuple(signer_indices)
+    # A duplicated index used to silently double-count (or zero
+    # the denominator) and an index outside the set got a
+    # plausible-looking weight; both are caller bugs a threshold
+    # primitive must refuse, not average over.
+    if any(not isinstance(i, int) or isinstance(i, bool) or i < 1
+           for i in indices) \
+            or len(set(indices)) != len(indices) \
+            or index not in indices:
+        raise FrostError(
+            f"lagrange index {index!r} must be a member of a "
+            f"duplicate-free signer set, got {indices!r}")
+    signer_indices = indices
     numerator = 1
     denominator = 1
     for other in signer_indices:
@@ -473,6 +539,14 @@ class SigningSession:
     @property
     def spent(self):
         return self._spent
+
+    @property
+    def signed_indices(self):
+        """Indices whose nonce this session has consumed. A
+        coordinator compares this before and after each signer
+        call, so a signer who consumes SOMEONE ELSE's nonce is
+        the one excluded, not the victim."""
+        return frozenset(self._signed)
 
     def sign_share(self, key_package):
         """Round 2, one signer: produce its signature share z_i.

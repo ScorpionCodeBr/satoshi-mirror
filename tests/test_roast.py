@@ -200,5 +200,73 @@ class TestAttestationEndToEnd(unittest.TestCase):
             coord.sign_attestation(forged)
 
 
+
+class TestCrashAndSabotageRegressions(unittest.TestCase):
+    """2026-12-18 probe: a signer raising anything but the two
+    expected exceptions crashed the coordinator, and session
+    sabotage blamed or crashed the honest victim."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dealt = F.trusted_dealer_keygen(
+            2, 4, secret=1234567, coefficients=[99991])
+
+    def coordinator(self, overrides):
+        signers = R.honest_signers(self.dealt.key_packages)
+        signers.update(overrides)
+        return R.RoastCoordinator(self.dealt.public, signers)
+
+    def test_crashing_signer_excluded_and_replaced(self):
+        def boom(session, message):
+            raise RuntimeError("network stack exploded")
+        result = self.coordinator({1: boom}).sign(MSG)
+        self.assertEqual(result.signer_indices, (2, 3))
+        self.assertEqual(result.excluded,
+                         ((1, "signer raised RuntimeError"),))
+        self.assertTrue(L.bip340_verify(
+            self.dealt.public.group_xonly, result.signature, MSG))
+
+    def test_session_aborter_excluded_not_the_next_honest(self):
+        def aborter(session, message):
+            session.abort()
+            return None
+        result = self.coordinator({1: aborter}).sign(MSG)
+        self.assertEqual(result.signer_indices, (2, 3))
+        self.assertEqual([i for i, _ in result.excluded], [1])
+
+    def test_nonce_thief_excluded_victim_signs(self):
+        dealt = self.dealt
+
+        def thief(session, message):
+            try:
+                session.sign_share(
+                    F.KeyPackage(2, 111, dealt.public))
+            except Exception:
+                pass
+            return session.sign_share(dealt.key_packages[0])
+        result = self.coordinator({1: thief}).sign(MSG)
+        self.assertEqual([i for i, _ in result.excluded], [1])
+        self.assertIn(2, result.signer_indices)
+        self.assertTrue(L.bip340_verify(
+            self.dealt.public.group_xonly, result.signature, MSG))
+
+    def test_transcript_hash_fields_unambiguous(self):
+        h = b"\x11" * 32
+        one = R.Attempt(1, (1, 2), h,
+                        ((1, "x\x00\x00\x00\x02y"),), "retry")
+        two = R.Attempt(1, (1, 2), h, ((1, "x"), (2, "y")), "retry")
+        self.assertNotEqual(R.transcript_hash([one]),
+                            R.transcript_hash([two]))
+        a = R.Attempt(1, (1, 2), h, ((1, "x"),), "retry")
+        b = R.Attempt(1, (1, 2), h, ((1, "xretry"),), "")
+        self.assertNotEqual(R.transcript_hash([a]),
+                            R.transcript_hash([b]))
+
+    def test_signer_supplied_reason_bounded(self):
+        def loud(session, message):
+            raise F.IdentifiableAbort(1, "z" * 100_000)
+        result = self.coordinator({1: loud}).sign(MSG)
+        self.assertLess(len(result.excluded[0][1]), 250)
+
 if __name__ == "__main__":
     unittest.main()

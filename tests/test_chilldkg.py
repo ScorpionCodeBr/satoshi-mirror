@@ -154,5 +154,56 @@ class TestDisqualification(unittest.TestCase):
                                         sig, msg))
 
 
+
+class TestMalformedDealerRegressions(unittest.TestCase):
+    """2026-12-18 probe: one malformed dealer crashed the whole
+    ceremony (TypeError/OverflowError) instead of being
+    disqualified by name; PoP was malleable and replayable
+    across signer counts."""
+
+    def small(self):
+        return [D.generate_contribution(
+            i, 2, 4, polynomial=[1000 + i, 2000 + i])
+            for i in range(1, 5)]
+
+    def test_malformed_dealers_disqualified_honest_finish(self):
+        base = self.small()
+        variants = [
+            dataclasses.replace(
+                base[0], commitments=(base[0].commitments[0],
+                                      "not-a-point")),
+            dataclasses.replace(
+                base[0], commitments=((2 ** 300, 5),
+                                      base[0].commitments[1])),
+            dataclasses.replace(base[0], pop_commitment=None),
+            dataclasses.replace(base[0], shares=[1, 2]),
+            dataclasses.replace(
+                base[0],
+                pop_response=base[0].pop_response + F._N),
+            dataclasses.replace(
+                base[0], commitments=(base[0].commitments[0],
+                                      (5, 5))),
+        ]
+        for bad in variants:
+            out = D.run_dkg([bad] + base[1:], 2, 4)
+            self.assertEqual(out.qualified_dealers, (2, 3, 4))
+            self.assertEqual([i for i, _ in out.disqualified], [1])
+
+    def test_contribution_replay_across_signer_counts_refused(self):
+        foreign = D.generate_contribution(
+            1, 2, 4, polynomial=[1001, 2001])
+        rest = [D.generate_contribution(
+            i, 2, 3, polynomial=[1000 + i, 2000 + i])
+            for i in (2, 3)]
+        out = D.run_dkg([foreign] + rest, 2, 3)
+        self.assertEqual(out.qualified_dealers, (2, 3))
+
+    def test_parameters_strict_and_capped(self):
+        for t, n in ((2.0, 4), (2, 10 ** 12), (True, 4), (2, 257)):
+            with self.assertRaises(D.DkgError):
+                D.run_dkg([], t, n)
+            with self.assertRaises(D.DkgError):
+                D.generate_contribution(1, t, n)
+
 if __name__ == "__main__":
     unittest.main()

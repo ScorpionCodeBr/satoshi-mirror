@@ -189,5 +189,58 @@ class ReshareTest(unittest.TestCase):
         self.assertEqual(verified["asset"], "mSPY")
 
 
+
+class TestMalformedDealerRegressions(unittest.TestCase):
+    """2026-12-18 probe: a malformed or crashing dealer crashed
+    the coordinator; resharing never revokes the old quorum."""
+
+    def small(self):
+        return F.trusted_dealer_keygen(
+            2, 4, secret=1234567, coefficients=[99991])
+
+    def test_string_commitment_dealer_excluded(self):
+        import dataclasses
+        old = self.small()
+
+        def deal(kp, quorum):
+            c = RS.generate_contribution(kp, quorum, 2, 3)
+            if kp.index == 1:
+                return dataclasses.replace(
+                    c, commitments=(c.commitments[0], "x"))
+            return c
+        out = RS.reshare(list(old.key_packages), 2, 3, deal=deal)
+        self.assertEqual([i for i, _ in out.excluded], [1])
+        self.assertEqual(out.public.group_point,
+                         old.public.group_point)
+
+    def test_crashing_dealer_excluded_and_redealt(self):
+        old = self.small()
+
+        def deal(kp, quorum):
+            if kp.index == 1:
+                raise RuntimeError("dealer crashed")
+            return RS.generate_contribution(kp, quorum, 2, 3)
+        out = RS.reshare(list(old.key_packages), 2, 3, deal=deal)
+        self.assertEqual(out.excluded,
+                         ((1, "dealer raised RuntimeError"),))
+
+    def test_duplicate_or_short_quorum_refused(self):
+        old = self.small()
+        for quorum in ((1, 1, 2), (1,), (1, 99), (1, "2")):
+            with self.assertRaises(RS.ReshareError):
+                RS.generate_contribution(
+                    old.key_packages[0], quorum, 2, 3)
+
+    def test_old_quorum_still_signs_after_rotation_limit(self):
+        # The honest limit, pinned: same secret, so a kept old
+        # quorum signs under the pinned key even after rotation
+        # to a larger threshold. Erasure is operational.
+        old = self.small()
+        out = RS.reshare(list(old.key_packages), 3, 5)
+        sig = F.run_signing_session(
+            old.public, list(old.key_packages[:2]), MSG)
+        self.assertTrue(L.bip340_verify(
+            out.public.group_xonly, sig, MSG))
+
 if __name__ == "__main__":
     unittest.main()

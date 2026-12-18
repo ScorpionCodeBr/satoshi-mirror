@@ -51,6 +51,15 @@ Honest limits -- emulation, not deployment:
   slashing and operator removal are the Phase 2 economic layer
   (ORACLE_SPEC.md sections 1 and 7) and the owner's decisions;
   nothing here invents them.
+- A policy refusal cannot be distinguished from a malicious
+  signer faking one, so a fake refusal aborts the request even
+  when a threshold of honest signers exists. That is the
+  deliberate price of never letting a coordinator shop for a
+  subset that approves a substituted message; liveness is
+  guaranteed against silence, bad shares, crashes and session
+  sabotage, not against claimed policy. In-process callables
+  can also mutate session internals directly -- a deployment
+  signer never holds the coordinator's session object.
 - The coordinator learns who is responsive and can delay (not
   forge or redirect) a signature by refusing to coordinate;
   deployment wants several independent coordinators, which is
@@ -140,17 +149,29 @@ class RoastResult:
 
 
 def _attempt_hash(previous, attempt):
+    # Every variable-length field is counted or length-prefixed.
+    # The unprefixed version collided: exclusion reasons are
+    # partly signer-supplied text, so one signer excluded for
+    # "x\\x00\\x00\\x00\\x02y" hashed exactly like signers 1 and 2
+    # excluded for "x" and "y" -- a transcript that cannot tell
+    # who was excluded is not audit evidence.
     digest = hashlib.sha256()
     digest.update(_DOMAIN + b"attempt")
     digest.update(previous)
     digest.update(attempt.number.to_bytes(4, "big"))
+    digest.update(len(attempt.signer_indices).to_bytes(4, "big"))
     for index in attempt.signer_indices:
         digest.update(index.to_bytes(4, "big"))
     digest.update(attempt.nonce_commitments_hash)
+    digest.update(len(attempt.excluded).to_bytes(4, "big"))
     for index, reason in attempt.excluded:
         digest.update(index.to_bytes(4, "big"))
-        digest.update(reason.encode())
-    digest.update(attempt.outcome.encode())
+        encoded = reason.encode()
+        digest.update(len(encoded).to_bytes(4, "big"))
+        digest.update(encoded)
+    outcome = attempt.outcome.encode()
+    digest.update(len(outcome).to_bytes(4, "big"))
+    digest.update(outcome)
     return digest.digest()
 
 
@@ -231,6 +252,9 @@ class RoastCoordinator:
             shares = {}
             attempt_excluded = []
             for index in chosen:
+                before = session.signed_indices
+                fault = None
+                share = None
                 try:
                     share = self._signers[index](session, message)
                 except PolicyRefusal as refusal:
@@ -242,12 +266,38 @@ class RoastCoordinator:
                     session.abort()
                     raise RoastError(
                         f"policy refusal aborts the request: "
-                        f"{refusal}", transcript) from refusal
+                        f"{str(refusal)[:200]}",
+                        transcript) from refusal
                 except F.IdentifiableAbort as abort:
-                    attempt_excluded.append(
-                        (index, f"identifiable abort: {abort}"))
-                    continue
-                if share is None:
+                    # Bounded: the text is signer-supplied, and an
+                    # unbounded reason is an unbounded transcript.
+                    fault = (f"identifiable abort: "
+                             f"{str(abort)[:200]}")
+                except Exception as exc:  # noqa: BLE001
+                    # A signer whose stack explodes (or who raises
+                    # anything else) is a disruptive signer, not a
+                    # coordinator crash: ROAST liveness means it is
+                    # excluded by name and replaced. Only the type
+                    # is recorded; signer-supplied text stays out.
+                    fault = (f"signer raised "
+                             f"{type(exc).__name__}")
+                # Session sabotage, whoever's share was due: a
+                # signer who spent the session or consumed another
+                # signer's nonce must be the excluded one. Without
+                # this the honest victim raised "already signed"
+                # and either crashed the request or took the blame.
+                unexpected = session.signed_indices - before \
+                    - {index}
+                if session.spent or unexpected:
+                    attempt_excluded.append((index, (
+                        "spent the session mid-attempt"
+                        if session.spent else
+                        f"consumed signer(s) "
+                        f"{sorted(unexpected)} nonce")))
+                    break
+                if fault is not None:
+                    attempt_excluded.append((index, fault))
+                elif share is None:
                     attempt_excluded.append(
                         (index, "silent (emulated timeout)"))
                 elif not session.check_signature_share(index, share):

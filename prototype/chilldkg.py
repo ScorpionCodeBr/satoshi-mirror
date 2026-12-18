@@ -83,14 +83,30 @@ class DkgOutput:
         return self.key_packages[index - 1]
 
 
-def _pop_challenge(dealer_index, commitments, pop_commitment):
+def _pop_challenge(dealer_index, threshold, num_signers,
+                   commitments, pop_commitment):
+    # Threshold and signer count are bound in: without them a
+    # contribution dealt for a 2-of-4 ceremony replayed cleanly
+    # into a 2-of-3 one (its first three shares all verified).
+    # Session binding is the board layer's roster hash
+    # (dkg_board.py); this bare module has no session id.
     digest = hashlib.sha256()
     digest.update(_DOMAIN + b"proof-of-possession")
-    digest.update(dealer_index.to_bytes(4, "big"))
+    for value in (dealer_index, threshold, num_signers,
+                  len(commitments)):
+        digest.update(value.to_bytes(4, "big"))
     for c in commitments:
         digest.update(F._compress(c))
     digest.update(F._compress(pop_commitment))
     return int.from_bytes(digest.digest(), "big") % F._N
+
+
+def _check_params(threshold, num_signers):
+    if not F._valid_params(threshold, num_signers):
+        raise DkgError(
+            f"need 2 <= threshold <= num_signers <= "
+            f"{F.MAX_SIGNERS}, got {threshold!r}-of-"
+            f"{num_signers!r}")
 
 
 def generate_contribution(dealer_index, threshold, num_signers, *,
@@ -98,8 +114,11 @@ def generate_contribution(dealer_index, threshold, num_signers, *,
     """Deal one participant's polynomial. ``polynomial`` injection
     exists only so tests can use deterministic throwaway scalars.
     """
-    if not 1 <= dealer_index <= num_signers:
-        raise DkgError(f"dealer index {dealer_index} outside "
+    _check_params(threshold, num_signers)
+    if not isinstance(dealer_index, int) \
+            or isinstance(dealer_index, bool) \
+            or not 1 <= dealer_index <= num_signers:
+        raise DkgError(f"dealer index {dealer_index!r} outside "
                        f"1..{num_signers}")
     if polynomial is None:
         polynomial = [F._random_scalar() for _ in range(threshold)]
@@ -113,7 +132,8 @@ def generate_contribution(dealer_index, threshold, num_signers, *,
     commitments = tuple(F._point_mul(F._G, a) for a in polynomial)
     nonce = F._random_scalar()
     pop_commitment = F._point_mul(F._G, nonce)
-    challenge = _pop_challenge(dealer_index, commitments,
+    challenge = _pop_challenge(dealer_index, threshold,
+                               num_signers, commitments,
                                pop_commitment)
     # Schnorr PoP: response proves knowledge of a_0 (the constant
     # term whose commitment is C_0) without revealing it.
@@ -131,8 +151,9 @@ def generate_contribution(dealer_index, threshold, num_signers, *,
                         pop_response, shares)
 
 
-def _verify_pop(contribution):
+def _verify_pop(contribution, threshold, num_signers):
     challenge = _pop_challenge(contribution.dealer_index,
+                               threshold, num_signers,
                                contribution.commitments,
                                contribution.pop_commitment)
     lhs = F._point_mul(F._G, contribution.pop_response)
@@ -157,17 +178,17 @@ def run_dkg(contributions, threshold=F.DEFAULT_THRESHOLD,
     frost_oracle unchanged. Aborts (DkgError) on duplicate
     dealers or fewer than ``threshold`` qualified dealers.
     """
-    if not 2 <= threshold <= num_signers:
-        raise DkgError(f"need 2 <= threshold <= num_signers, got "
-                       f"{threshold}-of-{num_signers}")
+    _check_params(threshold, num_signers)
     by_dealer = {}
     for c in contributions:
+        if not isinstance(c.dealer_index, int) \
+                or isinstance(c.dealer_index, bool) \
+                or not 1 <= c.dealer_index <= num_signers:
+            raise DkgError(f"dealer index {c.dealer_index!r} "
+                           f"outside 1..{num_signers}")
         if c.dealer_index in by_dealer:
             raise DkgError(f"duplicate contribution from dealer "
                            f"{c.dealer_index}")
-        if not 1 <= c.dealer_index <= num_signers:
-            raise DkgError(f"dealer index {c.dealer_index} outside "
-                           f"1..{num_signers}")
         by_dealer[c.dealer_index] = c
 
     qualified, disqualified = [], []
@@ -176,11 +197,23 @@ def run_dkg(contributions, threshold=F.DEFAULT_THRESHOLD,
         if c is None:
             disqualified.append((dealer, "missing contribution"))
             continue
-        if len(c.commitments) != threshold or any(
-                p is None for p in c.commitments):
+        # Shape before algebra: a string commitment, a None PoP,
+        # a 300-bit coordinate, a non-canonical PoP response
+        # (response + N verified identically) or shares that are
+        # not a dict used to crash the whole ceremony with a
+        # TypeError -- one malformed dealer vetoing three honest
+        # ones. A malformed dealer is disqualified by name.
+        if not isinstance(c.commitments, (tuple, list)) \
+                or len(c.commitments) != threshold \
+                or not all(F._valid_point(p) for p in c.commitments) \
+                or not F._valid_point(c.pop_commitment) \
+                or not isinstance(c.pop_response, int) \
+                or isinstance(c.pop_response, bool) \
+                or not 0 <= c.pop_response < F._N \
+                or not isinstance(c.shares, dict):
             disqualified.append((dealer, "malformed commitments"))
             continue
-        if not _verify_pop(c):
+        if not _verify_pop(c, threshold, num_signers):
             disqualified.append(
                 (dealer, "proof of possession does not verify"))
             continue

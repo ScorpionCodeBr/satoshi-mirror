@@ -164,6 +164,8 @@ class QbtcWrap:
         self._escrow = {}           # forced-exit id -> record
         self._locks = {}            # (txid, vout) -> lock record
         self._lock_order = []       # lock keys, mint order (FIFO release)
+        self._lock_cursor = 0       # first lock that may still back
+        self._circulation = 0       # spendable + escrowed, maintained
         self._vaults_ever = set()   # every vault address ever locked to
         self._total_locked = 0      # L1 sats ever locked (evidence)
         self._total_released = 0    # L1 sats release-authorised
@@ -188,7 +190,22 @@ class QbtcWrap:
                    if r["owner"] == owner and r["state"] == "open")
 
     def circulation(self):
-        """All qBTC sats in existence: spendable plus escrowed."""
+        """All qBTC sats in existence: spendable plus escrowed.
+
+        A maintained counter, not a rescan: mint and burn each
+        read circulation, so summing every balance and escrow
+        per operation made a run of n distinct-owner mints
+        quadratic (2,000/4,000 mints = 0.17/1.10 s, measured
+        2026-12-18 on a loaded VM). Only mint creates and only
+        a booked burn destroys; transfer and forced-exit
+        escrow move sats inside circulation.
+        ``conservation_check`` still recomputes from the
+        balances and escrow and holds the counter to them, so
+        the audit lost nothing.
+        """
+        return self._circulation
+
+    def _recomputed_circulation(self):
         return sum(self.balances.values()) + sum(
             r["sats"] for r in self._escrow.values()
             if r["state"] == "open")
@@ -248,8 +265,12 @@ class QbtcWrap:
         records sum to the backing, and -- with no recorded loss --
         circulation == locked - released, the headline 1:1 law.
         """
-        circ = self.circulation()
+        circ = self._recomputed_circulation()
         problems = []
+        if circ != self._circulation:
+            problems.append(
+                f"maintained circulation {self._circulation} "
+                f"!= recomputed {circ}")
         if circ + self._total_burned != self._total_minted:
             problems.append(
                 f"circulation {circ} + burned {self._total_burned}"
@@ -339,6 +360,7 @@ class QbtcWrap:
         self._vaults_ever.add(vault_address)
         self._total_locked += sats
         self._total_minted += sats
+        self._circulation += sats
         self.balances[owner] = self.balances.get(owner, 0) + sats
         result = {"kind": "mint", **record, "minted_sats": sats,
                   "balance_sats": self.balances[owner],
@@ -379,16 +401,28 @@ class QbtcWrap:
             release = burned * self.backing() // circulation_before
         haircut = burned - release
         # Allocate the release against lock backing, oldest first,
-        # so per-lock records always sum to the backing.
+        # so per-lock records always sum to the backing. The scan
+        # starts at a cursor, not at the first lock ever: a lock's
+        # backing only falls (burn, recorded loss), so a drained
+        # prefix stays drained, and rescanning it made n burns
+        # quadratic (2,000/4,000 one-sat burns = 4.7/10.9 s,
+        # measured 2026-12-18 on a loaded VM). Same locks drained
+        # in the same order.
         remaining = release
-        for key in self._lock_order:
+        while self._lock_cursor < len(self._lock_order) and \
+                self._locks[self._lock_order[self._lock_cursor]][
+                    "backing_sats"] == 0:
+            self._lock_cursor += 1
+        for index in range(self._lock_cursor,
+                           len(self._lock_order)):
             if remaining == 0:
                 break
-            record = self._locks[key]
+            record = self._locks[self._lock_order[index]]
             take = min(record["backing_sats"], remaining)
             record["backing_sats"] -= take
             remaining -= take
         assert remaining == 0  # release never exceeds backing
+        self._circulation -= burned
         self._total_burned += burned
         self._total_released += release
         self._total_haircut += haircut

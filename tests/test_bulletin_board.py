@@ -331,5 +331,77 @@ class TestBoardSignatureBoundaryRegressions(unittest.TestCase):
         with self.assertRaises(BB.BoardError):
             BB.Entry.from_bytes(bytes(data))
 
+
+class TestBoardCapsAndShapeRegressions(unittest.TestCase):
+    """2026-12-18 probe: unbounded flooding (every verification
+    pays per flooded entry), hand-built malformed entries
+    crashing verifiers, duplicate gossip re-verified."""
+
+    def test_malformed_entries_refused_not_crashes(self):
+        board, identities, roster = make_board()
+        entry = board.post(identities[101], b"s", b"one")
+        self.assertFalse(BB.verify_equivocation(
+            roster, replace(entry, seq=-1),
+            replace(entry, payload=b"two")))
+        with self.assertRaises(BB.BoardError):
+            BB.verify_snapshot(roster,
+                               [replace(entry, signature=5)])
+        with self.assertRaises(BB.BoardError):
+            BB.verify_snapshot(roster, [replace(entry, seq="0")])
+
+    def test_entry_and_view_caps(self):
+        board, identities, roster = make_board()
+        old_entries, old_views = BB._MAX_ENTRIES, BB._MAX_VIEWS
+        BB._MAX_ENTRIES, BB._MAX_VIEWS = 3, 2
+        try:
+            for k in range(3):
+                board.post(identities[101],
+                           f"s/{k}".encode(), b"x")
+            with self.assertRaises(BB.BoardError):
+                board.post(identities[101], b"s/3", b"x")
+            # Idempotent retry still answers on a full board.
+            self.assertIs(board.post(identities[101], b"s/0", b"x"),
+                          board.snapshot()[0])
+            snap = board.snapshot()
+            with self.assertRaises(BB.BoardError):
+                BB.verify_snapshot(roster, snap + snap[:1])
+            with self.assertRaises(BB.BoardError):
+                BB.check_common_view(roster, [snap] * 3)
+            self.assertEqual(
+                BB.check_common_view(roster, [snap, snap]),
+                board.head_hash)
+        finally:
+            BB._MAX_ENTRIES, BB._MAX_VIEWS = old_entries, old_views
+
+    def test_payload_cap(self):
+        board, identities, _ = make_board()
+        old = BB._MAX_TOTAL_PAYLOAD
+        BB._MAX_TOTAL_PAYLOAD = 10
+        try:
+            board.post(identities[101], b"a", b"x" * 10)
+            with self.assertRaises(BB.BoardError):
+                board.post(identities[101], b"b", b"y")
+        finally:
+            BB._MAX_TOTAL_PAYLOAD = old
+
+    def test_reshare_transcript_parameters_consistent(self):
+        old = F.trusted_dealer_keygen(
+            2, 4, secret=1234567, coefficients=[99991])
+        c = RS.generate_contribution(
+            old.key_packages[0], (1, 2), 2, 3)
+        payload = AR.encode_transcript(c, (1, 2), old.public, 2, 3)
+        fixed = len(AR._TRANSCRIPT_MAGIC) + 33 + 20 + 4 + 8
+        one_commitment = (payload[:fixed]
+                          + (1).to_bytes(4, "big")
+                          + payload[fixed + 4:fixed + 4 + 33])
+        zeroed = bytearray(payload)
+        off = len(AR._TRANSCRIPT_MAGIC) + 33
+        zeroed[off:off + 20] = b"\x00" * 20
+        for bad in (one_commitment, bytes(zeroed)):
+            with self.assertRaises(A.TransportError):
+                AR.decode_transcript(bad)
+        self.assertEqual(
+            AR.decode_transcript(payload)["dealer_index"], 1)
+
 if __name__ == "__main__":
     unittest.main()

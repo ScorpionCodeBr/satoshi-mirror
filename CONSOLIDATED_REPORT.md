@@ -510,6 +510,105 @@ quantum-protected (qBTC protects authorisation, never the L1
 vault), price-only.
 
 
+**Maintenance amendment 7, 2026-12-18 (response speed is quality +
+adversarial Mirror Chain/perps + boards/ROAST/reshare).** Three
+disjoint fronts, one sequential integrator, no file conflict. Every
+flaw reproduced with numbers before its fix; 43 new regression tests
+(suite 1,315 Python tests in 35 modules, up from 1,272 in 34); no
+assertion weakened. The VM was shared and loaded during timing, so
+ratios and scaling are the evidence, not absolutes.
+
+Speed, main paths and hostile cost. Root cause of the slow main path:
+every secp256k1 point addition computed its modular inverse by Fermat
+(`pow(x, P-2, P)`), a 256-bit exponentiation per addition, ~400 per
+scalar multiplication; profiled at 1.795 s of a 1.885 s `status()`.
+Replaced by the extended-Euclid inverse, same value: `status()` x3
+1.885 s -> 0.283 s at comparable load, ledger suite 259 tests in
+~203 s instead of the previous round's 1,634 s (loads differed),
+`bip340_verify` 915 ms -> 21 ms, WP6 shock demo 14.6 s -> 1.0 s,
+`simulate.py` ~0.1 s. Honest limit in code: neither form is
+constant-time and no constant-time claim is made; pure-Python curve
+math (~20 ms/verify here) remains the floor, Jacobian coordinates
+are a named opportunity not taken this round, and `status()` over a
+32 MiB state with no declared vault-count cap is unbounded within
+that cap, not "fast". Equivalence: independent Fermat reference in
+the test itself, identical points across scalars including N-1.
+Hostile quadratics removed, caps judged before expensive work, same
+accepted sets: base58 address fold (180k chars 59.5 s -> 0.000 s),
+bech32 unmasked accumulator (valid-checksum 180,010 chars 28.5 s ->
+0.000 s), Nasdaq duplicate scan (15,000 rows in 645 KB, 35.1 s ->
+0.61 s), qBTC drained-prefix rescan and circulation sum (4,000
+1-sat burns 10.9 s -> 0.18 s; `conservation_check` recomputes from
+balances and now also audits the maintained counter), raw-tx size
+cap judged before scanning (20 MB hex 3.6 s -> 0.18 s), watcher
+state cap 4 MiB and deep-nesting `RecursionError` turned into the
+module's own retryable errors, 5,000-digit ledger JSON int now a
+`LedgerError`. No regex touches untrusted input in these modules.
+Perps: matched-notional rescan and settle-per-position quadratics
+removed (1,000-position `liquidate_all` 9.1 s -> 1.1 s, exact sums
+unchanged); board: 32 identical views verified once (38.6 s ->
+0.94 s, distinct views still fully verified), DKG delivery snapshot
+verified once instead of once per dealer. Named remaining costs:
+mirror class sweep is O(N) per mint, settle-on-open O(N); caching
+either touches invariants and was not rushed.
+
+Mirror Chain and perps, 5 real flaws. Nobody unpauses an emergency
+with zero operators: a 7-of-11 pause could be cleared by re-calling
+`set_pause` with an empty attestation and minting reopened; now a
+short attestation neither declares nor lifts, resume is 9-of-11,
+pause expires in 72 h when a clock is given and fails closed on mint
+without one (this call carries no anchored evidence hash -- the qBTC
+book requires one; stated in code). A 9-of-11 emergency closure
+declared under the wrong class returned `declared=True` and stopped
+nothing; symbol/class is now checked on closures, halts, prints and
+staleness. A 1/3-cent debt could never close and trapped 80 cents of
+collateral forever; redeem accepts exact int/Fraction cents. A
+refused perp close/liquidation settled the whole book first (margins
+US$ 180/180 -> 190/170, symbol repriced); refusals are now judged on
+a pure plan and mutate nothing. The perp driver hid ADL liquidations
+(BTC -90% + mSPY +20%: 13 liquidations, zero draws, book one-sided
+thereafter); it now reads engine events -- 14/14/14, a 201,097-cent
+draw and ~901,571-cent haircut recorded, conservation exact.
+
+Boards, ROAST, reshare, FROST. ROAST liveness was crashable three
+ways (unexpected signer exception, session abort sabotage, nonce
+theft blaming the victim) and its transcript hash collided across
+different exclusion sets because fields were unprefixed; all fixed,
+culprits excluded by name, victim signs in the retry, variable
+fields length-prefixed. One malformed dealer vetoed whole ceremonies
+(string commitments, 300-bit x, `None` PoP, crashing deal hooks);
+malformed or crashing dealers are disqualified by name and the honest
+finish. PoP is canonical `[0, N)` (`response + N` verified before)
+and its challenge now binds threshold and signer count -- **wire
+incompatible with previously generated contributions**, fine for
+emulation, recorded here; the ROAST transcript-hash encoding changed
+likewise. A FROST public package was an unverified claim (degree-1
+commitments relabelled 4-of-4 accepted); parameters, commitment count
+and on-curve points are enforced, `MAX_SIGNERS=256` declared (a
+10^12-signer DKG built its id tuple before any check). Board caps
+declared: 1,024 entries, 8 MiB, 64 views (a real 11-dealer ceremony
+posts 33 small entries); a one-byte prefix no longer walks a full
+transcript past the commit barrier. Auth-reshare transcripts decode
+strictly. Limits measured and stated, not fixed by invention:
+**resharing does not revoke the old set** -- an old 2-of-4 quorum
+still signs under the pinned key after rotation to 3-of-5 (pinned by
+regression); only erasure or a new group key ends it. A fake policy
+refusal still aborts a ROAST request, the deliberate price of
+anti-shopping. Hex/encrypted transcript leaks are undetectable by any
+board. Funding applies current composition to elapsed intervals
+(already documented); caller clock and prices remain the attestation
+boundary of the emulation.
+
+Reverified by the integrator: `simulate.py` exit 0 and the full
+Python suite module by module with durable logs -- 1,315 of 1,315
+tests green in 35 modules, no integration failure. Rust vault not
+re-run this round (untouched). 20/20 unchanged. Mandatory label
+stands: design/engine/simulations, not a product, adoption zero, no
+live rollup or operators, real peg/stability unproven, L1 backing
+not quantum-protected (qBTC protects authorisation, never the L1
+vault), price-only. Dated readings 2027-01-17, 2027-03-17,
+2027-06-17, executed by the loop, not automatic in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;
