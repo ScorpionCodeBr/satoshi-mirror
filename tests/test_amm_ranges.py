@@ -520,5 +520,94 @@ class TestFeeTiersAndTickGrid(unittest.TestCase):
         self.assertEqual(routed.path, "mint")
 
 
+class TestAdversarialMaintenance20261218(unittest.TestCase):
+    """Boundary consumption and identity types (2026-12-18 probe).
+
+    Hand literals: sqrt 2, one position (1, 4) at L=1,000,000
+    deposits m=250,000 / q=1,000,000 exactly. Up: 2,001,001 q
+    pays ceil fee 1,001 (insurance 200, LP 801), net 2,000,000
+    = L*(4-2), landing exactly on the upper boundary for the
+    whole 250,000 m principal. Down: 500,251 m pays fee 251
+    (insurance 50, LP 201), net 500,000 = L*(1-1/2), landing
+    exactly on the lower boundary for the whole 1,000,000 q.
+    """
+
+    def test_exact_last_boundary_consumes_whole_range_up(self):
+        # Was refused by "amount_out >= reserve_out": a fully
+        # funded range could not be consumed to its own
+        # boundary, although curve output never exceeds
+        # principal, so equality touches no fee or dust claim.
+        pool = make_pool()
+        pid, _, _ = pool.add_position("lp", *WIDE, LIQ)
+        pool.update_oracle(Fraction(4), corroborated=True)
+        quote = pool.swap("q_to_m", 2_001_001)
+        self.assertEqual((quote.amount_out, quote.fee,
+                          quote.insurance_fee, quote.lp_fee),
+                         (250_000, 1_001, 200, 801))
+        self.assertEqual(pool.sqrt_price, 4)
+        self.assertEqual((pool.reserve_m, pool.reserve_q),
+                         (0, 3_000_801))
+        # Conservation to the unit: LP principal L*(4-1) plus
+        # its 801 fee, insurance its 200, trader the 250,000.
+        self.assertEqual(pool.remove_position("lp", pid),
+                         (0, 3_000_801))
+        self.assertEqual(pool.collect_insurance(), (0, 200))
+
+    def test_exact_last_boundary_consumes_whole_range_down(self):
+        pool = make_pool()
+        pid, _, _ = pool.add_position("lp", *WIDE, LIQ)
+        pool.update_oracle(Fraction(1), corroborated=True)
+        quote = pool.swap("m_to_q", 500_251)
+        self.assertEqual((quote.amount_out, quote.fee,
+                          quote.insurance_fee, quote.lp_fee),
+                         (1_000_000, 251, 50, 201))
+        self.assertEqual(pool.sqrt_price, 1)
+        self.assertEqual((pool.reserve_m, pool.reserve_q),
+                         (750_201, 0))
+        self.assertEqual(pool.remove_position("lp", pid),
+                         (750_201, 0))
+        # One net unit past the boundary still refuses whole.
+        pool = make_pool()
+        pool.add_position("lp", *WIDE, LIQ)
+        pool.update_oracle(Fraction(4), corroborated=True)
+        before = (pool.reserve_m, pool.reserve_q, pool.sqrt_price)
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 2_001_002)
+        self.assertEqual(
+            (pool.reserve_m, pool.reserve_q, pool.sqrt_price), before)
+
+    def test_non_int_fee_tier_refused_before_deposits(self):
+        # 5.0 is "in" FEE_TIERS by equality: the pool took a
+        # 250,000/1,000,000 deposit and then every quote died
+        # with an unhandled TypeError in the exact skim math.
+        for tier in (5.0, 1.0, Fraction(5), True, "5"):
+            with self.assertRaises(AmmError):
+                RangePool("mSPY", SQRT, fee_tier_bps=tier)
+
+    def test_symbol_and_position_id_cannot_be_respelled(self):
+        # "$" accepted a trailing newline (a second identity
+        # for one asset); True and 1.0 hashed to position 1.
+        for symbol in ("mSPY\n", "mSPY ", " mSPY"):
+            with self.assertRaises(AmmError):
+                RangePool(symbol, SQRT)
+        pool = make_pool()
+        pid, _, _ = pool.add_position("lp", *WIDE, LIQ)
+        for bad_id in (True, 1.0, "1", 0, -1):
+            with self.assertRaises(AmmError):
+                pool.collect_fees("lp", bad_id)
+            with self.assertRaises(AmmError):
+                pool.remove_position("lp", bad_id)
+        self.assertIn(pid, pool.positions)  # nothing was closed
+
+    def test_snap_down_never_returns_an_invalid_zero_bound(self):
+        pool = make_pool()  # 5 bps grid step 1/1000
+        with self.assertRaises(AmmError):
+            pool.snap_down(Fraction(1, 2_000))
+        self.assertEqual(pool.snap_down(Fraction(3, 2_000)),
+                         Fraction(1, 1_000))
+        with self.assertRaises(AmmError):
+            pool.active_liquidity(2.0)  # no floats near money
+
+
 if __name__ == "__main__":
     unittest.main()

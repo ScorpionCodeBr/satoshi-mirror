@@ -294,5 +294,42 @@ class TestBoardResharing(unittest.TestCase):
                 AR.decode_transcript(bad)
 
 
+
+class TestBoardSignatureBoundaryRegressions(unittest.TestCase):
+    """2026-12-18 maintenance probe regressions."""
+
+    def test_spoofed_public_key_cannot_poison_board(self):
+        # An identity object reporting the pinned point while
+        # holding another secret appended an unverifiable entry:
+        # the snapshot never verified again and the genuine
+        # author met EquivocationError on its own slot.
+        board, identities, roster = make_board()
+        impostor = A.Identity.generate(101, secret=424_242)
+        object.__setattr__(impostor, "_public",
+                           identities[101].public_point)
+        with self.assertRaises(BB.BoardError):
+            board.post(impostor, b"slot", b"forged")
+        self.assertEqual(len(board), 0)
+        entry = board.post(identities[101], b"slot", b"genuine")
+        self.assertEqual(BB.verify_snapshot(roster, board.snapshot()),
+                         entry.entry_hash)
+
+    def test_snapshot_bytearray_slot_and_bad_ids(self):
+        board, identities, roster = make_board()
+        entry = board.post(identities[101], b"s", b"p")
+        # bytearray slot crashed with TypeError (unhashable).
+        self.assertEqual(
+            BB.verify_snapshot(
+                roster, [replace(entry, slot=bytearray(b"s"))]),
+            entry.entry_hash)
+        for bad in (replace(entry, seq=True),
+                    replace(entry, author_id=True)):
+            with self.assertRaises(BB.BoardError):
+                BB.verify_snapshot(roster, [bad])
+        data = bytearray(entry.to_bytes())
+        data[16:20] = (0).to_bytes(4, "big")
+        with self.assertRaises(BB.BoardError):
+            BB.Entry.from_bytes(bytes(data))
+
 if __name__ == "__main__":
     unittest.main()

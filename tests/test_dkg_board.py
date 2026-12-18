@@ -595,5 +595,125 @@ class TestDeadlinesIdentifiableAbort(unittest.TestCase):
                 clock=lambda: 0)
 
 
+
+class TestBarrierAndShapeRegressions(unittest.TestCase):
+    """2026-12-18 maintenance probe regressions."""
+
+    def committed(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        for dealer in range(1, N + 1):
+            DB.post_commitment(board, identities[dealer],
+                               contributions[dealer - 1], T, N,
+                               SALTS[dealer])
+        return identities, roster, contributions, board
+
+    def test_reveals_before_commitments_never_verify(self):
+        # Direct posts put every transcript/opening at seq 0..9
+        # and the commitments after; verify_commit_reveal said
+        # True and abort_report said "complete" -- a fully rushed
+        # ceremony certified as commit-then-reveal.
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        for dealer in range(1, N + 1):
+            board.post(identities[dealer],
+                       DB.transcript_slot(dealer),
+                       DB.encode_transcript(
+                           contributions[dealer - 1], T, N))
+            board.post(identities[dealer], DB.opening_slot(dealer),
+                       DB.encode_opening(dealer, SALTS[dealer]))
+        for dealer in range(1, N + 1):
+            board.post(identities[dealer],
+                       DB.commitment_slot(dealer),
+                       DB.encode_commitment(
+                           roster, contributions[dealer - 1], T, N,
+                           SALTS[dealer]))
+        with self.assertRaises(A.TransportError):
+            DB.verify_commit_reveal(board, T, N)
+        report = DB.abort_report(board, T, N,
+                                 DB.DeadlinePolicy(10, 20), 15)
+        self.assertEqual(report["status"], "aborted")
+        self.assertEqual(report["culprits"], tuple(range(1, N + 1)))
+
+    def test_transcript_under_any_slot_closes_commitment_phase(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        board.post(identities[1], b"notes",
+                   DB.encode_transcript(contributions[0], T, N))
+        with self.assertRaises(A.TransportError):
+            DB.post_commitment(board, identities[2],
+                               contributions[1], T, N, SALTS[2])
+
+    def test_malformed_commitment_names_its_dealer(self):
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        board.post(identities[1], DB.commitment_slot(1), b"garbage")
+        for dealer in range(2, N + 1):
+            DB.post_commitment(board, identities[dealer],
+                               contributions[dealer - 1], T, N,
+                               SALTS[dealer])
+        self.assertEqual(DB.missing_commitments(board, T, N), (1,))
+        with self.assertRaises(DB.IdentifiableAbort) as caught:
+            DB.post_reveal(board, identities[2], contributions[1],
+                           T, N, SALTS[2],
+                           policy=DB.DeadlinePolicy(10, 20), now=11)
+        self.assertEqual(caught.exception.culprits, (1,))
+
+    def test_deadline_policy_without_clock_refused(self):
+        # Policy alone judged every post at tick 0: commit_by=0,
+        # reveal_by=1 completed with no deadline enforced.
+        identities, roster, contributions = make_ceremony()
+        board = BB.BulletinBoard(roster)
+        with self.assertRaises(A.TransportError):
+            DB.run_commit_reveal_dkg(
+                roster, identities, SESSION, board, T, N,
+                contributions=contributions, salts=SALTS,
+                deadline_policy=DB.DeadlinePolicy(0, 1))
+        self.assertEqual(len(board), 0)
+
+    def test_reveal_refusal_is_atomic_and_identity_bound(self):
+        identities, _r, contributions, board = self.committed()
+        with self.assertRaises(A.TransportError):
+            DB.post_reveal(board, identities[2], contributions[0],
+                           T, N, SALTS[1])
+        with self.assertRaises(A.TransportError):
+            DB.post_commitment(board, identities[2],
+                               contributions[0], T, N, SALTS[1])
+        # Wrong opening pre-posted directly: the refusal used to
+        # append the transcript first (board grew on refusal).
+        board.post(identities[1], DB.opening_slot(1),
+                   DB.encode_opening(1, b"\xee" * 32))
+        before = len(board)
+        with self.assertRaises(BB.EquivocationError):
+            DB.post_reveal(board, identities[1], contributions[0],
+                           T, N, SALTS[1])
+        self.assertEqual(len(board), before)
+        self.assertIsNone(board.get(1, DB.transcript_slot(1)))
+
+    def test_off_curve_points_and_bad_parameters_refused(self):
+        _i, roster, contributions = make_ceremony()
+        x, y = contributions[0].commitments[0]
+        off_curve = replace(
+            contributions[0],
+            commitments=((x, (y + 2) % F._P),)
+            + contributions[0].commitments[1:])
+        no_point = replace(
+            contributions[0],
+            commitments=((5, 2),) + contributions[0].commitments[1:])
+        for bad in (off_curve, no_point):
+            with self.assertRaises(A.TransportError):
+                DB.encode_transcript(bad, T, N)
+        one = replace(contributions[0],
+                      commitments=contributions[0].commitments[:1])
+        with self.assertRaises(A.TransportError):
+            DB.encode_transcript(one, 1, N)
+        board = BB.BulletinBoard(roster)
+        for threshold, num in ((999, 0), (True, 3), (3, 2), (2, 0)):
+            with self.assertRaises(A.TransportError):
+                DB.verify_commit_reveal(board, threshold, num)
+            with self.assertRaises(A.TransportError):
+                DB.abort_report(board, threshold, num,
+                                DB.DeadlinePolicy(1, 2), 99)
+
 if __name__ == "__main__":
     unittest.main()

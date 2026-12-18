@@ -359,5 +359,51 @@ class TestAuthenticatedCeremony(unittest.TestCase):
                                     self.T, self.N)
 
 
+
+class TestRosterKeyBindingRegressions(unittest.TestCase):
+    """2026-12-18 maintenance probe regressions."""
+
+    def test_negated_key_cannot_be_a_second_participant(self):
+        # P and -P have secrets s and N-s: pinning both let the
+        # holder of participant 1's secret alone open a channel
+        # as participant 2 (peer_seen=2, message delivered).
+        secret = 123_456_789
+        one = A.Identity(1, secret)
+        negated = A.Identity(2, F._N - secret)
+        self.assertEqual(one.public_bytes[1:],
+                         negated.public_bytes[1:])
+        with self.assertRaises(A.TransportError):
+            A.Roster.from_identities(
+                b"ctx", {1: one, 2: negated,
+                         3: A.Identity.generate(3, secret=999_331)})
+
+    def test_from_identities_refuses_swapped_ids(self):
+        ids_map = identities((1, 2, 3))
+        with self.assertRaises(A.TransportError):
+            A.Roster.from_identities(
+                b"ctx", {1: ids_map[2], 2: ids_map[1],
+                         3: ids_map[3]})
+
+    def test_missing_or_float_self_share_is_transport_error(self):
+        # A missing self-share crashed with KeyError and a float
+        # one slipped the scalar check (1 <= 1.5 < N).
+        from dataclasses import replace
+        ids_map = identities((1, 2, 3))
+        roster = A.Roster.from_identities(
+            A.dkg_roster_context(SESSION), ids_map)
+        contributions = [D.generate_contribution(
+            d, 2, 3, polynomial=[10_000 * d + 7, 100 * d + 3])
+            for d in (1, 2, 3)]
+        for shares in ({k: v for k, v in
+                        contributions[0].shares.items() if k != 1},
+                       {**contributions[0].shares, 1: 1.5},
+                       {**contributions[0].shares, 1: True}):
+            bad = [replace(contributions[0], shares=shares),
+                   *contributions[1:]]
+            with self.assertRaises(A.TransportError):
+                A.run_authenticated_dkg(
+                    roster, ids_map, SESSION, 2, 3,
+                    contributions=bad)
+
 if __name__ == "__main__":
     unittest.main()

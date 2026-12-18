@@ -403,6 +403,16 @@ def _round_half_up(value):
 
 
 def _moved(cents, bps):
+    if bps <= -10_000:
+        # A move of -100% or worse has no positive price to
+        # land on. The parameter caps allow it on paper (two
+        # 3.00 loadings on two 1000 bps factors plus 1000 bps
+        # idiosyncratic, vol-scaled x2, composes to -14000
+        # bps); silently flooring that to 1 cent would
+        # fabricate a surviving price, so it is refused.
+        raise PricePathError(
+            f"composed move {bps} bps is -100% or worse; "
+            "refusing to floor a wiped-out price to 1 cent")
     # Round half up: flooring a bps move on a cheap asset
     # (mPETR4 at 750 cents) biases every step down until the
     # price collapses (measured in perp_run.py, then fixed).
@@ -768,6 +778,12 @@ def _quantised_btc(cents):
 
 
 def _check_series(series, label, marks):
+    if isinstance(series, (str, bytes, dict)):
+        # A dict would iterate as its keys and a string as
+        # its characters: neither is a price series.
+        raise PricePathError(
+            f"{label} must be a sequence of {marks} integer-cent "
+            f"prices, got {series!r}")
     try:
         values = tuple(series)
     except TypeError:
@@ -820,6 +836,11 @@ class PricePath:
     def __post_init__(self):
         _require_int(self.seed, "price path seed")
         _require_int(self.hours, "price path hours", minimum=1)
+        if isinstance(self.symbols, (str, bytes)):
+            # "abc" is one name mistyped, not three symbols.
+            raise PricePathError(
+                f"price path symbols must be a sequence of "
+                f"strings, got {self.symbols!r}")
         try:
             symbols = tuple(self.symbols)
         except TypeError:
@@ -877,6 +898,16 @@ class PricePath:
                     f"asset jump symbol {symbol!r} is not one of "
                     f"{list(symbols)}")
             _require_int(bps, "asset jump bps")
+            if not -9_999 < bps < 100_000:
+                raise PricePathError(
+                    f"asset jump bps {bps} outside "
+                    "(-9999, 100000); a jump of -100% or worse "
+                    "cannot have landed on a positive price")
+            if any((h, s_) == (hour, symbol)
+                   for h, s_, _ in jumps):
+                raise PricePathError(
+                    f"duplicate asset jump for {symbol!r} at "
+                    f"hour {hour}; one hour lands one jump")
             jumps.append((hour, symbol, bps))
         loadings_given = self.loadings_hundredths != ()
         if self.crypto_factor_bps is None and \
@@ -1063,6 +1094,38 @@ def check_price_path(path, hours, symbols):
             f"price_path symbols {list(path.symbols)} do not "
             f"match the book's symbols {list(symbols)}")
     return path
+
+
+def verify_generated_path(path):
+    """True only if ``path`` is exactly the seeded generation.
+
+    Regenerates from the path's own recorded seed, window,
+    symbols and factor parameters and compares the whole
+    object -- every mark and the jump record. A hand-built
+    path (no factor record), a fault-injection transform of
+    a generated path (same recorded parameters, different
+    marks) and a hand-built path merely claiming generated
+    parameters all return False. This is the provenance
+    check a judge needs before a path can carry a pass: the
+    recorded parameters alone are a claim, reproduction is
+    the evidence. Note what it does not prove: a generated
+    path with zeroed draws and loadings still verifies --
+    the scheduled BTC crashes land regardless, and the
+    parameters stay disclosed in ``summary()``.
+    """
+    if not isinstance(path, PricePath) \
+            or path.crypto_factor_bps is None:
+        return False
+    try:
+        regenerated = generate_price_path(
+            path.hours, path.seed, path.symbols,
+            crypto_factor_bps=path.crypto_factor_bps,
+            equity_factor_bps=path.equity_factor_bps,
+            idiosyncratic_bps=path.idiosyncratic_bps,
+            loadings=path.loadings_hundredths)
+    except PricePathError:
+        return False
+    return regenerated == path
 
 
 def generate_price_path(hours, seed, symbols=SYMBOLS,

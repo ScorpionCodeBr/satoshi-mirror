@@ -21,7 +21,12 @@ symbol, all created against the same oracle price.
 - every pair split at a coarse grid of fractions
   (``split_steps`` equal steps, endpoints excluded -- those
   are the single-pool candidates);
-- an equal split across all eligible pools.
+- an equal split across every subset of three or more live
+  pools (there are at most four tiers, so this is cheap; an
+  empty or dust tier must not poison the equal split of the
+  funded ones -- with only the all-pools split tried, a
+  three-way route inside the depeg guard was reported as
+  "no route" the moment a fourth, unusable tier existed).
 
 A leg is eligible only if its pool is not halted, quotes
 successfully, and passes the same depeg guard ``swap``
@@ -49,7 +54,7 @@ rounds, or a 7-of-11 vote after more than 1 hour); each
 tier's halt record still lifts on its own count.
 
 Honest limits -- emulation, not deployment: the split
-search is a coarse grid over pairs plus one equal split,
+search is a coarse grid over pairs plus equal splits,
 not a proven-optimal continuous allocation across all
 tiers (a finer optimiser can only improve on the quoted
 output, never invalidate it); pools are independent, so
@@ -119,6 +124,7 @@ class TierRouter:
         return tuple(sorted(self._pools))
 
     def pool(self, fee_tier_bps):
+        _require_int(fee_tier_bps, "fee_tier_bps")  # True is not 1 bps
         try:
             return self._pools[fee_tier_bps]
         except KeyError:
@@ -278,12 +284,17 @@ class TierRouter:
                     continue
                 seen.add((part_a, part_b))
                 try_split([(tier_a, part_a), (tier_b, part_b)])
-        if len(live_tiers) > 2:
-            base, extra = divmod(amount_in, len(live_tiers))
-            parts = [(tier, base + (1 if i < extra else 0))
-                     for i, tier in enumerate(live_tiers)]
-            if all(part > 0 for _, part in parts):
-                try_split(parts)
+        # Equal split per subset of 3+ live tiers, not only
+        # all of them: try_split drops a candidate whole when
+        # any leg is ineligible, so one empty/dust/exhausted
+        # tier used to erase the funded tiers' equal split.
+        for size in range(3, len(live_tiers) + 1):
+            for subset in combinations(live_tiers, size):
+                base, extra = divmod(amount_in, size)
+                parts = [(tier, base + (1 if i < extra else 0))
+                         for i, tier in enumerate(subset)]
+                if all(part > 0 for _, part in parts):
+                    try_split(parts)
 
         if not candidates:
             detail = "; ".join(

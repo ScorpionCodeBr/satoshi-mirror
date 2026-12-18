@@ -35,6 +35,12 @@ class TestCreationAndLiquidity(unittest.TestCase):
         with self.assertRaises(AmmError):
             AmmPool("mSPY", 2.0)  # no floats near money
 
+    def test_symbol_cannot_be_respelled_with_newline(self):
+        # 2026-12-18: "$" matches before a final newline, so "mSPY\n"
+        # was a second pool identity for the same asset.
+        with self.assertRaises(AmmError):
+            AmmPool("mSPY\n", PRICE)
+
     def test_spot_price_is_oracle_at_centre(self):
         pool = make_pool()
         self.assertEqual(pool.spot_price(), PRICE)

@@ -109,6 +109,30 @@ Honest framing -- what this composition is not:
   replacement entrants/counterparties always arrive, agreed
   cap/premium/clamp inputs are not decided parameters).
 
+Maintenance amendment (2026-12-18, adversarial probe): the
+judge no longer takes the producers or the path on trust.
+Measured before the fix, a hand-built FLAT 2,160-hour path
+(no crash, no jump, zero liquidations) passed the extended
+criterion with reasons indistinguishable from the seeded
+stressed run, and inconsistent book records -- a spot
+haircut with no draw, a "pass" spot verdict over 100
+observed hours with gaps and a 99-bucket depeg stretch, a
+recorded perp draw totalling zero, a derivative book with
+zero contracts or with settled > opened balanced by a
+negative open count -- all passed too. Now: a pass requires
+the path to reproduce exactly from its recorded seed and
+parameters (``price_path.verify_generated_path``; a
+hand-built or transformed path can fail or stay incomplete,
+never pass, and an injected path whose seed differs from
+the run seed is refused), and each leg is re-judged from
+its record (coverage, gaps, depeg stretches, draws,
+haircuts of either sign, non-negative non-vacuous contract
+counts, conservation flags exactly ``True``) rather than
+from a status string. What still rests on the drivers: the
+conservation booleans themselves and the records' internal
+honesty -- the judge recomputes verdicts from records, it
+does not re-run the books.
+
 Fault injections pass through to each driver (spot
 ``shortfall`` / ``btc_shock``, perp ``btc_shock`` /
 ``asset_shock``, derivative ``btc_shock`` / ``asset_shock``)
@@ -123,7 +147,8 @@ from derivative_run import run_emulated_derivatives
 from perp_run import run_emulated_perps
 from phase2_run import ALL_SYMBOLS, REQUIRED_HOURS, run_emulated_phase2
 from price_path import (
-    PricePathError, check_price_path, generate_price_path)
+    PricePathError, check_price_path, generate_price_path,
+    verify_generated_path)
 
 REQUIRED_DAYS = REQUIRED_HOURS // 24     # 90 days
 DEFAULT_SEED = 20261216
@@ -270,11 +295,23 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         "day", True)
     if price_path is None:
         path = generate_price_path(hours, seed)
+        path_verified = True
     else:
         try:
             path = check_price_path(price_path, hours, ALL_SYMBOLS)
         except PricePathError as exc:
             raise CriterionRunError(str(exc)) from None
+        if path.seed != seed:
+            raise CriterionRunError(
+                f"price_path seed {path.seed} differs from the "
+                f"run seed {seed}; the verdict would report a "
+                "seed the prices never came from")
+        # Recorded parameters are a claim; reproduction is
+        # the evidence (see verify_generated_path). An
+        # unverified path still runs -- fault injections and
+        # hand-built probes are legitimate -- but it cannot
+        # carry a pass, below.
+        path_verified = verify_generated_path(path)
 
     spot = run_emulated_phase2(hours=hours, seed=seed,
                                shortfall=spot_shortfall,
@@ -291,27 +328,99 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     failures = []
     incompletes = []
 
-    # Spot leg: the Phase 2 verdict, plus the chain
-    # conservation it does not itself judge.
+    # Spot leg: the Phase 2 verdict re-judged from its own
+    # record, plus the chain conservation and haircut it does
+    # not itself judge. The status string is the producer's
+    # claim; coverage, gaps, stretches and draws below are
+    # the evidence, and an inconsistent record is an
+    # accounting break, not a pass.
     spot_verdict = spot["verdict"]
-    if spot_verdict["status"] == "fail":
-        failures.extend(f"spot book: {reason}"
-                        for reason in spot_verdict["reasons"]
-                        if not reason.startswith("coverage "))
-    elif spot_verdict["status"] == "incomplete":
-        incompletes.append(
-            f"spot book: coverage "
-            f"{spot_verdict['observed_hours']} of "
-            f"{spot_verdict['required_hours']} required hours")
-    if spot_verdict["insurance_draw_count"] > 0 and \
-            spot_verdict["status"] != "fail":
-        # Unreachable while Phase2Criterion fails on any draw;
-        # judged anyway so a future tracker change cannot
-        # silently pass a drawn book through this judge.
+    spot_haircut_cents = sum(
+        (draw[3] for draw in spot["modelled_insurance_draws"]),
+        Fraction(0))
+    if spot_verdict["status"] not in ("pass", "fail",
+                                      "incomplete"):
         failures.append(
-            f"spot book: {spot_verdict['insurance_draw_count']} "
-            "insurance draw(s) recorded")
-    if not spot["conservation_ok"]:
+            f"spot book: unknown verdict status "
+            f"{spot_verdict['status']!r}; refusing to judge it "
+            "as anything but a break")
+    elif spot_verdict["status"] == "fail":
+        named = [reason for reason in spot_verdict["reasons"]
+                 if not reason.startswith("coverage ")]
+        failures.extend(f"spot book: {reason}"
+                        for reason in named)
+        if not named:
+            # A fail whose only reasons were filtered out is
+            # still a fail; filtering must never launder it.
+            failures.append(
+                "spot book: Phase 2 verdict failed ("
+                + "; ".join(spot_verdict["reasons"]) + ")")
+    else:
+        if spot_verdict["status"] == "incomplete":
+            incompletes.append(
+                f"spot book: coverage "
+                f"{spot_verdict['observed_hours']} of "
+                f"{spot_verdict['required_hours']} required "
+                "hours")
+        if spot_verdict["observed_hours"] != hours:
+            failures.append(
+                f"spot book: observed "
+                f"{spot_verdict['observed_hours']} hours "
+                f"against the {hours}-hour window it was run "
+                "over")
+        if spot_verdict.get("gaps"):
+            failures.append(
+                f"spot book: gaps in hourly coverage "
+                f"{spot_verdict['gaps']}")
+        per_symbol = spot_verdict.get("per_symbol") or {}
+        if set(per_symbol) != set(ALL_SYMBOLS):
+            failures.append(
+                "spot book: per-symbol record does not cover "
+                f"exactly {list(ALL_SYMBOLS)}")
+        budget = spot_verdict["max_depeg_stretch_buckets"]
+        for symbol, record in per_symbol.items():
+            if record["longest_depeg_stretch_buckets"] > budget:
+                failures.append(
+                    f"spot book: {symbol} depegged for "
+                    f"{record['longest_depeg_stretch_buckets']} "
+                    f"consecutive buckets, over the {budget}-"
+                    "bucket budget")
+            if record["observed_hours"] != \
+                    spot_verdict["observed_hours"]:
+                failures.append(
+                    f"spot book: {symbol} observed for "
+                    f"{record['observed_hours']} of "
+                    f"{spot_verdict['observed_hours']} hours")
+            if record["insurance_draw_count"] or \
+                    record["insurance_draw_total"] != 0:
+                failures.append(
+                    f"spot book: {symbol} insurance record "
+                    f"shows {record['insurance_draw_count']} "
+                    f"draw(s) totalling "
+                    f"{record['insurance_draw_total']}")
+        if spot_verdict["insurance_draw_count"] or \
+                spot_verdict["insurance_draw_total"] != 0:
+            failures.append(
+                f"spot book: "
+                f"{spot_verdict['insurance_draw_count']} "
+                "insurance draw(s) recorded, totalling "
+                f"{spot_verdict['insurance_draw_total']}")
+        if spot_verdict["status"] == "pass" and \
+                spot_verdict["observed_hours"] < \
+                spot_verdict["required_hours"]:
+            failures.append(
+                "spot book: verdict claims pass below its own "
+                "required coverage")
+    if spot_haircut_cents > 0:
+        failures.append(
+            f"spot book: haircut of {_usd(spot_haircut_cents)} "
+            "charged in modelled liquidations; the criterion "
+            "allows none")
+    elif spot_haircut_cents < 0:
+        failures.append(
+            "spot book: negative haircut total; accounting "
+            "break")
+    if spot["conservation_ok"] is not True:
         failures.append(
             "spot book: modelled-position chain conservation "
             "check failed")
@@ -321,7 +430,10 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         failures.append(
             f"perp book: covered {perp['hours']} hours against "
             f"the {hours}-hour window")
-    if perp["insurance_draw_total_cents"] > 0:
+    if perp["insurance_draws"] or \
+            perp["insurance_draw_total_cents"] != 0:
+        # A recorded draw totalling zero (or a total with no
+        # record) is still a draw / a break, never clean.
         failures.append(
             f"perp book: insurance draw of "
             f"{_usd(perp['insurance_draw_total_cents'])} in "
@@ -332,7 +444,11 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             f"perp book: haircut of "
             f"{_usd(perp['haircut_total_cents'])} charged to "
             "winning positions; the criterion allows none")
-    if not perp["conservation_ok"]:
+    elif perp["haircut_total_cents"] < 0:
+        failures.append(
+            "perp book: negative haircut total; accounting "
+            "break")
+    if perp["conservation_ok"] is not True:
         failures.append("perp book: conservation check failed")
 
     # Derivative leg: full window, conserved, every contract
@@ -347,16 +463,38 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             f"derivative book: covered {derivative['days']} days "
             f"({derivative['days'] * 24} hours) against the "
             f"{hours}-hour window")
+    counts = list(derivative["opened"].values()) \
+        + list(derivative["settled"].values()) \
+        + [derivative["contracts_open"]]
+    if any(isinstance(c, bool) or not isinstance(c, int)
+           or c < 0 for c in counts):
+        # settled > opened balanced by a negative open count
+        # "accounts" arithmetically and proves nothing.
+        failures.append(
+            "derivative book: contract counts are not all "
+            f"non-negative integers ({counts}); accounting "
+            "break")
+    elif opened_total == 0:
+        failures.append(
+            "derivative book: zero contracts opened over the "
+            "window; a vacuous book cannot pass a criterion")
     if not accounted:
         failures.append(
             f"derivative book: {opened_total} contracts opened "
             f"but {settled_total} settled + "
             f"{derivative['contracts_open']} open does not "
             "account for them")
-    if not derivative["conservation_ok"]:
+    if derivative["conservation_ok"] is not True:
         failures.append(
             "derivative book: conservation check failed")
 
+    if not path_verified:
+        incompletes.append(
+            "price path: not verifiable as the seeded "
+            "generated path (hand-built, or a transform of a "
+            "generated path); such a path can fail the "
+            "criterion but cannot pass it -- a flat hand-built "
+            "window proves nothing about the stressed one")
     if hours < REQUIRED_HOURS:
         incompletes.append(
             f"window {hours} hours ({days} days) is short of "
@@ -393,9 +531,6 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             "all three conservation checks exact",
         ] + notes
 
-    spot_haircut_cents = sum(
-        (draw[3] for draw in spot["modelled_insurance_draws"]),
-        Fraction(0))
     return {
         "verdict": {
             "status": status,
@@ -410,7 +545,8 @@ def run_extended_criterion(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         "seed": seed,
         # The one shared path all three books ran on, before
         # any per-book fault-injection transform.
-        "price_path": path.summary(),
+        "price_path": {**path.summary(),
+                       "verified_generated": path_verified},
         "spot": {
             "status": spot_verdict["status"],
             "observed_hours": spot_verdict["observed_hours"],

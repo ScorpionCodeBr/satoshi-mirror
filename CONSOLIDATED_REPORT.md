@@ -311,6 +311,85 @@ full-suite claim is made here. No slice count changes -- slices
 fix; the mandatory label stands: not a product, adoption zero,
 real peg unproven, L1 backing not quantum-protected, price-only.
 
+**Maintenance amendment 5, 2026-12-18 (adversarial oracle-board +
+AMM ranges/router + evidence-machinery probe, three disjoint
+fronts).** Every flaw was reproduced with numbers before any fix;
+27 regression tests, all failing on the original code (suite
+1,240 Python tests discovered).
+
+Oracle board/transport (`dkg_board`, `bulletin_board`,
+`auth_transport`): (1) a fully rushed ceremony -- transcripts and
+openings at signed sequences 0-5, commitments only at 6-8 -- still
+verified as commit-then-reveal, and the abort report called it
+complete with no culprits; order is now read from the signed
+sequences and early revealers are named culprits. (2) A transcript
+leaked under an arbitrary slot did not close the commitment phase;
+the barrier now keys on what the board shows, any slot or author.
+(3) A negated public key (same x, other parity) let one secret speak
+as two participants; duplicate x is refused. (4) A spoofed public
+key could poison the board forever because `post` never verified
+its own signature against the roster pin; it does now, atomically.
+(5) A deadline policy without a clock enforced no deadline. (6)
+Off-curve points encoded and decoded to a different point under
+the same public hash. Plus absurd parameters (`n=0` "complete"),
+malformed commitments hiding their dealer, non-atomic reveals,
+identity not bound to dealer, swapped roster ids, and type
+confusion. Honest limit kept: a replayed first hello to a fresh
+responder is state DoS only (different session, no secret), inside
+the stated liveness limits; no replay cache is claimed.
+
+AMM ranges/router: (1) one empty or dust tier erased a servable
+route -- three funded tiers serve 270,000 as 90,000+90,000+90,000
+(out 67,116), adding an empty fourth tier answered "no route";
+equal splits now try every subset of 3+ live tiers. (2) A fully
+funded range could not be consumed exactly to its last boundary
+(`>=` refused the documented v3 conversion); exact landing is
+allowed, one unit more still refuses whole, conservation to the
+unit. (3) A float fee tier (`5.0 in FEE_TIERS`) took deposits and
+then crashed every quote. (4) `"mSPY\n"` was a second identity
+(ranges and the shared pool in `amm.py`), `True`/`1.0` hashed to
+position/tier 1. (5) `snap_down` could return the invalid bound 0.
+Held under fuzz: explicit conservation over 300 pools / 1,351
+swaps, 3,481 refused calls mutating nothing, round trips never
+profiting (best 0.999292 of input), split never beating single in
+one pool, self-LP never gaining both tokens. Quantified, not
+silently changed: a corrective trade may overshoot past the oracle
+under the explicit "no worse than before" rule (+7,778 bps to
+-927 bps in the probe); tightening that is a design decision, not
+a maintenance fix.
+
+Evidence machinery (`price_path`, `criterion_run`): the gravest
+finding. A hand-made flat 2,160-hour path -- constant BTC and
+assets, no crash, no liquidation -- injected into the extended
+criterion returned `pass`, indistinguishable from the published
+stressed seeded run. Paths are now verified by regeneration from
+recorded seed/window/symbols/parameters; an unverifiable path can
+fail or stay incomplete, never pass, and a divergent seed is
+refused. The judge also trusted its producers: ten mutated records
+passed before (500,000-cent spot haircut with no draw, "pass" with
+100 observed hours and a 99-bucket depeg stretch, unknown status,
+a fail laundered by the reason filter, vacuous derivative book,
+conservation as the string "yes", and more); every leg is now
+re-judged from its record. **No published verdict changes:** the
+default run still passes with identical numbers (BTC final
+7,238,000, 15,096 swaps, 27 liquidations, 0 draws/haircut).
+Remaining honest limits, stated in code: conservation booleans and
+record-internal honesty still come from the drivers (the judge
+recomputes verdicts, it does not re-execute books), path accessors
+have no temporal guard, and one published seed is not a
+pre-registered seed set -- seed shopping is a design decision
+still open, not a solved problem.
+
+Reverified this round: `simulate.py` exit 0; amm 41, ranges 39,
+router 17, systemic halt 13, bulletin 15, dkg board 40, auth
+transport 28, auth reshare 13, price path 34, criterion 12,
+ChillDKG 12, perp run 6 -- all green. The full slow suite was not
+re-run, so no full-suite claim is made here. Slices 7, 11 and 15
+reopened on these flaws and closed again on the reverified fixes;
+20/20 unchanged. Mandatory label stands: design/engine/simulations,
+not a product, adoption zero, no live rollup or operators, real
+peg/stability unproven, L1 backing not quantum-protected.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

@@ -186,6 +186,22 @@ def _check_deadline_args(policy, now):
     return policy, now
 
 
+def _check_params(threshold, num_signers):
+    """Ceremony parameters, exactly as chilldkg.run_dkg and the
+    decoders require them. Without this a threshold-1 transcript
+    encoded but never decoded, and an empty board "verified" as
+    a complete 999-of-0 ceremony."""
+    if not isinstance(threshold, int) \
+            or isinstance(threshold, bool) \
+            or not isinstance(num_signers, int) \
+            or isinstance(num_signers, bool) \
+            or not 2 <= threshold <= num_signers:
+        raise A.TransportError(
+            f"need 2 <= threshold <= num_signers, got "
+            f"{threshold!r}-of-{num_signers!r}")
+    return threshold, num_signers
+
+
 def transcript_slot(dealer_index):
     """Write-once board slot for one dealer's public transcript.
     One ceremony per roster (the roster context binds the
@@ -199,7 +215,10 @@ def _check_shape(contribution, threshold, num_signers):
     commitment that is not a curve point, or a PoP response
     outside [0, N). Value faults (bad PoP, bad shares) pass
     here and are disqualified in finalisation, as before."""
-    if not 1 <= contribution.dealer_index <= num_signers:
+    _check_params(threshold, num_signers)
+    if not isinstance(contribution.dealer_index, int) \
+            or isinstance(contribution.dealer_index, bool) \
+            or not 1 <= contribution.dealer_index <= num_signers:
         raise A.TransportError(
             f"dealer index {contribution.dealer_index} outside "
             f"1..{num_signers}")
@@ -211,11 +230,18 @@ def _check_shape(contribution, threshold, num_signers):
             f"transcript can be posted")
     for point in (*contribution.commitments,
                   contribution.pop_commitment):
-        try:
-            encoded = F._compress(point)
-        except Exception:
-            encoded = None
-        if encoded is None or len(encoded) != 33:
+        # _compress only formats x and a parity bit, so it
+        # happily encoded off-curve points (which decode to a
+        # DIFFERENT point, under the same public hash) and
+        # x-coordinates with no curve point at all. A transcript
+        # point must be exactly on the curve, in range, so the
+        # board copy is the point the dealer dealt under.
+        if not (isinstance(point, tuple) and len(point) == 2
+                and all(isinstance(v, int)
+                        and not isinstance(v, bool)
+                        and 0 <= v < F._P for v in point)
+                and (point[1] * point[1] - pow(point[0], 3, F._P)
+                     - 7) % F._P == 0):
             raise A.TransportError(
                 f"dealer {contribution.dealer_index} public "
                 f"transcript holds a non-point commitment")
@@ -306,6 +332,7 @@ def board_public_hash(board, *, dealer_index, threshold,
     parameters, or a snapshot that does not verify aborts with
     TransportError.
     """
+    _check_params(threshold, num_signers)
     entry = board.get(dealer_index, transcript_slot(dealer_index))
     if entry is None:
         raise A.TransportError(
@@ -418,15 +445,51 @@ def decode_opening(payload):
             "salt": bytes(payload[offset + 4:])}
 
 
+def _reveal_entries(board, num_signers):
+    """Every entry that makes reveal material visible, in board
+    order: a canonical transcript/opening slot, or a transcript
+    or opening payload under ANY slot or author. A transcript
+    posted as "notes" is just as visible to a rushing dealer as
+    one in its canonical slot, so the barrier keys on what the
+    board shows, not on where it was filed."""
+    canonical = {(dealer, slot(dealer))
+                 for dealer in range(1, num_signers + 1)
+                 for slot in (transcript_slot, opening_slot)}
+    return tuple(
+        entry for entry in board.snapshot()
+        if (entry.author_id, bytes(entry.slot)) in canonical
+        or bytes(entry.payload).startswith(
+            (_TRANSCRIPT_MAGIC, _OPENING_MAGIC)))
+
+
 def _reveal_started(board, num_signers):
     """True once any transcript or opening is on the board:
     from that moment the commitment phase is closed."""
-    for dealer in range(1, num_signers + 1):
-        if board.get(dealer, transcript_slot(dealer)) is not None \
-                or board.get(dealer,
-                             opening_slot(dealer)) is not None:
-            return True
-    return False
+    return bool(_reveal_entries(board, num_signers))
+
+
+def _early_reveals(board, threshold, num_signers):
+    """Reveal entries visible before every valid commitment was
+    on the board -- the rushing window, read straight off the
+    signed sequence numbers. Empty only when all commitments
+    precede all reveal material (or nothing was revealed)."""
+    reveals = _reveal_entries(board, num_signers)
+    if not reveals:
+        return ()
+    if missing_commitments(board, threshold, num_signers):
+        return reveals
+    barrier = max(board.get(dealer, commitment_slot(dealer)).seq
+                  for dealer in range(1, num_signers + 1))
+    return tuple(e for e in reveals if e.seq < barrier)
+
+
+def _check_dealer_identity(identity, dealer):
+    if identity.participant_id != dealer:
+        raise A.TransportError(
+            f"identity for participant "
+            f"{identity.participant_id} cannot post dealer "
+            f"{dealer}'s ceremony material; the entry would be "
+            f"filed under the wrong author and count for no one")
 
 
 def post_commitment(board, identity, contribution, threshold,
@@ -445,6 +508,7 @@ def post_commitment(board, identity, contribution, threshold,
         raise A.TransportError(
             "commitment phase is closed: a reveal is already "
             "on the board")
+    _check_dealer_identity(identity, contribution.dealer_index)
     payload = encode_commitment(board.roster, contribution,
                                 threshold, num_signers, salt)
     dealer = contribution.dealer_index
@@ -460,14 +524,23 @@ def post_commitment(board, identity, contribution, threshold,
 def missing_commitments(board, threshold, num_signers):
     """Dealers whose commitment is not (validly) on the board.
     A commitment naming other parameters counts as missing:
-    it does not commit this ceremony to anything."""
+    it does not commit this ceremony to anything. So does a
+    malformed one -- a dealer who posts garbage under its
+    commitment slot is a named missing committer (and, after
+    the deadline, a named culprit), not an anonymous parse
+    error that hides who is at fault."""
+    _check_params(threshold, num_signers)
     missing = []
     for dealer in range(1, num_signers + 1):
         entry = board.get(dealer, commitment_slot(dealer))
         if entry is None:
             missing.append(dealer)
             continue
-        commitment = decode_commitment(entry.payload)
+        try:
+            commitment = decode_commitment(entry.payload)
+        except A.TransportError:
+            missing.append(dealer)
+            continue
         if commitment["threshold"] != threshold \
                 or commitment["num_signers"] != num_signers \
                 or commitment["dealer_index"] != dealer:
@@ -496,6 +569,7 @@ def abort_report(board, threshold, num_signers, policy, now):
     if policy is None:
         raise A.TransportError(
             "abort_report needs a deadline policy and tick")
+    _check_params(threshold, num_signers)
     BB.verify_snapshot(board.roster, board.snapshot())
     missing_commit = []
     for dealer in range(1, num_signers + 1):
@@ -543,8 +617,15 @@ def abort_report(board, threshold, num_signers, policy, now):
                 ok = False
             if not ok:
                 faulty_reveal.append(dealer)
+    # Reveal material visible before the barrier ruins the
+    # round whoever posted it and however it was filed: its
+    # signed author is at fault immediately, and such a board
+    # is never "complete".
+    early = _early_reveals(board, threshold, num_signers)
+    early_authors = sorted({e.author_id for e in early})
+    faulty_reveal = sorted(set(faulty_reveal) | set(early_authors))
     culprits = list(faulty_reveal)
-    if missing_commit and now > policy.commit_by:
+    if missing_commit and now > policy.commit_by and not early:
         culprits = list(missing_commit)
         phase, deadline = "commit", policy.commit_by
     elif missing_reveal and now > policy.reveal_by:
@@ -565,7 +646,8 @@ def abort_report(board, threshold, num_signers, policy, now):
             "now": now,
             "missing_commitments": tuple(missing_commit),
             "missing_reveals": tuple(missing_reveal),
-            "faulty_reveals": tuple(faulty_reveal)}
+            "faulty_reveals": tuple(faulty_reveal),
+            "early_reveals": tuple(e.seq for e in early)}
 
 
 def require_not_aborted(board, threshold, num_signers, policy,
@@ -597,6 +679,7 @@ def post_reveal(board, identity, contribution, threshold,
     it naming the late dealer; an identical reveal already
     on the board stays an idempotent retry."""
     _check_deadline_args(policy, now)
+    _check_dealer_identity(identity, contribution.dealer_index)
     missing = missing_commitments(board, threshold, num_signers)
     if missing:
         if policy is not None and now > policy.commit_by:
@@ -605,6 +688,13 @@ def post_reveal(board, identity, contribution, threshold,
         raise A.TransportError(
             f"reveal phase is closed: dealers {missing} have "
             f"not committed yet")
+    early = _early_reveals(board, threshold, num_signers)
+    if early:
+        raise A.TransportError(
+            f"reveal material was already on the board at seq "
+            f"{early[0].seq}, before every commitment; the "
+            f"rushing window was opened and this round cannot "
+            f"be repaired by revealing into it")
     dealer0 = contribution.dealer_index
     if policy is not None and now > policy.reveal_by:
         already = board.get(dealer0,
@@ -625,9 +715,21 @@ def post_reveal(board, identity, contribution, threshold,
         raise A.TransportError(
             f"dealer {dealer} reveal does not open its "
             f"commitment; nothing posted")
+    opening = encode_opening(dealer, salt)
+    # Atomic refusal: a conflicting entry already in either
+    # slot (say a wrong opening posted directly) must refuse
+    # the whole reveal with the board unchanged, not append
+    # the transcript and then fail on the opening. Posting
+    # into the conflicting slot first raises the board's
+    # EquivocationError, with its signed evidence, before
+    # anything new is appended.
+    for slot, data in ((transcript_slot(dealer), payload),
+                       (opening_slot(dealer), opening)):
+        existing = board.get(dealer, slot)
+        if existing is not None and bytes(existing.payload) != data:
+            board.post(identity, slot, data)
     board.post(identity, transcript_slot(dealer), payload)
-    return board.post(identity, opening_slot(dealer),
-                      encode_opening(dealer, salt))
+    return board.post(identity, opening_slot(dealer), opening)
 
 
 def verify_commit_reveal(board, threshold, num_signers):
@@ -636,11 +738,24 @@ def verify_commit_reveal(board, threshold, num_signers):
     opens its commitment. Any gap or mismatch aborts naming
     the dealer; returns True only for a complete, consistent
     commit-then-reveal transcript."""
+    _check_params(threshold, num_signers)
     BB.verify_snapshot(board.roster, board.snapshot())
     missing = missing_commitments(board, threshold, num_signers)
     if missing:
         raise A.TransportError(
             f"dealers {missing} never committed")
+    # Order is the whole point of the round, and the signed
+    # sequence numbers prove it: a board whose transcripts
+    # were posted first and commitments after (direct posts
+    # bypassing the phase functions) is a rushed ceremony,
+    # not a commit-then-reveal one, however well every opening
+    # opens its commitment.
+    early = _early_reveals(board, threshold, num_signers)
+    if early:
+        raise A.TransportError(
+            f"reveal material at seq {early[0].seq} by operator "
+            f"{early[0].author_id} was on the board before every "
+            f"commitment; the rushing window was open")
     for dealer in range(1, num_signers + 1):
         transcript_entry = board.get(dealer,
                                      transcript_slot(dealer))
@@ -838,15 +953,18 @@ def run_commit_reveal_dkg(roster, identities, session_id, board,
             "a transcript or opening is already on the board "
             "before the commitment phase; the rushing window "
             "was already opened, ceremony aborted")
-    if clock is not None and deadline_policy is None:
+    if (clock is None) != (deadline_policy is None):
         raise A.TransportError(
-            "a clock without a deadline policy judges nothing")
+            "deadline policy and clock must be given together: "
+            "a clock without a policy judges nothing, and a "
+            "policy without a clock would silently judge every "
+            "post at tick 0 and enforce no deadline at all")
     last_tick = [None]
 
     def tick():
         if deadline_policy is None:
             return None
-        now = _check_tick(clock() if clock is not None else 0)
+        now = _check_tick(clock())
         if last_tick[0] is not None and now < last_tick[0]:
             raise A.TransportError(
                 "ceremony clock ran backwards; a deadline "

@@ -258,7 +258,9 @@ class Roster:
     public key. The roster hash binds the context and every pin, so
     two rosters that differ in context or membership can never
     handshake with each other. Duplicate keys under two ids are
-    refused: one key must not be able to speak as two participants.
+    refused -- including a point and its negation, whose secrets
+    are s and N-s, so whoever holds one holds both: one key must
+    not be able to speak as two participants.
     """
 
     def __init__(self, context, pins):
@@ -270,15 +272,19 @@ class Roster:
             raise TransportError("roster needs at least two pinned "
                                  "participants")
         entries = []
-        seen_keys = set()
+        seen_x = set()
         for participant_id in sorted(pins):
             _check_id(participant_id)
             public_bytes = bytes(pins[participant_id])
             _decompress_point(public_bytes)  # validate the pin
-            if public_bytes in seen_keys:
+            # Same x-coordinate means the same point or its
+            # negation; either way one secret holder can sign
+            # for both ids (s versus N-s).
+            if public_bytes[1:] in seen_x:
                 raise TransportError(
-                    "same identity key pinned for two participants")
-            seen_keys.add(public_bytes)
+                    "same identity key (or its negation) pinned "
+                    "for two participants")
+            seen_x.add(public_bytes[1:])
             entries.append((participant_id, public_bytes))
         self.context = bytes(context)
         self._pins = dict(entries)
@@ -292,6 +298,13 @@ class Roster:
 
     @classmethod
     def from_identities(cls, context, identities):
+        for pid, identity in identities.items():
+            if identity.participant_id != pid:
+                raise TransportError(
+                    f"identity for participant "
+                    f"{identity.participant_id} filed under id "
+                    f"{pid}; a roster must not pin one "
+                    f"participant's key as another's")
         return cls(context, {pid: identity.public_bytes
                              for pid, identity in identities.items()})
 
@@ -923,8 +936,10 @@ def run_authenticated_dkg(roster, identities, session_id,
             if recipient_id == dealer_id:
                 # Self-share: never leaves the dealer, crosses no
                 # channel (see module limits).
-                share = contribution.shares[recipient_id]
-                if not 1 <= share < F._N:
+                share = contribution.shares.get(recipient_id)
+                if not isinstance(share, int) \
+                        or isinstance(share, bool) \
+                        or not 1 <= share < F._N:
                     raise TransportError("dealer self-share is not "
                                          "a scalar in [1, N)")
                 shares[recipient_id] = share

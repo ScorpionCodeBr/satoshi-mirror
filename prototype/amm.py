@@ -528,7 +528,7 @@ class AmmPool(BreakerHaltMixin):
 
     def __init__(self, symbol, oracle_price, concentration=10,
                  systemic_btc_halt=None):
-        if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
+        if not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol):  # $ alone admits a trailing newline
             raise AmmError(f"bad asset symbol {symbol!r}")
         _require_int(concentration, "concentration")
         if concentration > 1_000:

@@ -118,7 +118,9 @@ from amm import (
     _require_price,
 )
 
-_SYMBOL = re.compile(r"^m[A-Z0-9]{2,12}$")
+# fullmatch below: "$" would also accept a trailing newline,
+# respelling one asset as a second pool identity.
+_SYMBOL = re.compile(r"m[A-Z0-9]{2,12}")
 
 # Fee tier (bps) -> tick spacing in grid units, the v3
 # pairing: dearer tiers get coarser grids.
@@ -189,9 +191,13 @@ class RangePool(BreakerHaltMixin):
     def __init__(self, symbol, oracle_sqrt_price,
                  fee_tier_bps=SWAP_FEE_BPS,
                  systemic_btc_halt=None):
-        if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
+        if not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol):
             raise AmmError(f"bad asset symbol {symbol!r}")
+        # int only: 5.0 and Fraction(5) are "in" FEE_TIERS by
+        # equality, but a float tier took deposits and then
+        # crashed every quote inside the exact skim arithmetic.
         if isinstance(fee_tier_bps, bool) \
+                or not isinstance(fee_tier_bps, int) \
                 or fee_tier_bps not in FEE_TIERS:
             raise AmmError(
                 f"fee tier must be one of {sorted(FEE_TIERS)} bps, "
@@ -244,7 +250,14 @@ class RangePool(BreakerHaltMixin):
         """Largest grid point <= value (widen a lower bound)."""
         value = _require_sqrt(sqrt_value, "sqrt bound")
         units = value / self.grid_step
-        return (units.numerator // units.denominator) * self.grid_step
+        snapped = (units.numerator // units.denominator) \
+            * self.grid_step
+        if snapped <= 0:
+            raise AmmError(
+                f"no positive grid point at or below {value} on "
+                f"the {self.fee_tier_bps} bps tier grid "
+                f"(step {self.grid_step})")
+        return snapped
 
     def snap_up(self, sqrt_value):
         """Smallest grid point >= value (widen an upper bound)."""
@@ -252,7 +265,8 @@ class RangePool(BreakerHaltMixin):
         return _ceil(value / self.grid_step) * self.grid_step
 
     def active_liquidity(self, sqrt_price=None):
-        s = self._sqrt_price if sqrt_price is None else sqrt_price
+        s = self._sqrt_price if sqrt_price is None \
+            else _require_sqrt(sqrt_price, "sqrt price")
         return sum(p.liquidity for p in self.positions.values()
                    if p.is_active(s))
 
@@ -303,6 +317,8 @@ class RangePool(BreakerHaltMixin):
         return position.position_id, amount_m, amount_q
 
     def _owned(self, owner, position_id):
+        # True and 1.0 hash to position 1; an id is an int.
+        _require_int(position_id, "position_id")
         position = self.positions.get(position_id)
         if position is None:
             raise AmmError(f"no position {position_id}")
@@ -479,7 +495,13 @@ class RangePool(BreakerHaltMixin):
         if amount_out <= 0:
             raise AmmError("amount too small to buy one minor unit (dust)")
         reserve_out = self.reserve_m if up else self.reserve_q
-        if amount_out >= reserve_out:
+        # Strictly over only: landing exactly on the last
+        # boundary legitimately buys the whole principal on
+        # that side (the curve output never exceeds it, so
+        # equality means no fee or dust claim is touched);
+        # refusing ">=" made a fully funded range unconsumable
+        # to its own documented boundary.
+        if amount_out > reserve_out:
             raise AmmError(
                 "range exhausted: swap would drain the real reserve")
         price_after = s ** 2

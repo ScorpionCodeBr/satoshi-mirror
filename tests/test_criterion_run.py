@@ -8,8 +8,12 @@ from fractions import Fraction
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
 
+import criterion_run  # noqa: E402
 from criterion_run import (  # noqa: E402
     CriterionRunError, run_extended_criterion)
+from price_path import (  # noqa: E402
+    ASSET_START_CENTS, BTC_START_CENTS, SYMBOLS, PricePath,
+    generate_price_path)
 
 
 class TestExtendedVerdict(unittest.TestCase):
@@ -231,6 +235,143 @@ class TestInputRefusal(unittest.TestCase):
             with self.assertRaises(CriterionRunError,
                                    msg=str(kwargs)):
                 run_extended_criterion(**kwargs)
+
+
+def _consistent_books():
+    """Minimal internally consistent driver records, 2,160h."""
+    symbols = list(SYMBOLS)
+    spot = {
+        "verdict": {
+            "status": "pass", "reasons": ["ok"],
+            "observed_hours": 2160, "required_hours": 2160,
+            "gaps": [], "max_depeg_stretch_buckets": 1,
+            "per_symbol": {s: {
+                "observed_hours": 2160,
+                "longest_depeg_stretch_buckets": 0,
+                "current_stretch_buckets": 0,
+                "insurance_draw_total": Fraction(0),
+                "insurance_draw_count": 0} for s in symbols},
+            "insurance_draw_count": 0,
+            "insurance_draw_total": Fraction(0),
+            "insurance_draws": []},
+        "conservation_ok": True, "swaps_executed": 1,
+        "swaps_refused": 0, "halts": 0, "systemic_halts": 0,
+        "systemic_halt_events": [], "systemic_halt_lifts": 0,
+        "swaps_skipped_systemic_halt": 0, "liquidations": 0,
+        "modelled_insurance_draws": [],
+        "max_deviation_bps": {s: Fraction(1) for s in symbols},
+        "final_btc_cents": 1, "final_asset_cents": {}}
+    perp = {"hours": 2160, "liquidations": 0, "reopenings": 0,
+            "positions_open": 14, "funding_settlements": 1,
+            "funding_clamped": 0,
+            "funding_gross_cents": Fraction(0),
+            "insurance_draws": [],
+            "insurance_draw_total_cents": Fraction(0),
+            "haircut_total_cents": Fraction(0),
+            "final_btc_cents": 1, "final_asset_cents": {},
+            "conservation_ok": True}
+    derivative = {"days": 90, "opened": {"f": 10},
+                  "settled": {"f": 8}, "contracts_open": 2,
+                  "rolls": 0, "cap_hits": 0, "wipeouts": 0,
+                  "premiums_cents": Fraction(0),
+                  "final_btc_cents": 1, "final_asset_cents": {},
+                  "conservation_ok": True}
+    return spot, perp, derivative
+
+
+class TestJudgeDoesNotTrustProducers(unittest.TestCase):
+    """2026-12-18 adversarial maintenance regressions.
+
+    Before the fix every mutated record below passed, as did
+    a hand-built flat 2,160-hour path with zero liquidations.
+    """
+
+    def _judge(self, mutate):
+        spot, perp, derivative = _consistent_books()
+        mutate(spot, perp, derivative)
+        originals = (criterion_run.run_emulated_phase2,
+                     criterion_run.run_emulated_perps,
+                     criterion_run.run_emulated_derivatives)
+        criterion_run.run_emulated_phase2 = lambda **k: spot
+        criterion_run.run_emulated_perps = lambda **k: perp
+        criterion_run.run_emulated_derivatives = \
+            lambda **k: derivative
+        try:
+            return run_extended_criterion()
+        finally:
+            (criterion_run.run_emulated_phase2,
+             criterion_run.run_emulated_perps,
+             criterion_run.run_emulated_derivatives) = originals
+
+    def test_consistent_record_passes_inconsistent_ones_fail(self):
+        self.assertEqual(
+            self._judge(lambda s, p, d: None)["verdict"]["status"],
+            "pass")
+        cases = {
+            "spot haircut, no draw": lambda s, p, d: s.__setitem__(
+                "modelled_insurance_draws",
+                [(5, "mSPY", Fraction(0), Fraction(500_000))]),
+            "spot pass, 100 hours, gaps, depeg 99":
+                lambda s, p, d: (
+                    s["verdict"].update(observed_hours=100,
+                                        gaps=[3, 4]),
+                    s["verdict"]["per_symbol"]["mSPY"].update(
+                        longest_depeg_stretch_buckets=99,
+                        observed_hours=100)),
+            "spot unknown status": lambda s, p, d:
+                s["verdict"].update(status="ok"),
+            "spot fail, coverage-only reason": lambda s, p, d:
+                s["verdict"].update(
+                    status="fail",
+                    reasons=["coverage gap exploded"]),
+            "spot draw total without count": lambda s, p, d:
+                s["verdict"].update(
+                    insurance_draw_total=Fraction(10)),
+            "perp recorded draw totalling zero":
+                lambda s, p, d: p.__setitem__(
+                    "insurance_draws",
+                    [(1, "mSPY", Fraction(0))]),
+            "perp negative haircut": lambda s, p, d:
+                p.__setitem__("haircut_total_cents",
+                              Fraction(-999)),
+            "derivative zero contracts": lambda s, p, d:
+                d.update(opened={"f": 0}, settled={"f": 0},
+                         contracts_open=0),
+            "derivative settled>opened, negative open":
+                lambda s, p, d: d.update(settled={"f": 15},
+                                         contracts_open=-5),
+            "conservation string": lambda s, p, d: (
+                s.__setitem__("conservation_ok", "yes"),
+                p.__setitem__("conservation_ok", "yes"),
+                d.__setitem__("conservation_ok", "yes")),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self._judge(mutate)["verdict"]["status"],
+                    "fail")
+
+    def test_flat_hand_built_path_cannot_pass(self):
+        flat = PricePath(
+            20261216, 2160, SYMBOLS,
+            tuple([BTC_START_CENTS] * 2161),
+            {s: tuple([ASSET_START_CENTS[s]] * 2161)
+             for s in SYMBOLS})
+        result = run_extended_criterion(hours=2160,
+                                        price_path=flat)
+        self.assertEqual(result["totals"]["liquidations"], 0)
+        self.assertEqual(result["verdict"]["status"],
+                         "incomplete")
+        self.assertFalse(
+            result["price_path"]["verified_generated"])
+        self.assertTrue(any("not verifiable" in reason
+                            for reason in
+                            result["verdict"]["reasons"]))
+
+    def test_injected_path_seed_must_match_run_seed(self):
+        with self.assertRaises(CriterionRunError):
+            run_extended_criterion(
+                hours=48, price_path=generate_price_path(48, 777))
 
 
 if __name__ == "__main__":

@@ -231,5 +231,49 @@ class TestExecution(unittest.TestCase):
             self.assertEqual([state(p) for p in pools], before)
 
 
+class TestAdversarialMaintenance20261218(unittest.TestCase):
+    """Unusable tier must not poison the equal split (2026-12-18).
+
+    Hand literals: three funded tiers (1/5/30 bps, L=10,000,000
+    each, sqrt 2) take 270,000 q only as a 90,000-each split
+    inside the 100 bps guard (any pair leg is >= 135,000 and
+    breaches it), out 67,116. Adding a fourth 100 bps tier,
+    empty or dust, used to erase that route entirely -- the
+    only equal split tried included the unusable pool, whose
+    leg dropped the whole candidate: "no route" for a trade
+    the funded tiers could serve.
+    """
+
+    def _funded(self):
+        return [make_pool(tier, 10_000_000) for tier in (1, 5, 30)]
+
+    def test_empty_tier_does_not_erase_funded_equal_split(self):
+        route = TierRouter(
+            self._funded()
+            + [RangePool("mSPY", SQRT, fee_tier_bps=100)]
+        ).quote("q_to_m", 270_000)
+        self.assertEqual(route.amount_out, 67_116)
+        self.assertEqual(
+            [(leg.fee_tier_bps, leg.amount_in) for leg in route.legs],
+            [(1, 90_000), (5, 90_000), (30, 90_000)])
+
+    def test_dust_tier_does_not_erase_funded_equal_split(self):
+        dust = RangePool("mSPY", SQRT, fee_tier_bps=100)
+        dust.add_position("lp", *WIDE, 1)
+        router = TierRouter(self._funded() + [dust])
+        route = router.swap("q_to_m", 270_000)  # executes, too
+        self.assertEqual(route.amount_out, 67_116)
+        self.assertEqual([leg.fee_tier_bps for leg in route.legs],
+                         [1, 5, 30])
+        self.assertEqual(dust.sqrt_price, SQRT)  # untouched
+
+    def test_tier_lookup_rejects_bool_and_float(self):
+        router = TierRouter([make_pool(1)])
+        for bad in (True, 1.0, "1"):
+            with self.assertRaises(AmmError):
+                router.pool(bad)
+        self.assertEqual(router.pool(1).fee_tier_bps, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

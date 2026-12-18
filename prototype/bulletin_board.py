@@ -207,7 +207,10 @@ class Entry:
         prev_hash = data[offset:offset + 32]
         offset += 32
         signature = data[offset:offset + _SIG_LEN]
-        A._check_id(author_id, "entry author id")
+        try:
+            A._check_id(author_id, "entry author id")
+        except A.TransportError as exc:
+            raise BoardError(str(exc)) from exc
         return cls(seq, author_id, slot, payload, prev_hash,
                    signature)
 
@@ -247,8 +250,13 @@ def verify_snapshot(roster, entries):
     for expected_seq, entry in enumerate(entries):
         if not isinstance(entry, Entry):
             raise BoardError("snapshot holds a non-entry")
-        _check_slot(entry.slot)
+        slot = _check_slot(entry.slot)
         _check_payload(entry.payload)
+        if not isinstance(entry.seq, int) \
+                or isinstance(entry.seq, bool) \
+                or not isinstance(entry.author_id, int) \
+                or isinstance(entry.author_id, bool):
+            raise BoardError("snapshot entry ids must be ints")
         if entry.seq != expected_seq:
             raise BoardError(
                 f"snapshot sequence gap: expected "
@@ -264,7 +272,7 @@ def verify_snapshot(roster, entries):
             raise BoardError(
                 f"snapshot entry {entry.seq} signature does "
                 f"not verify against its roster pin")
-        key = (entry.author_id, entry.slot)
+        key = (entry.author_id, slot)
         if key in slots:
             raise BoardError(
                 f"snapshot author {entry.author_id} posted "
@@ -349,6 +357,16 @@ class BulletinBoard:
                           payload, prev_hash))
         entry = Entry(seq, author_id, slot, payload, prev_hash,
                       signature)
+        # Never trust the identity object's claimed public key:
+        # an object that reports the pinned point while holding
+        # another secret must not append an entry no snapshot
+        # can verify (that would burn the slot and poison the
+        # chain for the genuine author). The signature itself,
+        # checked against the roster pin, is the boundary.
+        if not _verify_entry_signature(self.roster, entry):
+            raise BoardError(
+                f"post by operator {author_id} does not verify "
+                f"against its roster pin; board unchanged")
         existing = self._slots.get((author_id, slot))
         if existing is not None:
             if existing.payload == payload:

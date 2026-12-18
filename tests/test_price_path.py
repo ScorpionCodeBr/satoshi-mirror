@@ -24,8 +24,9 @@ from price_path import (  # noqa: E402
     SYMBOLS, PricePath, PricePathError,
     _cluster_loading_multipliers, _decomposed_bps,
     _effective_beta_hundredths, _ordinary_composed_bps,
-    _propagated_bps, _vol_multiplier,
-    check_price_path, generate_price_path)
+    _moved, _propagated_bps, _vol_multiplier,
+    check_price_path, generate_price_path,
+    verify_generated_path)
 
 SEED = 20261216
 
@@ -1321,6 +1322,68 @@ class TestSharedPathAcrossBooks(unittest.TestCase):
         self.assertIsNone(run_emulated_perps(hours=48)["price_path"])
         self.assertIsNone(
             run_emulated_derivatives(days=7)["price_path"])
+
+
+class TestProvenanceAndMalformed(unittest.TestCase):
+    """2026-12-18 adversarial maintenance regressions."""
+
+    def test_verify_generated_path_reproduction_not_claim(self):
+        generated = generate_price_path(240, SEED)
+        self.assertTrue(verify_generated_path(generated))
+        # A fault-injection transform keeps the recorded
+        # parameters but not the marks; a hand-built flat path
+        # claiming the generated parameters is still a claim.
+        self.assertFalse(verify_generated_path(
+            generated.with_btc_shock(30, -6_000)))
+        self.assertFalse(verify_generated_path(flat_path(240)))
+        liar = PricePath(
+            SEED, 240, SYMBOLS,
+            tuple([BTC_START_CENTS] * 241),
+            {s: tuple([ASSET_START_CENTS[s]] * 241)
+             for s in SYMBOLS},
+            crypto_factor_bps=22, equity_factor_bps=22,
+            idiosyncratic_bps=10,
+            loadings_hundredths={"BTC": (100, 25),
+                                 **ASSET_LOADINGS_HUNDREDTHS})
+        self.assertFalse(verify_generated_path(liar))
+        # Zeroed draws/loadings still verify: the scheduled
+        # BTC crashes land regardless, parameters disclosed.
+        zero = generate_price_path(
+            2160, SEED, crypto_factor_bps=0, equity_factor_bps=0,
+            idiosyncratic_bps=0,
+            loadings={"BTC": (0, 0),
+                      **{s: (0, 0) for s in SYMBOLS}})
+        self.assertTrue(verify_generated_path(zero))
+        self.assertEqual(zero.btc_at(1001), 8_000_000)
+
+    def test_string_symbols_and_dict_series_refused(self):
+        with self.assertRaises(PricePathError):
+            PricePath(1, 2, "abc", (100, 100, 100),
+                      ((5, 5, 5), (6, 6, 6), (7, 7, 7)))
+        with self.assertRaises(PricePathError):
+            PricePath(1, 2, ("x",), {100: 0, 200: 0, 300: 0},
+                      ((5, 5, 5),))
+
+    def test_jump_record_cannot_claim_impossible_or_duplicate(self):
+        base = dict(seed=1, hours=48, symbols=SYMBOLS,
+                    btc_cents=tuple([BTC_START_CENTS] * 49),
+                    asset_cents={s: tuple([ASSET_START_CENTS[s]]
+                                          * 49) for s in SYMBOLS})
+        with self.assertRaises(PricePathError):
+            PricePath(**base,
+                      asset_jumps=((10, "mSPY", -20_000),))
+        with self.assertRaises(PricePathError):
+            PricePath(**base, asset_jumps=((10, "mSPY", 100),
+                                           (10, "mSPY", 200)))
+
+    def test_wipeout_move_refused_not_floored(self):
+        # The parameter caps compose to -14000 bps on paper;
+        # that used to floor silently to 1 cent.
+        with self.assertRaises(PricePathError):
+            _moved(100_000, -14_000)
+        with self.assertRaises(PricePathError):
+            _moved(100_000, -10_000)
+        self.assertGreaterEqual(_moved(100_000, -9_999), 1)
 
 
 if __name__ == "__main__":
