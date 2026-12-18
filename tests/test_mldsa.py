@@ -434,5 +434,90 @@ class TestDigestCliCanonicalIntGate(unittest.TestCase):
         self.assertNotIn("canonical", err)
 
 
+class TestPinAndDeliveryGates(unittest.TestCase):
+    """The binary judged is the binary run, and it must take
+    the whole input (all reproduced 2026-12-18).
+
+    A bare-name pin was validated against the working directory
+    but exec'd through PATH, so a same-named PATH binary gave
+    the verdict; a binary that closed stdin unread and exited
+    0 silently verified True (and sign returned its hex),
+    because BrokenPipe -- and even a momentarily full pipe --
+    marked the payload sent; and a 5,001-digit integer crashed
+    the refusal itself with ValueError instead of MldsaError.
+    """
+
+    def _fake_at(self, path, body):
+        with open(path, "w") as fh:
+            fh.write("#!/usr/bin/env python3\n" + body)
+        os.chmod(path, 0o755)
+        return path
+
+    def test_bare_name_pin_runs_the_validated_file_not_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.path.join(tmp, "cwd")
+            path_dir = os.path.join(tmp, "path")
+            os.mkdir(cwd); os.mkdir(path_dir)
+            # Pinned (working directory): invalid. PATH: valid.
+            self._fake_at(os.path.join(cwd, "mirror-mldsa"),
+                          "import sys; sys.stdin.read(); "
+                          "sys.exit(1)\n")
+            self._fake_at(os.path.join(path_dir, "mirror-mldsa"),
+                          "import sys; sys.stdin.read()\n")
+            old_cwd = os.getcwd()
+            os.chdir(cwd)
+            self.addCleanup(os.chdir, old_cwd)
+            env = {"PATH": path_dir + os.pathsep + os.environ["PATH"]}
+            with mock.patch.dict(os.environ, env):
+                self.assertFalse(mldsa.verify(
+                    "00" * 1952, "00" * 3309, bytes(32),
+                    binary="mirror-mldsa"))
+                with mock.patch.dict(
+                        os.environ,
+                        {"SATOSHI_MIRROR_MLDSA_BIN": "mirror-mldsa"}):
+                    self.assertFalse(mldsa.verify(
+                        "00" * 1952, "00" * 3309, bytes(32)))
+
+    def test_binary_that_never_took_the_input_gives_no_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            closer = self._fake_at(
+                os.path.join(tmp, "closer"),
+                "import os; os.close(0)\n")
+            signer = self._fake_at(
+                os.path.join(tmp, "signer"),
+                "import os; os.close(0); print('ab' * 3309)\n")
+            # Larger than a pipe buffer, so closing stdin unread
+            # is observable as a short delivery, not a race.
+            with self.assertRaises(mldsa.MldsaError) as ctx:
+                mldsa.verify("00" * 1952, "00" * 3309, bytes(40_000),
+                             binary=closer)
+            self.assertIn("closed stdin", str(ctx.exception))
+            with self.assertRaises(mldsa.MldsaError):
+                mldsa.sign(SEED, bytes(40_000), binary=signer)
+
+    def test_huge_ints_and_dead_views_refuse_as_mldsa_error(self):
+        for call in (
+                lambda: mldsa.burn_digest(VAULT_ID, 10**5000),
+                lambda: mldsa.burn_digest(VAULT_ID, -10**5000),
+                lambda: mldsa.mint_digest(
+                    VAULT_ID, 10**5000, 1, 18_000, 1, 330, 0),
+                lambda: mldsa.find_binary(10**5000)):
+            with self.assertRaises(mldsa.MldsaError):
+                call()
+        view = memoryview(b"ab")
+        view.release()
+        with self.assertRaises(mldsa.MldsaError):
+            mldsa.verify("00" * 1952, "00" * 3309, view)
+
+    def test_int_subclass_encodes_the_checked_value(self):
+        class LyingInt(int):
+            def to_bytes(self, *args, **kwargs):
+                return b"\x00" * 8
+        self.assertEqual(mldsa.burn_digest(VAULT_ID, LyingInt(999)),
+                         mldsa.burn_digest(VAULT_ID, 999))
+        self.assertNotEqual(mldsa.burn_digest(VAULT_ID, LyingInt(999)),
+                            mldsa.burn_digest(VAULT_ID, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

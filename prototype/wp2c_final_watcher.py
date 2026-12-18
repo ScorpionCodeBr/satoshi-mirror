@@ -63,6 +63,51 @@ class WatcherError(Exception):
     """A chain/state fact that ends the watch (not a retry)."""
 
 
+class ApiAnswerError(Exception):
+    """A malformed or inconsistent API answer: a poll failure
+    to retry, never a chain fact. Until 2026-12-18 a non-digit
+    tip, a redirect and an oversized body raised WatcherError,
+    so one maintenance page from the API killed the watcher
+    for good (reproduced) -- the exact death this module was
+    written to prevent -- while truthy spellings the API never
+    sends (``confirmed: "false"``) were taken as chain facts."""
+
+
+def _judged_status(status, label):
+    """A status payload judged as ``signet._confirmed`` judges
+    one: ``confirmed`` exactly a bool, and a confirmation names
+    its block (int height under the chain ceiling, 64-hex
+    hash). Until 2026-12-18 any truthy ``confirmed`` ended the
+    watch, so ``{"confirmed": "false"}`` wrote a result file
+    claiming ``confirmed: true`` with null height and hash and
+    nobody ever broadcast the final, and a trigger height of
+    ``true`` or JSON ``NaN`` made the delay check pass 142
+    blocks early (all reproduced)."""
+    if not isinstance(status, dict) \
+            or not isinstance(status.get("confirmed"), bool):
+        raise ApiAnswerError(f"{label} status payload is malformed")
+    if status["confirmed"]:
+        height = status.get("block_height")
+        if not signet._is_int(height) \
+                or not 0 <= height <= signet.MAX_TIP_HEIGHT \
+                or not signet._is_txid(status.get("block_hash")):
+            raise ApiAnswerError(
+                f"confirmed {label} names no valid block "
+                f"(height {height!r}, hash "
+                f"{status.get('block_hash')!r})")
+    return status
+
+
+def _judged_tip(tip):
+    if not signet._is_int(tip) \
+            or not 0 <= tip <= signet.MAX_TIP_HEIGHT:
+        raise ApiAnswerError(
+            f"tip height {tip!r} is outside "
+            f"0..{signet.MAX_TIP_HEIGHT}; no real chain is "
+            "that tall")
+    return tip
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers,
                          newurl):
@@ -96,21 +141,23 @@ class SignetClient:
             geturl = getattr(response, "geturl", None)
             if callable(geturl) and \
                     geturl() != request.full_url:
-                raise WatcherError(
+                raise ApiAnswerError(
                     "Signet API answer arrived from a "
                     "different URL; refusing")
             body = response.read(1_000_001)
         if len(body) > 1_000_000:
-            raise WatcherError("Signet API answer too large")
+            raise ApiAnswerError("Signet API answer too large")
         return body
 
     def tip_height(self):
-        text = self._get("/blocks/tip/height").decode(
-            "ascii").strip()
-        if not text.isdigit():
-            raise WatcherError(
-                f"tip height {text!r} is not a height")
-        return int(text)
+        # The one canonical spelling signet.py already judges:
+        # a bare isdigit/int here accepted 0335328 and a tip of
+        # 10**18, and crashed on a 5000-digit body (reproduced).
+        try:
+            return signet._parse_tip_height(
+                self._get("/blocks/tip/height"))
+        except signet.SignetError as exc:
+            raise ApiAnswerError(str(exc)) from None
 
     def tx_status(self, txid):
         return json.loads(self._get(f"/tx/{txid}/status"))
@@ -125,11 +172,26 @@ class SignetClient:
         ``/tx/:txid`` itself, which 404s when unknown.
         """
         try:
-            self._get(f"/tx/{txid}")
+            body = self._get(f"/tx/{txid}")
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return False
             raise
+        # A 200 alone is not the transaction: until 2026-12-18
+        # a different tx, an error JSON and an HTML page all
+        # read as "known" (reproduced), so the watcher waited
+        # forever on a final nobody had broadcast.
+        try:
+            tx = json.loads(body)
+        except ValueError:
+            raise ApiAnswerError(
+                "Signet API tx answer is not JSON") from None
+        if not isinstance(tx, dict) \
+                or not signet._is_txid(tx.get("txid")) \
+                or tx["txid"].lower() != txid.lower():
+            raise ApiAnswerError(
+                f"Signet API answered /tx/{txid} with a "
+                "different transaction; refusing")
         return True
 
     def outspend(self, txid, vout):
@@ -161,10 +223,18 @@ def load_vault(state_path, vault_key):
     except (KeyError, TypeError):
         raise WatcherError(
             f"state file has no vault {vault_key!r}") from None
+    if not isinstance(vault, dict):
+        # A list of the field names passed the membership test
+        # below and crashed on indexing (reproduced).
+        raise WatcherError(f"vault {vault_key!r} is not an object")
     missing = [f for f in REQUIRED_FIELDS if f not in vault]
     if missing:
         raise WatcherError(
             f"vault {vault_key!r} is missing {missing}")
+    if not signet._is_txid(vault["final_txid"]):
+        raise WatcherError(
+            "final_txid is not 64 hex characters; refusing "
+            "to watch a mismatched state")
     # Judge the presigned final offline before any network
     # call: a state file that does not validate never waits
     # and never broadcasts.
@@ -180,6 +250,10 @@ def load_vault(state_path, vault_key):
         raise WatcherError(
             "final_raw does not hash to the recorded "
             "final_txid; refusing to watch a mismatched state")
+    # The validator accepts either hex case; the API paths get
+    # the one lowercase spelling.
+    vault["trigger_txid"] = vault["trigger_txid"].lower()
+    vault["final_txid"] = vault["final_txid"].lower()
     return vault
 
 
@@ -192,12 +266,32 @@ def check_once(client, vault, log=print):
     retry; chain facts that end the watch raise WatcherError.
     """
     final_txid = vault["final_txid"].lower()
-    status = client.tx_status(final_txid)
-    if status and status.get("confirmed"):
+    trigger_txid = vault["trigger_txid"].lower()
+    status = _judged_status(client.tx_status(final_txid), "final")
+    if status["confirmed"]:
+        tip = _judged_tip(client.tip_height())
+        if tip < status["block_height"]:
+            # signet._confirmed's rule: a tip below the block is
+            # two inconsistent views, not a confirmation -- a
+            # final "confirmed" 64,672 blocks above the tip
+            # ended the watch until 2026-12-18 (reproduced).
+            raise ApiAnswerError(
+                f"tip {tip} is below the final's block "
+                f"{status['block_height']}; inconsistent "
+                "chain views")
         return "confirmed", status
-    spend = client.outspend(vault["trigger_txid"], 0)
-    if spend.get("spent"):
-        spender = (spend.get("txid") or "").lower()
+    spend = client.outspend(trigger_txid, 0)
+    if not isinstance(spend, dict) \
+            or not isinstance(spend.get("spent"), bool):
+        raise ApiAnswerError("outspend payload is malformed")
+    if spend["spent"]:
+        if not signet._is_txid(spend.get("txid")):
+            # ``spent: true`` naming nobody aborted the watch
+            # as a clawback win until 2026-12-18 (reproduced);
+            # a spender with no name is a bad answer, retried.
+            raise ApiAnswerError(
+                "outspend says spent but names no spender")
+        spender = spend["txid"].lower()
         if spender != final_txid:
             raise WatcherError(
                 f"staging output already spent by {spender}, "
@@ -209,13 +303,14 @@ def check_once(client, vault, log=print):
         # and the staging output still reads unspent --
         # inconsistent views): do not rebroadcast.
         return "broadcast", status
-    trigger = client.tx_status(vault["trigger_txid"])
-    if not trigger or not trigger.get("confirmed"):
+    trigger = _judged_status(client.tx_status(trigger_txid),
+                             "trigger")
+    if not trigger["confirmed"]:
         log("trigger not confirmed yet; waiting")
         return "waiting", trigger
     earliest = earliest_broadcast_tip(
         trigger["block_height"], vault["delay_blocks"])
-    tip = client.tip_height()
+    tip = _judged_tip(client.tip_height())
     if tip < earliest:
         log(f"tip {tip}, final broadcastable at tip "
             f"{earliest} (trigger block "
@@ -235,6 +330,12 @@ def watch(client, vault, result_path=None, poll_secs=POLL_SECS,
     failure with capped exponential backoff; only
     WatcherError (a chain/state fact) ends the watch early.
     Returns the confirmation status dict."""
+    if not signet._is_int(poll_secs) or poll_secs < 1:
+        # 0 hammered the API in a busy loop and a negative
+        # interval crashed the watcher in time.sleep
+        # (reproduced); neither is a polling policy.
+        raise WatcherError(
+            f"poll_secs {poll_secs!r} is not a positive int")
     backoff = poll_secs
     polls = 0
     while True:
@@ -317,6 +418,10 @@ def main(argv=None):
     except WatcherError as exc:
         log(f"aborting: {exc}")
         return 2
+    except ApiAnswerError as exc:
+        # Only --once can surface this; watch() retries it.
+        log(f"poll failed: {exc}")
+        return 3
 
 
 if __name__ == "__main__":

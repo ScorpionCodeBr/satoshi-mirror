@@ -7035,5 +7035,117 @@ class TestCanonicalIntCliGate(unittest.TestCase):
             self.assertNotIn("canonical", err)
 
 
+class TestAdversarialMaintenance20261218(unittest.TestCase):
+    """Confirmations, seizure fees, hex respelling, the library
+    clock and zero-rounded-debt liquidation (all reproduced
+    against the pre-fix ledger before fixing)."""
+
+    def _burned(self):
+        cls = TestPayoutAddressBinding()
+        led = L.Ledger()
+        return cls, led, cls._burned_vault(led)
+
+    def test_release_needs_real_confirmations(self):
+        # 0/-5/missing/2.0/True/10**18 all booked RELEASED,
+        # chain-verified, audit-clean before the gate.
+        for conf in (0, -5, None, 2.0, True, 10**18):
+            cls, led, vault = self._burned()
+            ev = cls._release_evidence(vault, cls.PAYOUTS[0])
+            if conf is None:
+                del ev["confirmations"]
+            else:
+                ev["confirmations"] = conf
+            with self.assertRaises(L.LedgerError, msg=repr(conf)):
+                led.release_verified(vault["vault_id"], ev, NOW)
+            self.assertEqual(vault["state"], "BURNED")
+        cls, led, vault = self._burned()
+        led.release_verified(
+            vault["vault_id"],
+            cls._release_evidence(vault, cls.PAYOUTS[0]), NOW)
+        self.assertEqual(vault["state"], "RELEASED")
+        vault["release_evidence"]["confirmations"] = 0
+        self.assertEqual(
+            led.status()["release_record_mismatch_vaults"],
+            [vault["vault_id"]])
+
+    def test_seizure_cannot_exceed_the_lock(self):
+        # A -2,105 miner fee booked 40,000 sats seized from a
+        # 37,895-sat lock and zeroed the unsettled sats.
+        cls, led, vault = self._burned()
+        vault["state"] = "LIQUIDATED"
+        vault["liquidation"] = {
+            "collateral_sats_unsettled": vault["locked_sats"]}
+        locked = vault["locked_sats"]
+        for fee, seized in ((-2_105, locked + 2_105),
+                            (990.0, locked - 990),
+                            (True, locked - 1)):
+            ev = {"kind": "seizure", "txid": "ef" * 32,
+                  "lock_txid": TXID, "lock_vout_index": 1,
+                  "vault_address": cls.BOUND_VAULT,
+                  "locked_sats": locked,
+                  "outputs": [{"address": cls.PAYOUTS[0],
+                               "sats": seized}],
+                  "seized_sats": seized, "miner_fee_sats": fee,
+                  "onchain_fee_sats": fee, "confirmations": 2,
+                  "block_hash": "00" * 32}
+            with self.assertRaises(L.LedgerError, msg=repr(fee)):
+                led.seizure_verified(vault["vault_id"], ev, NOW)
+            self.assertEqual(
+                vault["liquidation"]["collateral_sats_unsettled"],
+                locked)
+
+    def test_whitespace_hex_refused_not_bricked(self):
+        spaced = USER_PUBKEY[:2] + " " + USER_PUBKEY[2:]
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().propose("mSPY", 1_000, BTC_CENTS, NOW, spaced)
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().propose(
+                "mSPY", 1_000, BTC_CENTS, NOW, USER_PUBKEY,
+                nonce_hex="00 0102030405060708090a0b0c0d0e0f")
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().pin_oracle(
+                ORACLE_PUBKEY[:10] + " " + ORACLE_PUBKEY[10:], NOW)
+        # Non-string identifiers refuse as LedgerError, no crash.
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().lock(["x"], TXID, 1, 1, NOW)
+        led, vault = minted_ledger()
+        with self.assertRaises(L.LedgerError):
+            led.release(vault["vault_id"], 123, NOW)
+        signed = signed_attestation("mSPY", SPY_CENTS)
+        signed["signature"] = 123
+        with self.assertRaises(L.LedgerError):
+            L.verify_attestation(signed, ORACLE_PUBKEY, NOW)
+
+    def test_library_clock_ceiling(self):
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().fund_insurance(100, 10**18)
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().propose("mSPY", 1_000, BTC_CENTS, 10**18,
+                               USER_PUBKEY)
+        with self.assertRaises(L.LedgerError):
+            L.Ledger().pin_oracle(ORACLE_PUBKEY, 10**18)
+        led = L.Ledger()
+        self.assertEqual(
+            led.fund_insurance(100, L.MAX_NOW_UNIX), 100)
+
+    def test_liquidation_at_zero_rounded_debt(self):
+        # Asset and BTC both at 1 cent: exact debt 0.0138 cents
+        # (rounds to 0), collateral 0.00038 cents, 274 bps --
+        # below the line, yet cr_bps(0, 0) raised first and the
+        # vault could never be liquidated.
+        led, vault = minted_ledger()
+        out = led.liquidate(
+            vault["vault_id"],
+            signed_attestation("BTCUSD", 1, observed=NOW),
+            signed_attestation("mSPY", 1, observed=NOW),
+            ORACLE_PUBKEY, NOW)
+        self.assertEqual(out["state"], "LIQUIDATED")
+        self.assertEqual(out["liquidation"]["debt_cents"], 0)
+        self.assertEqual(out["liquidation"]["cr_bps"], 274)
+        self.assertEqual(
+            led.status()["liquidation_record_mismatch_vaults"], [])
+        self.assertEqual(led.status()["synthetic_supply_cents"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

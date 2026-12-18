@@ -443,6 +443,30 @@ def _require_signet_address(address, label, vault=False):
     return script_type
 
 
+def _require_payout_address(address, label, source_address,
+                            source_label):
+    """A payout shape this prototype pays, and not the source.
+
+    The raw validators decoded the payee without judging its
+    shape, so until 2026-12-18 a signed release paying 36,747
+    sats to a witness-v16 2-byte program (and a staging
+    clawback likewise) validated cleanly -- an anyone-can-spend
+    future-witness output the JSON chain verifiers refuse to
+    book, so the sats could leave and never settle (reproduced).
+    A payee equal to the vault/staging source also passed every
+    release/refund leg, stranding the payout back in the 2-of-2
+    the seizure leg already refuses to pay. Both legs now judge
+    the payee the same way.
+    """
+    script_type = _require_signet_address(address, label)
+    if address == source_address:
+        raise SignetError(
+            f"{label} address is the {source_label} address "
+            "itself; the sats would still sit there, so that "
+            "is not a payout")
+    return script_type
+
+
 def _require_output_script(vout, address, label):
     """Payload script fields, when present, must name ``address``.
 
@@ -926,7 +950,8 @@ def verify_release_tx(tx, tip_height, lock_txid, lock_vout_index,
     Raises SignetError on any mismatch; nothing is recorded then.
     """
     _require_signet_address(vault_address, "vault", vault=True)
-    _require_signet_address(user_address, "user")
+    _require_payout_address(user_address, "user",
+                            vault_address, "vault")
     _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     if not _is_int(expected_release_sats) or not (
             0 < expected_release_sats <= locked_sats):
@@ -1042,7 +1067,8 @@ def verify_refund_tx(tx, tip_height, lock_txid, lock_vout_index,
     amounts look. Returns the evidence dict the ledger records.
     """
     _require_signet_address(vault_address, "vault", vault=True)
-    _require_signet_address(user_address, "user")
+    _require_payout_address(user_address, "user",
+                            vault_address, "vault")
     _require_lock_reference(lock_txid, lock_vout_index, locked_sats)
     if not _is_int(expected_locktime_unix) or \
             expected_locktime_unix < MIN_TIMESTAMP_LOCKTIME:
@@ -1770,6 +1796,17 @@ def verify_lock_unspent(outspend, tx_status, lock_txid, vout_index,
             + (f" by tx {spender}" if _is_txid(spender) else "")
             + "; the backing is gone -- refusing to mint against "
             "it (investigate the spend; do not retry the mint)")
+    if any(outspend.get(field) is not None
+           for field in ("txid", "vin", "status")):
+        # Esplora's unspent answer is {"spent": false} alone; a
+        # payload also naming a spender txid/vin/status does not
+        # agree with itself, and until 2026-12-18 the spender
+        # fields were ignored and the lock booked unspent
+        # (reproduced). Ambiguous backing is not backing.
+        raise SignetError(
+            "outspend payload says unspent but also names a "
+            "spender (txid/vin/status); refusing a payload "
+            "that does not agree with itself")
     if not isinstance(tx_status, dict) or \
             tx_status.get("confirmed") is not True:
         raise SignetError(
@@ -2135,11 +2172,17 @@ def _script_type_and_address(script):
     if len(script) in (35, 67) and script[-1:] == b"\xac" \
             and script[0] == len(script) - 2:
         return "p2pk", None
-    if len(script) >= 1 and script[-1:] == b"\xae":
-        return "multisig", None
     try:
         address = address_for_script(script)
     except SignetError:
+        # SegWit is judged before bare multisig: until
+        # 2026-12-18 any script ending 0xae read as multisig,
+        # so the 1-in-256 P2TR/P2WSH/P2WPKH programs whose last
+        # byte is 0xae derived no address and a genuine lock
+        # was refused as a multisig claiming a vault address
+        # (reproduced, all three shapes).
+        if len(script) >= 1 and script[-1:] == b"\xae":
+            return "multisig", None
         return None, None
     version, program = decode_signet_address(address)
     script_type = {(0, 20): "v0_p2wpkh", (0, 32): "v0_p2wsh",
@@ -2330,6 +2373,8 @@ def _validate_raw_vault_spend(raw_hex, lock_txid, lock_vout_index,
         raise SignetError(
             f"raw {kind} broadcast covers the Taproot (v1) vault only; "
             "the WP2b P2WSH release is broadcast_p2wsh_release_tx")
+    _require_payout_address(user_address, "user",
+                            vault_address, "vault")
     user_script = script_pubkey_for_address(user_address)
     if not isinstance(raw_hex, str):
         raise SignetError("raw tx must be a hex string")
@@ -2669,6 +2714,8 @@ def validate_raw_p2wsh_release_tx(
         raise SignetError(
             "P2WSH release covers the v0_p2wsh vault only; the "
             "Taproot release is validate_raw_release_tx")
+    _require_payout_address(user_address, "user",
+                            vault_address, "vault")
     user_script = script_pubkey_for_address(user_address)
     if not isinstance(raw_hex, str):
         raise SignetError("raw tx must be a hex string")
@@ -2956,6 +3003,8 @@ def validate_raw_staging_spend_tx(
         raise SignetError(
             "staging address is not the v0_p2wsh staging "
             "output clawback.rs builds")
+    _require_payout_address(destination_address, "destination",
+                            staging_address, "staging")
     destination_script = script_pubkey_for_address(
         destination_address)
     if not isinstance(raw_hex, str):
@@ -3231,6 +3280,15 @@ def validate_raw_clawback_trigger_tx(
     amount, then relabelled -- one judge for the shape, no
     second copy to drift.
     """
+    if _require_signet_address(staging_address,
+                               "staging") != "v0_p2wsh":
+        # The staging output is the WP2c witness script's
+        # P2WSH; until 2026-12-18 a trigger paying a plain
+        # P2WPKH address validated as staging (reproduced),
+        # starting a delay clock no clawback script governs.
+        raise SignetError(
+            "staging address is not the v0_p2wsh staging "
+            "output clawback.rs builds")
     evidence = validate_raw_p2wsh_release_tx(
         raw_hex, lock_txid, lock_vout_index, vault_address,
         locked_sats, staging_address, locked_sats,
@@ -3403,8 +3461,16 @@ def validate_raw_seizure_tx(raw_hex, lock_txid, lock_vout_index,
     for _ in range(output_count):
         value = reader.u64("output value")
         script = reader.varbytes("output script")
-        if value <= 0:
-            raise SignetError(f"seizure output holds {value} sats")
+        if value < MIN_VAULT_OUTPUT_SATS:
+            # MIN_VAULT_OUTPUT_SATS is the floor for any vault
+            # output validated before broadcast, but this leg
+            # took any positive value: a 1-sat seizure output
+            # validated cleanly until 2026-12-18 (reproduced)
+            # and would only fail as non-standard at relay.
+            raise SignetError(
+                f"seizure output holds {value} sats, below the "
+                f"{MIN_VAULT_OUTPUT_SATS}-sat dust floor; the "
+                "output would be non-standard to relay")
         if script == vault_script:
             raise SignetError(
                 "seizure pays the vault address itself; the sats "
@@ -3722,6 +3788,16 @@ def validate_raw_lock_tx(raw_hex, vault_address, required_sats):
                 "outputs have no place in a funding tx)")
         if not script:
             raise SignetError("lock output has an empty script")
+        if script[:1] == b"\x6a":
+            # A positive OP_RETURN is still OP_RETURN: until
+            # 2026-12-18 only the zero-value spelling was
+            # refused, so a funding tx burning its 62,105-sat
+            # change into OP_RETURN beside a good vault output
+            # validated cleanly (reproduced).
+            raise SignetError(
+                f"lock output burns {value} sats into "
+                "OP_RETURN; refusing to broadcast a funding "
+                "tx that destroys its own change")
         outputs.append((value, script))
     vin_vout_end = reader.pos
     if segwit:

@@ -2798,3 +2798,121 @@ class TestJsonWholePayloadJudged(unittest.TestCase):
             mutate(tx)
             with self.assertRaises(S.SignetError):
                 S.verify_raw_tx_matches(tx, raw)
+
+
+class TestAdversarial20261218(unittest.TestCase):
+    """Regressions reproduced 2026-12-18 (see signet.py notes)."""
+
+    def test_segwit_program_ending_ae_is_not_multisig(self):
+        # 1-in-256 programs end in 0xae (OP_CHECKMULTISIG's
+        # byte); each shape derived ('multisig', None) and a
+        # genuine 37,895-sat lock was refused.
+        cases = [(1, b"\x11" * 31 + b"\xae", "v1_p2tr"),
+                 (0, b"\x22" * 31 + b"\xae", "v0_p2wsh"),
+                 (0, b"\x33" * 19 + b"\xae", "v0_p2wpkh")]
+        for version, program, shape in cases:
+            address = S.encode_signet_address(version, program)
+            self.assertEqual(
+                S._script_type_and_address(
+                    S.script_pubkey_for_address(address)),
+                (shape, address))
+        # A real bare multisig script still reads as multisig.
+        self.assertEqual(S._script_type_and_address(P2WSH_SCRIPT),
+                         ("multisig", None))
+        vault = S.encode_signet_address(1, b"\x11" * 31 + b"\xae")
+        tx = lock_tx(address=vault)
+        for vout in tx["vout"]:
+            vout["scriptpubkey"] = S.script_pubkey_for_address(
+                vout["scriptpubkey_address"]).hex()
+        self.assertEqual(
+            S.verify_lock_tx(tx, TIP, vault, REQUIRED)["locked_sats"],
+            REQUIRED)
+        raw = raw_lock(vault_address=vault)
+        bound = json_matching_raw(raw, {
+            "confirmed": True, "block_height": TIP - 2,
+            "block_hash": "00" * 32})
+        self.assertTrue(
+            S.verify_raw_tx_matches(bound, raw)["contents_verified"])
+
+    def test_future_witness_payout_refused_before_broadcast(self):
+        # A v16 2-byte / v2 32-byte payee validated raw (36,747
+        # sats) while the JSON chain leg refused to book it.
+        for future in (S.encode_signet_address(16, b"\xab\xcd"),
+                       S.encode_signet_address(2, b"\x44" * 32)):
+            with self.assertRaisesRegex(S.SignetError, "P2WPKH"):
+                validate(raw_release(user_address=future),
+                         user_address=future)
+            with self.assertRaisesRegex(S.SignetError, "P2WPKH"):
+                validate_p2wsh(raw_p2wsh_release(),
+                               user_address=future)
+            with self.assertRaisesRegex(S.SignetError, "P2WPKH"):
+                validate_staging(
+                    raw_staging_spend("clawback",
+                                      destination=future),
+                    destination_address=future)
+
+    def test_trigger_staging_must_be_p2wsh(self):
+        raw = raw_p2wsh_release(paid=REQUIRED - 1_380)
+        with self.assertRaisesRegex(S.SignetError, "staging"):
+            S.validate_raw_clawback_trigger_tx(
+                raw, TXID, 1, P2WSH_VAULT, REQUIRED,
+                OWNER_PAYOUT_P2WPKH, 1_380,
+                expected_pubkeys=[USER_PUBKEY, HP_PUBKEY])
+
+    def test_payout_back_to_vault_refused(self):
+        tx = release_tx(user=VAULT)
+        tx["vout"][0]["scriptpubkey_type"] = "v1_p2tr"
+        with self.assertRaisesRegex(S.SignetError, "itself"):
+            verify_release(tx, user_address=VAULT)
+        with self.assertRaisesRegex(S.SignetError, "itself"):
+            validate(raw_release(user_address=VAULT_TAPROOT),
+                     user_address=VAULT_TAPROOT)
+
+    def test_seizure_dust_output_refused_boundary_validates(self):
+        for dust in (1, S.MIN_VAULT_OUTPUT_SATS - 1):
+            with self.assertRaisesRegex(S.SignetError, "dust"):
+                validate_seizure(
+                    raw_seizure(outputs=[
+                        (FUND, dust),
+                        (OWNER_PAYOUT_P2WPKH,
+                         REQUIRED - dust - 1_300)]),
+                    max_onchain_fee_sats=2_000)
+        ev = validate_seizure(
+            raw_seizure(outputs=[
+                (FUND, S.MIN_VAULT_OUTPUT_SATS),
+                (OWNER_PAYOUT_P2WPKH,
+                 REQUIRED - S.MIN_VAULT_OUTPUT_SATS - 1_300)]),
+            max_onchain_fee_sats=2_000)
+        self.assertEqual(ev["outputs"][0]["sats"], 330)
+
+    def test_positive_op_return_lock_refused(self):
+        # 62,105 sats of change burned into OP_RETURN beside a
+        # good 37,895-sat vault output validated cleanly.
+        outputs = [(62_105, b"\x6a\x04test"),
+                   (REQUIRED,
+                    S.script_pubkey_for_address(VAULT_TAPROOT))]
+        raw = ((2).to_bytes(4, "little") + b"\x00\x01\x01"
+               + bytes.fromhex(TXID)[::-1]
+               + (0).to_bytes(4, "little") + b"\x00"
+               + (0xFFFFFFFE).to_bytes(4, "little") + bytes([2])
+               + b"".join(v.to_bytes(8, "little")
+                          + bytes([len(s)]) + s
+                          for v, s in outputs)
+               + b"\x01\x47" + b"\x30" * 71
+               + (0).to_bytes(4, "little"))
+        with self.assertRaisesRegex(S.SignetError, "OP_RETURN"):
+            S.validate_raw_lock_tx(raw.hex(), VAULT_TAPROOT,
+                                   REQUIRED)
+
+    def test_unspent_payload_naming_a_spender_refused(self):
+        status = {"confirmed": True, "block_height": TIP - 2,
+                  "block_hash": "00" * 32}
+        for extra in ({"txid": "cd" * 32}, {"vin": 0},
+                      {"status": {"confirmed": True}}):
+            with self.assertRaisesRegex(S.SignetError, "spender"):
+                S.verify_lock_unspent(
+                    dict(spent=False, **extra), status, TXID, 1,
+                    expected_block_hash="00" * 32)
+        self.assertFalse(S.verify_lock_unspent(
+            {"spent": False}, status, TXID, 1,
+            expected_block_hash="00" * 32)["spent"])

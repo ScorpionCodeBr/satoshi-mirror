@@ -593,14 +593,26 @@ def build_attestation(asset, session, price_cents,
     }
 
 
-def parse_yahoo_json(text, asset, session):
+def parse_yahoo_json(text, asset, session, now_unix=None):
     """Yahoo chart JSON -> close cents for exactly `session`.
 
     The corroborating leg must price the identical session the
     Nasdaq leg attests: a stale Yahoo series missing that date,
     a wrong symbol/currency, a null or non-positive close, or a
     chart error all refuse -- corroborating a different day
-    corroborates nothing. Yahoo daily timestamps are the 09:30
+    corroborates nothing. When the caller supplies the fetch
+    clock (the live path always does), the symmetric staleness
+    refuses too: until 2026-12-18 a Nasdaq feed stuck on the
+    prior session attested that close whenever Yahoo still
+    carried the old day, even with a newer completed session
+    in the same Yahoo series (reproduced: Nasdaq at 72,436
+    cents on 8 Dec, Yahoo also printing 9 Dec at 68,800, the
+    25-hour-old close attested 5.28% over the latest one) --
+    a cross-check that ignores the second source's newest
+    print catches a stale Yahoo, never a stale Nasdaq. A
+    newer bar whose close has not happened yet is today's
+    intraday bar and stays legal; a bar dated after today
+    (America/New_York) is a future print and refuses. Yahoo daily timestamps are the 09:30
     America/New_York session open; the session date is read in
     that timezone, never UTC (a UTC date would shift evening
     sessions). `quote.close` is the unadjusted close; the
@@ -647,7 +659,10 @@ def parse_yahoo_json(text, asset, session):
     if len(timestamps) != len(closes) or not timestamps:
         raise OracleError(
             "Yahoo timestamps/closes are missing or misaligned")
+    if now_unix is not None:
+        _require_now_unix(now_unix)
     matches = []
+    prints = []
     for stamp, close in zip(timestamps, closes):
         # No skipped prints: a malformed stamp or close can be
         # a second print of the attested session hiding behind
@@ -667,8 +682,31 @@ def parse_yahoo_json(text, asset, session):
             raise OracleError(
                 f"Yahoo timestamp {stamp} is out of range; "
                 "refusing to skip the print")
+        prints.append((day, close))
         if day == session:
             matches.append(close)
+    if now_unix is not None:
+        today = datetime.fromtimestamp(now_unix, tz=CLOSE_TZ).date()
+        for day, close in prints:
+            if day > today:
+                raise OracleError(
+                    f"Yahoo printed session {day}, after today "
+                    f"{today} (America/New_York); refusing a "
+                    "future-dated series")
+            if day > session and close is not None and \
+                    close_unix(day) <= now_unix \
+                    + _ledger.MAX_CLOCK_SKEW_SECS:
+                # A completed session newer than the attested
+                # one exists in the corroborating series: the
+                # primary feed is stale, and its old close must
+                # not be signed as the latest inside the 96-hour
+                # freshness window. A null newer bar printed no
+                # close and proves no session.
+                raise OracleError(
+                    f"Yahoo has completed session {day}, newer "
+                    f"than the Nasdaq latest {session}; refusing "
+                    "to attest a stale primary feed's close as "
+                    "the latest")
     if len(matches) > 1:
         # One session, one print: returning the first of two
         # closes for the attested session lets row order pick
@@ -703,6 +741,18 @@ def _spread_confidence_bps(first_cents, second_cents, label,
     round is refused outright: with two sources there is no
     median to discard the outlier against.
     """
+    for cents in (first_cents, second_cents):
+        if isinstance(cents, bool) or not isinstance(cents, int) \
+                or cents <= 0:
+            # Until 2026-12-18 (0, 0) escaped as an uncaught
+            # ZeroDivisionError and float cents returned float
+            # price/confidence; the parsers upstream refuse
+            # non-positive prints, and this gate must refuse --
+            # never crash or widen the type -- if one reaches it.
+            raise OracleError(
+                f"{label}: {cents!r} is not a positive integer "
+                "number of cents; refusing to measure a spread "
+                "against it")
     total = first_cents + second_cents
     spread = abs(first_cents - second_cents)
     # spread_bps = spread / mean * 10_000 = spread * 20_000 / total
@@ -1090,7 +1140,7 @@ def fetch_signed_attestation(asset, secret, now_unix, opener=None):
     session, nasdaq_cents = parse_nasdaq_json(text, asset, now_unix)
     yahoo_cents = parse_yahoo_json(
         _fetch(YAHOO_URL.format(symbol=symbol), opener),
-        asset, session)
+        asset, session, now_unix=now_unix)
     cents, confidence_bps = corroborate_equity_close(
         nasdaq_cents, yahoo_cents)
     signed = sign_attestation(

@@ -898,6 +898,59 @@ def _require_block_pin(evidence, label):
             "book it as chain-checked evidence")
 
 
+def _require_confirmations(evidence, label):
+    """Chain evidence must carry a real confirmation count.
+
+    Refund/seizure settlement always demanded >= 1 and the
+    lock path caps at MAX_CONFIRMATIONS, but until 2026-12-18
+    ``release_verified`` never read the field at all: evidence
+    with confirmations 0, -5, missing, 2.0, True or 10**18
+    booked RELEASED with ``release_chain_verified`` True and
+    passed the release-record audit clean (all reproduced) --
+    an unconfirmed (or unconfirmable) spend closing the vault
+    as chain-checked WP5 evidence. Refund/seizure also accepted
+    10**18, a height no chain reaches. One gate, every
+    settlement: an integer in 1..MAX_CONFIRMATIONS.
+    """
+    confirmations = evidence.get("confirmations") \
+        if isinstance(evidence, dict) else None
+    if isinstance(confirmations, bool) \
+            or not isinstance(confirmations, int) \
+            or not 1 <= confirmations <= MAX_CONFIRMATIONS:
+        raise LedgerError(
+            f"{label} carries confirmations "
+            f"{confirmations!r}, not an integer in "
+            f"1..{MAX_CONFIRMATIONS}; an unconfirmed spend "
+            "settles nothing and no chain is taller than "
+            "the cap, refusing to book it as chain-checked")
+    return confirmations
+
+
+def _canonical_hex_bytes(value, label):
+    """Bytes of a one-token hex string, or LedgerError.
+
+    ``bytes.fromhex`` silently ignores ASCII whitespace, and
+    until 2026-12-18 that respelling was stored verbatim:
+    a user key proposed as ``"02 5cbd..."`` passed every
+    audit, yet the owner comparison in the hybrid
+    authorisation could never match it, so the vault could
+    never mint or burn; a spaced oracle pin likewise refused
+    the canonical key forever; a spaced nonce rode into the
+    record (all reproduced). The CLI already demands one
+    token; the library now refuses whitespace-bearing or
+    non-string hex instead of booking a bricked record.
+    """
+    if not isinstance(value, str) \
+            or any(c.isspace() for c in value):
+        raise LedgerError(
+            f"{label} must be one token of hex, no "
+            f"whitespace, got {value!r}")
+    try:
+        return bytes.fromhex(value)
+    except ValueError as exc:
+        raise LedgerError(f"{label} is not hex: {exc}")
+
+
 def _require_int(value, label, minimum=None, maximum=None):
     """Integer-domain guard for cents / sats / bps / unix times.
 
@@ -1325,6 +1378,34 @@ def _at_or_below_liquidation_line(locked_sats, btc_price_usd_cents,
             <= LIQUIDATION_CR_BPS * debt_cents_num * SATS_PER_BTC)
 
 
+def _liquidation_cr_bps(locked_sats, btc_price_usd_cents,
+                        minted_value_usd_cents, asset_price_usd_cents,
+                        mint_price_usd_cents, collateral_cents,
+                        debt_cents):
+    """Recorded liquidation CR, defined even at zero rounded debt.
+
+    Ordinarily the rounded-cent ``cr_bps``. But when the asset
+    has crashed so far that the debt rounds to 0 cents, the
+    position can still sit below the exact liquidation line
+    (reproduced 2026-12-18: US$ 10 minted at 72,436 cents,
+    asset and BTC both attested at 1 cent -- exact debt
+    0.0138 cents, collateral 0.00038 cents, ~274 bps), and
+    until then ``cr_bps(collateral, 0)`` raised before the
+    line test, so the vault could never be liquidated at all.
+    The zero-debt figure is the exact rational ratio, rounded
+    half up; the audit re-derives through this same helper.
+    """
+    if debt_cents > 0:
+        return cr_bps(collateral_cents, debt_cents)
+    if minted_value_usd_cents <= 0 or asset_price_usd_cents <= 0:
+        raise LedgerError("liquidation debt terms must be positive")
+    return _round_half_up(
+        locked_sats * btc_price_usd_cents * mint_price_usd_cents
+        * BPS_DENOM,
+        SATS_PER_BTC * minted_value_usd_cents
+        * asset_price_usd_cents)
+
+
 def derive_vault_id(user_pubkey_hex, asset, minted_value_usd_cents,
                     collateral_ratio_bps, btc_price_usd_cents,
                     lock_sats_amount, created_at_unix, nonce_hex):
@@ -1338,11 +1419,8 @@ def derive_vault_id(user_pubkey_hex, asset, minted_value_usd_cents,
     keeps identical same-second proposals distinct instead of
     colliding in the ledger dict.
     """
-    try:
-        pubkey = bytes.fromhex(user_pubkey_hex)
-        nonce = bytes.fromhex(nonce_hex)
-    except (TypeError, ValueError) as exc:
-        raise LedgerError(f"vault owner key / nonce is not hex: {exc}")
+    pubkey = _canonical_hex_bytes(user_pubkey_hex, "vault owner key")
+    nonce = _canonical_hex_bytes(nonce_hex, "vault nonce")
     if len(pubkey) != 33 or pubkey[0] not in (0x02, 0x03):
         raise LedgerError(
             "user pubkey must be 33 compressed bytes (02/03 prefix), "
@@ -1464,10 +1542,7 @@ _BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 
 def _parse_compressed_pubkey(pubkey_hex, label):
-    try:
-        raw = bytes.fromhex(pubkey_hex)
-    except (TypeError, ValueError) as exc:
-        raise LedgerError(f"{label} pubkey is not hex: {exc}")
+    raw = _canonical_hex_bytes(pubkey_hex, f"{label} pubkey")
     if len(raw) != 33 or raw[0] not in (0x02, 0x03):
         raise LedgerError(
             f"{label} pubkey must be 33 compressed bytes "
@@ -1783,7 +1858,7 @@ def verify_attestation(signed, pinned_oracle_pubkey_hex, now_unix,
     Python verifier accepts exactly the payloads the Rust signer
     can produce.
     """
-    _require_int(now_unix, "verification time", 0)
+    _require_int(now_unix, "verification time", 0, MAX_NOW_UNIX)
     if not isinstance(signed, dict):
         raise LedgerError("signed attestation must be an object")
     att = signed.get("attestation") or {}
@@ -1859,11 +1934,12 @@ def verify_attestation(signed, pinned_oracle_pubkey_hex, now_unix,
             raise LedgerError(f"dispersion {conf} bps exceeds policy cap")
     digest = hashlib.sha256(
         attestation_canonical_json(att).encode()).digest()
-    try:
-        pubkey = bytes.fromhex(signed["oracle_pubkey"])
-        signature = bytes.fromhex(signed["signature"])
-    except (KeyError, ValueError) as exc:
-        raise LedgerError(f"attestation signature is not hex: {exc}")
+    if "signature" not in signed:
+        raise LedgerError("attestation carries no signature")
+    pubkey = _canonical_hex_bytes(
+        signed["oracle_pubkey"], "attestation oracle pubkey")
+    signature = _canonical_hex_bytes(
+        signed["signature"], "attestation signature")
     if not bip340_verify(pubkey, signature, digest):
         raise LedgerError("oracle signature does not verify")
     return att
@@ -2174,7 +2250,8 @@ class Ledger:
 
     @staticmethod
     def _is_oracle_pubkey(value):
-        if not isinstance(value, str) or value != value.lower():
+        if not isinstance(value, str) or value != value.lower() \
+                or any(c.isspace() for c in value):
             return False
         try:
             raw = bytes.fromhex(value)
@@ -2247,7 +2324,7 @@ class Ledger:
         refused -- rotation is a deliberate, visible act (new
         ledger / Phase 2 threshold set), never a silent swap.
         """
-        _require_int(now_unix, "oracle pin time", 0)
+        _require_int(now_unix, "oracle pin time", 0, MAX_NOW_UNIX)
         pin_mismatches = self._oracle_pin_mismatches()
         if pin_mismatches:
             raise LedgerError(
@@ -2260,10 +2337,7 @@ class Ledger:
         if not isinstance(pubkey_hex, str):
             raise LedgerError("oracle pubkey must be hex")
         pubkey_hex = pubkey_hex.strip().lower()
-        try:
-            raw = bytes.fromhex(pubkey_hex)
-        except ValueError:
-            raise LedgerError("oracle pubkey is not hex")
+        raw = _canonical_hex_bytes(pubkey_hex, "oracle pubkey")
         if len(raw) != 32 or _lift_x(int.from_bytes(raw, "big")) is None:
             raise LedgerError(
                 "oracle pubkey must be a 32-byte x-only BIP 340 "
@@ -2976,8 +3050,14 @@ class Ledger:
                 entries = liq_entries.get(vid, [])
                 entry = entries[0] if len(entries) == 1 else {}
                 liq_time = entry.get("at_unix")
+                ratio = _liquidation_cr_bps(
+                    vault["locked_sats"],
+                    btc_att["price_usd_cents"],
+                    vault["minted_value_usd_cents"],
+                    asset_att["price_usd_cents"], mint_price,
+                    collateral, debt)
                 detail = (
-                    f"CR {cr_bps(collateral, debt)} bps, debt "
+                    f"CR {ratio} bps, debt "
                     f"{debt} cents, collateral {collateral} "
                     f"cents, fund draw {draw} cents, haircut "
                     f"{haircut} cents")
@@ -3040,7 +3120,7 @@ class Ledger:
                                            "unsettled")) \
                         or liq["debt_cents"] != debt \
                         or liq["collateral_cents"] != collateral \
-                        or liq["cr_bps"] != cr_bps(collateral, debt) \
+                        or liq["cr_bps"] != ratio \
                         or not _at_or_below_liquidation_line(
                             vault["locked_sats"],
                             btc_att["price_usd_cents"],
@@ -3448,6 +3528,12 @@ class Ledger:
                           and evidence.get("paid_sats") == released
                           and fee_text.isdigit()
                           and released + int(fee_text) == nominal
+                          and ("confirmations" not in evidence
+                               or (sane_int(
+                                       evidence["confirmations"])
+                                   and 1 <= evidence[
+                                       "confirmations"]
+                                   <= MAX_CONFIRMATIONS))
                           and all(
                               evidence.get(key) == want
                               for key, want in (
@@ -4964,7 +5050,7 @@ class Ledger:
         The caller must save the books before POSTing -- this
         record only protects anyone once it is on disk.
         """
-        _require_int(now_unix, "broadcast attempt time", 0)
+        _require_int(now_unix, "broadcast attempt time", 0, MAX_NOW_UNIX)
         if kind not in BROADCAST_KINDS:
             raise LedgerError(
                 f"broadcast kind {kind!r} is not one of "
@@ -5598,6 +5684,8 @@ class Ledger:
 
     # -- helpers
     def _vault(self, vault_id):
+        if not isinstance(vault_id, str):
+            raise LedgerError(f"unknown vault {vault_id!r}")
         try:
             return self.state["vaults"][vault_id]
         except KeyError:
@@ -5651,7 +5739,12 @@ class Ledger:
         # Backstop: every caller guards its own now_unix, but the
         # log this writes is the WP5 evidence record, so no path
         # may ever stamp it with a fractional/string/negative time.
-        _require_int(now_unix, "transition time", 0)
+        # The MAX_NOW_UNIX ceiling lives here and at every booking
+        # entry point, not only in the CLI: until 2026-12-18 a
+        # direct-API fund/propose/pin at now=10**18 still booked
+        # the unrepresentable stamp the CLI gate exists to refuse
+        # (reproduced), poisoning the monotonic floor for good.
+        _require_int(now_unix, "transition time", 0, MAX_NOW_UNIX)
         self._require_monotonic_vault_time(
             vault, now_unix, f"transition to {new_state}")
         if vault["state"] != expected:
@@ -5991,7 +6084,7 @@ class Ledger:
                      "minted value (cents)", 1, MAX_U64_CENTS)
         _require_int(btc_price_usd_cents, "BTC price (cents)", 1,
                      MAX_U64_CENTS)
-        _require_int(now_unix, "creation time", 0)
+        _require_int(now_unix, "creation time", 0, MAX_NOW_UNIX)
         # The Class A target is a floor, not a suggestion: both
         # Phase 1 assets are Class A (WHITEPAPER.md section 3.4,
         # 180% target / 150% line, a 30-point buffer). Until
@@ -6136,7 +6229,7 @@ class Ledger:
         _require_int(locked_sats, "locked sats", 0)
         _require_int(confirmations, "confirmations", None,
                      MAX_CONFIRMATIONS)
-        _require_int(now_unix, "lock time", 0)
+        _require_int(now_unix, "lock time", 0, MAX_NOW_UNIX)
         if not isinstance(txid, str) or len(txid) != 64 or any(c not in "0123456789abcdef"
                                   for c in txid.lower()):
             raise LedgerError("lock txid must be 64 hex characters")
@@ -6337,7 +6430,7 @@ class Ledger:
         the one that governs, so silently replacing the record
         would hide it.
         """
-        _require_int(now_unix, "refund record time", 0)
+        _require_int(now_unix, "refund record time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, VAULT_SPEND_RAW_FIELDS, "refund evidence")
         vault = self._vault(vault_id)
@@ -6491,7 +6584,7 @@ class Ledger:
         a caller cannot pair evidence for a smaller lock with this
         vault. The full evidence is recorded on the vault.
         """
-        _require_int(now_unix, "lock time", 0)
+        _require_int(now_unix, "lock time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, LOCK_EVIDENCE_FIELDS, "lock evidence")
         _require_block_pin(evidence, "lock evidence")
@@ -6615,7 +6708,7 @@ class Ledger:
         replacement or an operator error, either way a human
         decision. Re-recording the same txid is idempotent.
         """
-        _require_int(now_unix, "lock broadcast time", 0)
+        _require_int(now_unix, "lock broadcast time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, LOCK_BROADCAST_FIELDS, "lock broadcast evidence")
         vault = self._vault(vault_id)
@@ -6661,12 +6754,12 @@ class Ledger:
                 f"{action} needs the hybrid authorisation (owner "
                 "Schnorr signature + ML-DSA-65 signature); refusing "
                 "to record an unauthorised transition")
-        try:
-            pubkey = bytes.fromhex(user_pubkey_hex)
-            signature = bytes.fromhex(schnorr_signature_hex)
-            mldsa = bytes.fromhex(mldsa_signature_hex)
-        except ValueError as exc:
-            raise LedgerError(f"{action} authorisation is not hex: {exc}")
+        pubkey = _canonical_hex_bytes(
+            user_pubkey_hex, f"{action} signer pubkey")
+        signature = _canonical_hex_bytes(
+            schnorr_signature_hex, f"{action} Schnorr signature")
+        mldsa = _canonical_hex_bytes(
+            mldsa_signature_hex, f"{action} ML-DSA-65 signature")
         if len(mldsa) != ML_DSA_65_SIGNATURE_BYTES:
             raise LedgerError(
                 f"ML-DSA-65 signature must be "
@@ -6791,7 +6884,7 @@ class Ledger:
         chain-checked at all: caller-supplied lock numbers are
         not backing an operator mint may issue against.
         """
-        _require_int(now_unix, "mint time", 0)
+        _require_int(now_unix, "mint time", 0, MAX_NOW_UNIX)
         vault = self._vault(vault_id)
         if vault["state"] != "LOCKED":
             raise LedgerError(f"vault is {vault['state']}, need LOCKED to mint")
@@ -6942,7 +7035,7 @@ class Ledger:
         clean-looking burn, so a spent lock refuses, state
         unchanged, as an incident.
         """
-        _require_int(now_unix, "burn time", 0)
+        _require_int(now_unix, "burn time", 0, MAX_NOW_UNIX)
         vault = self._vault(vault_id)
         if vault["state"] != "MINTED":
             raise LedgerError(f"vault is {vault['state']}, need MINTED to burn")
@@ -6991,18 +7084,19 @@ class Ledger:
         path is ``release_verified`` (release-chain), which books
         the amount actually paid from chain-checked evidence.
         """
-        _require_int(now_unix, "release time", 0)
+        _require_int(now_unix, "release time", 0, MAX_NOW_UNIX)
         vault = self._vault(vault_id)
         self._require_authorisation_record(vault, "release")
         self._require_broadcast_record(vault, "release")
         broadcast = vault.get("release_broadcast")
-        if broadcast and broadcast.get("txid") != txid.lower():
+        if broadcast and (not isinstance(txid, str)
+                          or broadcast.get("txid") != txid.lower()):
             raise LedgerError(
                 f"release txid {txid} is not the broadcast "
                 f"release {broadcast.get('txid')}; refusing to "
                 "book a different spend of the lock UTXO")
-        if len(txid) != 64 or any(c not in "0123456789abcdef"
-                                  for c in txid.lower()):
+        if not isinstance(txid, str) or len(txid) != 64 or any(
+                c not in "0123456789abcdef" for c in txid.lower()):
             raise LedgerError("release txid must be 64 hex characters")
         self._require_attempt_matches(
             vault, "release", txid, "book")
@@ -7112,7 +7206,7 @@ class Ledger:
         human decision, not a silent overwrite. Re-recording the
         same txid is idempotent (safe retry after a crash).
         """
-        _require_int(now_unix, "release broadcast time", 0)
+        _require_int(now_unix, "release broadcast time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, VAULT_SPEND_RAW_FIELDS, "release broadcast evidence")
         vault = self._vault(vault_id)
@@ -7147,10 +7241,12 @@ class Ledger:
         decomposition must sum exactly. Books the amount actually
         paid to the user, not the nominal release.
         """
-        _require_int(now_unix, "release time", 0)
+        _require_int(now_unix, "release time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, RELEASE_EVIDENCE_FIELDS, "release evidence")
         _require_block_pin(evidence, "release evidence")
+        confirmations = _require_confirmations(
+            evidence, "release evidence")
         vault = self._vault(vault_id)
         self._require_authorisation_record(vault, "release")
         self._require_broadcast_record(vault, "release")
@@ -7217,7 +7313,7 @@ class Ledger:
             f"release {txid} paid {paid} sats to {user_address} "
             f"(nominal {nominal}, on-chain fee "
             f"{evidence['onchain_fee_sats']}, "
-            f"{evidence.get('confirmations')} conf, chain-checked)")
+            f"{confirmations} conf, chain-checked)")
         vault["release_txid"] = txid
         vault["released_sats"] = paid
         vault["release_chain_verified"] = True
@@ -7321,7 +7417,7 @@ class Ledger:
         ``refund_verified`` confirms this same txid on chain.
         Re-recording the same txid is idempotent (safe retry).
         """
-        _require_int(now_unix, "refund broadcast time", 0)
+        _require_int(now_unix, "refund broadcast time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, VAULT_SPEND_RAW_FIELDS, "refund broadcast evidence")
         vault = self._vault(vault_id)
@@ -7375,7 +7471,7 @@ class Ledger:
         vault, so returning the full lock closes it cleanly and
         supply does not move. Books the amount actually paid.
         """
-        _require_int(now_unix, "refund settlement time", 0)
+        _require_int(now_unix, "refund settlement time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, REFUND_SETTLEMENT_EVIDENCE_FIELDS,
             "refund settlement evidence")
@@ -7384,12 +7480,8 @@ class Ledger:
         self._require_refund_settleable(vault, "refund-chain")
         self._require_recorded_refund_settlement(
             vault, evidence, "refund-chain")
-        confirmations = evidence.get("confirmations")
-        if not isinstance(confirmations, int) or \
-                isinstance(confirmations, bool) or confirmations < 1:
-            raise LedgerError(
-                "refund-chain evidence carries no confirmation "
-                "count; an unconfirmed refund settles nothing")
+        confirmations = _require_confirmations(
+            evidence, "refund-chain evidence")
         broadcast = vault.get("refund_broadcast")
         if broadcast and broadcast.get("txid") != evidence["txid"]:
             raise LedgerError(
@@ -7476,12 +7568,23 @@ class Ledger:
                     "sats would still sit in the vault, so that "
                     "is not a disposition")
         seized = sum(o["sats"] for o in outputs)
-        if evidence.get("seized_sats") != seized or \
-                seized + evidence.get("miner_fee_sats", -1) != \
-                vault["locked_sats"]:
+        miner_fee = evidence.get("miner_fee_sats")
+        # The fee is judged, not just summed: until 2026-12-18
+        # a negative miner fee decomposed perfectly, booking
+        # 40,000 sats seized from a 37,895-sat lock (fee
+        # -2,105, reproduced; the record audit flagged it only
+        # after the unsettled sats were already zeroed), and a
+        # float/bool fee summed equal too. No output set can
+        # exceed the lock it spends.
+        if isinstance(miner_fee, bool) \
+                or not isinstance(miner_fee, int) \
+                or miner_fee < 0 \
+                or evidence.get("seized_sats") != seized \
+                or seized + miner_fee != vault["locked_sats"]:
             raise LedgerError(
                 "seizure evidence decomposition does not sum: "
-                "outputs + miner fee must equal the full lock")
+                "outputs + a non-negative integer miner fee "
+                "must equal the full lock")
         if evidence.get("signature_verified") is not True:
             raise LedgerError(
                 "broadcast evidence has no locally verified "
@@ -7541,7 +7644,7 @@ class Ledger:
         this way; the non-cooperative path is the DLC CET
         machinery (research/sota-dlc.md), not this ledger.
         """
-        _require_int(now_unix, "seizure broadcast time", 0)
+        _require_int(now_unix, "seizure broadcast time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, SEIZURE_BROADCAST_FIELDS, "seizure broadcast evidence")
         vault = self._vault(vault_id)
@@ -7587,7 +7690,7 @@ class Ledger:
         different disposition. Re-booking the same txid is
         idempotent (safe retry after a crash).
         """
-        _require_int(now_unix, "seizure settlement time", 0)
+        _require_int(now_unix, "seizure settlement time", 0, MAX_NOW_UNIX)
         _require_exact_shape(
             evidence, SEIZURE_EVIDENCE_FIELDS, "seizure evidence")
         _require_block_pin(evidence, "seizure evidence")
@@ -7644,18 +7747,25 @@ class Ledger:
                     "sats would still sit in the vault, so that "
                     "is not a disposition")
         seized = sum(o["sats"] for o in outputs)
-        if evidence.get("seized_sats") != seized or \
-                seized + evidence.get("miner_fee_sats", -1) != \
-                vault["locked_sats"]:
+        miner_fee = evidence.get("miner_fee_sats")
+        # The fee is judged, not just summed: until 2026-12-18
+        # a negative miner fee decomposed perfectly, booking
+        # 40,000 sats seized from a 37,895-sat lock (fee
+        # -2,105, reproduced; the record audit flagged it only
+        # after the unsettled sats were already zeroed), and a
+        # float/bool fee summed equal too. No output set can
+        # exceed the lock it spends.
+        if isinstance(miner_fee, bool) \
+                or not isinstance(miner_fee, int) \
+                or miner_fee < 0 \
+                or evidence.get("seized_sats") != seized \
+                or seized + miner_fee != vault["locked_sats"]:
             raise LedgerError(
                 "seizure evidence decomposition does not sum: "
-                "outputs + miner fee must equal the full lock")
-        confirmations = evidence.get("confirmations")
-        if not isinstance(confirmations, int) or \
-                isinstance(confirmations, bool) or confirmations < 1:
-            raise LedgerError(
-                "seizure evidence carries no confirmation count; "
-                "an unconfirmed spend settles nothing")
+                "outputs + a non-negative integer miner fee "
+                "must equal the full lock")
+        confirmations = _require_confirmations(
+            evidence, "seizure evidence")
         txid = evidence.get("txid")
         if not isinstance(txid, str) or len(txid) != 64 or \
                 any(c not in "0123456789abcdef" for c in txid.lower()):
@@ -7737,7 +7847,7 @@ class Ledger:
         price liquidation would hide exactly the failure the
         insurance accounting exists to surface.
         """
-        _require_int(now_unix, "liquidation time", 0)
+        _require_int(now_unix, "liquidation time", 0, MAX_NOW_UNIX)
         vault = self._vault(vault_id)
         if vault["state"] != "MINTED":
             raise LedgerError(
@@ -7773,7 +7883,11 @@ class Ledger:
             mint_price)
         collateral = collateral_value_cents(vault["locked_sats"],
                                             btc_att["price_usd_cents"])
-        ratio = cr_bps(collateral, debt)
+        ratio = _liquidation_cr_bps(
+            vault["locked_sats"], btc_att["price_usd_cents"],
+            vault["minted_value_usd_cents"],
+            asset_att["price_usd_cents"], mint_price,
+            collateral, debt)
         if not _at_or_below_liquidation_line(
                 vault["locked_sats"], btc_att["price_usd_cents"],
                 vault["minted_value_usd_cents"]
@@ -7817,7 +7931,7 @@ class Ledger:
     def fund_insurance(self, cents, now_unix):
         _require_int(cents, "insurance funding (cents)", 1,
                      MAX_INSURANCE_FUND_CENTS)
-        _require_int(now_unix, "funding time", 0)
+        _require_int(now_unix, "funding time", 0, MAX_NOW_UNIX)
         # Seeding books onto the same fund liquidation draws
         # from: on corrupt books it used to deepen a negative
         # fund, book fractional cents, or crash on a string.

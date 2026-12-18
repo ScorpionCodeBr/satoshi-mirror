@@ -251,10 +251,16 @@ def operator_month_status(missed_rounds, total_rounds):
     _check_int("total_rounds", total_rounds, minimum=1)
     if missed_rounds > total_rounds:
         raise ValueError("invalid round counts")
-    missed_bps = missed_rounds * BPS // total_rounds
-    if missed_bps > 2_500:
+    # Exact cross-multiplication, never floored bps: until
+    # 2026-12-18 the floor read 4,321 missed of 43,200 minutely
+    # rounds (10.0023%) as 1,000 bps and paid the month, and
+    # 10,801 of 43,200 (25.0023%) as 2,500, forfeiting pay
+    # instead of removing by reshare -- "more than 10% / 25%"
+    # (DECISIONS.md section 1) is a ratio, not a rounded print
+    # of one. Exactly 10% / 25% still does not cross.
+    if missed_rounds * BPS > 2_500 * total_rounds:
         return "remove_by_reshare"
-    if missed_bps > 1_000:
+    if missed_rounds * BPS > 1_000 * total_rounds:
         return "forfeit_month_pay"
     return "paid"
 
@@ -405,8 +411,15 @@ def breaker_halt_trip(record, trigger, minute):
     re-trip while halted resets the clean-round count (the
     tripping attempt is itself a dirty round) but keeps the
     original trigger and start minute, so repeated trips
-    cannot postpone the vote-lift clock. Returns
-    ``(new_record, result)``.
+    cannot postpone the vote-lift clock. The one exception: a
+    halt latched without a clock adopts the first clocked
+    re-trip's minute -- the halt provably already existed
+    then, so that minute is a lower bound on its age, never
+    an early lift. Until 2026-12-18 such a halt kept
+    ``since_minute`` None forever, so the 7-of-11 escape hatch
+    stayed dead (vote at minute 100,000 refused, "halt start
+    minute unknown") precisely when the oracle never produced
+    two clean rounds. Returns ``(new_record, result)``.
     """
     if trigger not in BREAKER_HALT_TRIGGERS:
         raise ValueError(f"unknown breaker trigger: {trigger!r}")
@@ -418,9 +431,11 @@ def breaker_halt_trip(record, trigger, minute):
                      "trigger": trigger, "since_minute": minute,
                      "clean_rounds": 0}
     new = dict(record, clean_rounds=0)
+    if new["since_minute"] is None and minute is not None:
+        new["since_minute"] = minute
     return new, {"halted": True, "already_halted": True,
                  "trigger": trigger,
-                 "since_minute": record["since_minute"],
+                 "since_minute": new["since_minute"],
                  "clean_rounds": 0}
 
 
@@ -768,20 +783,34 @@ def asset_halt_transition(record, trigger, attesting_operators,
             result["reason"] = "extension cap reached; escalate " \
                 "to 9-of-11 closure or let the halt lapse"
             return record, result
-        if evidence_hash == record["evidence_hash"]:
+        # Renewed means new to the episode, not merely unlike
+        # the last hash: until 2026-12-18 only the latest hash
+        # was kept, so declaring on A, extending on B and
+        # extending on A again reached the full 216 hours on
+        # two pieces of evidence (and a lift, which overwrote
+        # the stored hash, let the original A re-halt at once)
+        # -- the symmetric hole the qBTC pause closed by keeping
+        # every hash. A pre-history record degrades to its one
+        # stored hash.
+        history = tuple(record.get(
+            "evidence_hashes", (record["evidence_hash"],)))
+        if evidence_hash in history:
             result["reason"] = "extension needs renewed evidence"
             return record, result
         until = max(record["until_hour"], hour) + ASSET_HALT_HOURS
         new = {"until_hour": until,
                "extensions": record["extensions"] + 1,
-               "evidence_hash": evidence_hash, "trigger": trigger}
+               "evidence_hash": evidence_hash,
+               "evidence_hashes": history + (evidence_hash,),
+               "trigger": trigger}
         result.update(declared=True, extension=True,
                       until_hour=until,
                       extensions=new["extensions"],
                       halts=ASSET_HALT_HALTS)
         return new, result
     new = {"until_hour": hour + ASSET_HALT_HOURS, "extensions": 0,
-           "evidence_hash": evidence_hash, "trigger": trigger}
+           "evidence_hash": evidence_hash,
+           "evidence_hashes": (evidence_hash,), "trigger": trigger}
     result.update(declared=True, until_hour=new["until_hour"],
                   extensions=0, halts=ASSET_HALT_HALTS)
     return new, result
@@ -809,7 +838,12 @@ def asset_halt_lift(record, attesting_operators, evidence_hash, hour):
     if attesting_operators < ASSET_HALT_THRESHOLD:
         result["reason"] = "below 7-of-11"
         return record, result
-    new = dict(record, until_hour=hour, evidence_hash=evidence_hash)
+    history = tuple(record.get(
+        "evidence_hashes", (record["evidence_hash"],)))
+    if evidence_hash not in history:
+        history = history + (evidence_hash,)
+    new = dict(record, until_hour=hour, evidence_hash=evidence_hash,
+               evidence_hashes=history)
     result.update(lifted=True, until_hour=hour)
     return new, result
 

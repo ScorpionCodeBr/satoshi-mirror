@@ -88,12 +88,35 @@ def _vault_id_bytes(vault_id_hex):
     return vault_id
 
 
+def _short_repr(value):
+    """Bounded repr for a refusal; never a crash of its own.
+
+    ``f"{value!r:.80}"`` builds the full repr first, so a
+    5,001-digit integer raised Python's integer-string-limit
+    ``ValueError`` out of the digest functions (and a huge-int
+    asset or binary path did the same) instead of the
+    ``MldsaError`` callers fail closed on -- reproduced
+    2026-12-18.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and value.bit_length() > 128:
+        return f"<{value.bit_length()}-bit int>"
+    try:
+        return repr(value)[:80]
+    except Exception:
+        return f"<{type(value).__name__}>"
+
+
 def _uint(value, bits, name):
     if not isinstance(value, int) or isinstance(value, bool) \
             or not 0 <= value < 2**bits:
         raise MldsaError(
-            f"{name} out of u{bits} range: {value!r:.80}")
-    return value.to_bytes(bits // 8, "big")
+            f"{name} out of u{bits} range: {_short_repr(value)}")
+    # int(), not the caller's object: an int subclass can
+    # override to_bytes and encode a different value than the
+    # one just range-checked (reproduced 2026-12-18: 999
+    # digested as 0).
+    return int(value).to_bytes(bits // 8, "big")
 
 
 def burn_digest(vault_id_hex, release_sats):
@@ -125,7 +148,7 @@ def mint_digest(vault_id_hex, asset, minted_value_usd_cents,
     if not 0 < len(asset_bytes) < 256:
         raise MldsaError(
             f"asset must be 1..255 UTF-8 bytes, got "
-            f"{len(asset_bytes)}: {asset!r:.80}")
+            f"{len(asset_bytes)}: {_short_repr(asset)}")
     return hashlib.sha256(
         MINT_DOMAIN + _vault_id_bytes(vault_id_hex)
         + bytes([len(asset_bytes)]) + asset_bytes
@@ -147,15 +170,24 @@ def find_binary(explicit=None):
     different (e.g. stale debug) binary than the one pinned. Only
     an unset variable and no explicit path reach the build outputs.
     """
+    # A validated pin is returned absolute: a bare name such
+    # as "mirror-mldsa" is checked against the working
+    # directory by isfile/access, but Popen execs a slash-free
+    # name through PATH -- so the file judged and the file run
+    # were different binaries (reproduced 2026-12-18: the
+    # pinned working-directory binary exited 1, a PATH binary
+    # of the same name exited 0, and verify returned True for
+    # both an explicit and an env pin).
     if explicit is not None:
         if isinstance(explicit, str) and os.path.isfile(explicit) \
                 and os.access(explicit, os.X_OK):
-            return explicit
-        raise MldsaError(f"mirror-mldsa binary not executable: {explicit}")
+            return os.path.abspath(explicit)
+        raise MldsaError("mirror-mldsa binary not executable: "
+                         f"{_short_repr(explicit)}")
     if "SATOSHI_MIRROR_MLDSA_BIN" in os.environ:
         env = os.environ["SATOSHI_MIRROR_MLDSA_BIN"]
         if os.path.isfile(env) and os.access(env, os.X_OK):
-            return env
+            return os.path.abspath(env)
         raise MldsaError(
             "SATOSHI_MIRROR_MLDSA_BIN is set but not an executable "
             f"file: {env!r} -- refusing to fall back to a build "
@@ -197,7 +229,11 @@ def _hex_field(value, size, name):
 
 def _message_bytes(message):
     if isinstance(message, (bytes, bytearray, memoryview)):
-        return bytes(message)
+        try:
+            return bytes(message)
+        except ValueError as exc:
+            # A released memoryview: a refusal, not a crash.
+            raise MldsaError(f"message is not readable bytes: {exc}")
     raise MldsaError(
         f"message must be bytes, got {type(message).__name__}")
 
@@ -237,6 +273,7 @@ def _run(mode, lines, binary=None):
         os.set_blocking(proc.stdin.fileno(), False)
         selector.register(proc.stdin, selectors.EVENT_WRITE)
         sent = 0
+        stdin_closed_early = False
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -250,8 +287,29 @@ def _run(mode, lines, binary=None):
                     try:
                         sent += os.write(
                             stream.fileno(), payload[sent:sent + 8192])
-                    except (BlockingIOError, BrokenPipeError):
-                        sent = len(payload)
+                    except BlockingIOError:
+                        # Pipe momentarily full, not delivery:
+                        # this used to mark the whole payload
+                        # sent, truncating the input the verdict
+                        # was then read from.
+                        continue
+                    except BrokenPipeError:
+                        # The binary closed stdin before taking
+                        # the whole input. Keep draining its
+                        # output (the real binary does this when
+                        # refusing oversize stdin, and its stderr
+                        # says so), but no exit code from a
+                        # process that never received the key,
+                        # signature and message is a verdict:
+                        # a silent exit-0 binary that closed
+                        # stdin unread used to verify True, and
+                        # sign returned its printed hex for a
+                        # message it never saw (reproduced
+                        # 2026-12-18, 40,000-byte message).
+                        stdin_closed_early = True
+                        selector.unregister(stream)
+                        stream.close()
+                        continue
                     if sent >= len(payload):
                         selector.unregister(stream)
                         stream.close()
@@ -299,6 +357,12 @@ def _run(mode, lines, binary=None):
     except UnicodeDecodeError as exc:
         raise MldsaError(
             f"mirror-mldsa {mode} output is not UTF-8: {exc}")
+    if stdin_closed_early:
+        raise MldsaError(
+            f"mirror-mldsa {mode} closed stdin after {sent} of "
+            f"{len(payload)} bytes (exit {returncode}); refusing "
+            f"a verdict on input it never received: "
+            f"{_stderr_snippet(stderr)}")
     return _Proc(returncode, stdout, stderr)
 
 

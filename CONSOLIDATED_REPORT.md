@@ -390,6 +390,126 @@ reopened on these flaws and closed again on the reverified fixes;
 not a product, adoption zero, no live rollup or operators, real
 peg/stability unproven, L1 backing not quantum-protected.
 
+**Maintenance amendment 6, 2026-12-18 (adversarial ledger +
+oracle-fetch/decisions + Signet/watcher/ML-DSA probe, three
+disjoint fronts, one sequential integrator).** Every flaw was
+reproduced with numbers before any fix: 28 flaws (5 ledger,
+6 oracle/decisions, 17 Signet/watcher/ML-DSA), 32 regression
+tests (suite 1,272 Python tests discovered, up from 1,240).
+No assertion was weakened and no published constant moved.
+
+Ledger (`ledger.py`): (1) `release_verified` never read
+`confirmations` -- 0, -5, missing, 2.0, True or 10**18 booked
+RELEASED as chain-checked and passed the release-record audit;
+refund/seizure also accepted 10**18. One gate now demands an
+integer in 1..MAX_CONFIRMATIONS for every settlement, and the
+audit re-judges a recorded count. (2) A negative miner fee
+decomposed perfectly: 40,000 sats seized from a 37,895-sat lock
+(fee -2,105), float/bool fees too; the fee is judged, not just
+summed, in both seizure legs. (3) `bytes.fromhex` whitespace was
+stored verbatim -- a spaced user key passed every audit yet could
+never mint or burn, a spaced oracle pin refused the canonical key
+forever; library hex is now one token or a refusal. (4) The
+MAX_NOW_UNIX ceiling lived only in the CLI, so a direct-API booking
+at now=10**18 poisoned the monotonic floor for good; the ceiling
+now sits at every booking entry point and the transition backstop.
+(5) A vault below the exact liquidation line whose debt rounded to
+0 cents (US$ 10 minted at 72,436 cents, asset and BTC both attested
+at 1 cent, exact ratio ~274 bps) crashed before the line test and
+could never be liquidated; the recorded ratio is now the exact
+rational figure at zero rounded debt, re-derived identically by the
+audit.
+
+Oracle fetch and decisions (`oracle_fetch.py`, `decisions.py`):
+(1) The gravest: a Nasdaq feed stuck on the prior session attested
+that close whenever Yahoo still carried the old day, even with a
+newer completed session in the same series (Nasdaq 72,436 cents on
+8 Dec, Yahoo also printing 9 Dec at 68,800 -- a 25-hour-old close
+attested 5.28% over the latest). A completed newer session in the
+corroborating series now refuses the stale primary. Consequence,
+stated plainly: between a session close and the primary feed
+publishing it, the producer refuses rather than signing yesterday's
+close as the latest; today's intraday bar stays legal. (2) A
+future-dated Yahoo bar refuses. (3) The spread gate crashed
+uncaught on (0, 0) and returned floats for float cents; it refuses
+non-positive or non-integer cents. (4) Operator discipline floored
+basis points: 4,321 missed of 43,200 minutely rounds (10.0023%) was
+paid, 10,801 (25.0023%) forfeited pay instead of removal by reshare;
+the ratio is now exact cross-multiplication, exactly 10%/25% still
+not crossing. (5) A breaker halt latched without a clock kept
+`since_minute` None forever, so the 7-of-11 vote lift stayed dead
+(refused even at minute 100,000); the first clocked re-trip now
+supplies a lower-bound start, never an early lift. (6) Asset-halt
+evidence kept only the latest hash, so A, then B, then A again
+reached the full 216 hours on two pieces of evidence, and a lift
+let the original A re-halt at once; the episode now keeps every
+hash, as the qBTC pause already did. Consumers re-verified: Mirror
+Chain and perps store the returned record unchanged, and a
+pre-history record degrades to its one stored hash.
+
+Signet, watcher and ML-DSA (`signet.py`, `wp2c_final_watcher.py`,
+`mldsa.py`): raw validators decoded payees without judging shape --
+a signed release paying 36,747 sats to a witness-v16 2-byte
+anyone-can-spend program validated cleanly, as did payouts back to
+the vault/staging source, a clawback trigger staging into plain
+P2WPKH, a 1-sat seizure output under the dust floor, and a funding
+tx burning its 62,105-sat change into a positive OP_RETURN; an
+"unspent" payload also naming a spender booked unspent; and any
+script ending 0xae read as bare multisig, so the 1-in-256
+P2TR/P2WSH/P2WPKH programs ending in that byte derived no address
+and genuine locks were refused. The final watcher took truthy
+spellings as chain facts (`{"confirmed": "false"}` wrote a result
+claiming confirmation with null height and hash; a trigger height
+of `true` or NaN passed the delay check 142 blocks early; a final
+"confirmed" 64,672 blocks above the tip ended the watch; `spent:
+true` naming nobody aborted as a clawback win; any 200 -- a
+different tx, an error JSON, an HTML page -- read as "known"),
+while one maintenance page (non-digit tip, redirect, oversized
+body) killed it for good; malformed answers are now a retryable
+poll failure, chain facts are judged exactly as `signet.py` judges
+them, the tx answer must bind the asked txid, and the poll interval
+must be a positive int (0 busy-looped the API, negative crashed).
+ML-DSA: a bare-name pin was validated in the working directory but
+executed through PATH -- the file judged and the file run were
+different binaries, and verify returned True from the wrong one;
+pins are now returned absolute. A binary that closed stdin unread
+and exited 0 verified True, and sign returned its hex for a
+40,000-byte message it never saw; no verdict is now read from
+undelivered input, and a full pipe is no longer marked sent.
+5,001-digit integers crashed refusals with the string-limit
+ValueError, an int subclass digested 999 as 0, and a released
+memoryview crashed instead of refusing.
+
+Flagged limits, honestly kept and not silently changed. These are
+emulation, trust or design limits, not an open named fix queue: each
+either states what the emulation cannot prove, names a trusted input
+a live system must source elsewhere, or needs a design decision
+maintenance must not make alone -- none is a plain in-scope bug with
+a uniquely correct fix. Round identity can be replayed inside the
+emulation; the logical clock is a trusted input; the equity calendar
+does not model early closes (the stale-primary gate above refuses
+rather than mis-signs in that window); the watcher settles on
+1 confirmation from a single API; an ML-DSA binary the operator pins
+wrong is unauthenticated -- the pin now runs the file judged, it
+cannot judge the operator's choice; the whitepaper section 7.1
+fee who-pays versus the Phase-1 ledger accounting is a design
+question, not silently reconciled here; and seizure policy (who may
+seize, on what mandate) remains unsettled design, while the
+accounting can no longer exceed the lock.
+
+Reverified this round by the integrator: `simulate.py` exit 0 and the
+full Python suite run module by module with durable logs -- 1,272 of
+1,272 tests green in 34 modules (ledger 259, Signet 141, oracle fetch
+46, decisions 33, ML-DSA 28, watcher 18, and every consumer, Mirror
+Chain 88 and perps 83 included); no integration failure, no file
+conflict between fronts. Slices touched reopened on these flaws and
+closed again on the reverified fixes; 20/20 unchanged. Mandatory label stands:
+design/engine/simulations, not a product, adoption zero, no live
+rollup or operators, real peg/stability unproven, L1 backing not
+quantum-protected (qBTC protects authorisation, never the L1
+vault), price-only.
+
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

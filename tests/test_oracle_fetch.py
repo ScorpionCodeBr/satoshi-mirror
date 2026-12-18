@@ -935,5 +935,60 @@ class TestVenuePayloadShapeGate(unittest.TestCase):
             4_750_000)
 
 
+class TestStalePrimaryFeedGate(unittest.TestCase):
+    """2026-12-18 maintenance: the cross-check reads both ways."""
+
+    def fetch(self, yahoo, now):
+        def opener(request, timeout=None):
+            if "query1.finance.yahoo.com" in request.full_url:
+                return io.BytesIO(yahoo.encode())
+            return io.BytesIO(FIXTURE.encode())  # Nasdaq: 8 Dec latest
+        return O.fetch_signed_attestation("mSPY", SECRET, now,
+                                          opener=opener)
+
+    def test_newer_completed_yahoo_session_refuses_stale_nasdaq(self):
+        # Reproduced before the fix: Nasdaq stuck at 8 Dec
+        # (72,436 cents), Yahoo carrying 8 Dec plus a completed
+        # 9 Dec at 68,800, one hour after the 9 Dec close -- the
+        # 25-hour-old close was attested 5.28% over the latest.
+        yahoo = yahoo_json([(date(2026, 12, 8), 724.36),
+                            (date(2026, 12, 9), 688.00)])
+        with self.assertRaises(O.OracleError):
+            self.fetch(yahoo, O.close_unix(date(2026, 12, 9)) + 3_600)
+        # The same series four hours before the 9 Dec close is
+        # today's intraday bar: 8 Dec is still the latest close.
+        signed = self.fetch(yahoo,
+                            O.close_unix(date(2026, 12, 9)) - 4 * 3_600)
+        self.assertEqual(
+            signed["attestation"]["price_usd_cents"], 72_436)
+        # A null newer bar printed no close and proves no session.
+        signed = self.fetch(
+            yahoo_json([(date(2026, 12, 8), 724.36),
+                        (date(2026, 12, 9), None)]),
+            O.close_unix(date(2026, 12, 9)) + 3_600)
+        self.assertEqual(
+            signed["attestation"]["price_usd_cents"], 72_436)
+
+    def test_future_dated_yahoo_bar_refuses(self):
+        # A 10 Dec bar served on 9 Dec was silently ignored.
+        yahoo = yahoo_json([(date(2026, 12, 8), 724.36),
+                            (date(2026, 12, 10), 688.00)])
+        with self.assertRaises(O.OracleError):
+            self.fetch(yahoo, O.close_unix(date(2026, 12, 9)) - 4 * 3_600)
+
+    def test_spread_gate_refuses_non_positive_or_float_cents(self):
+        # (0, 0) escaped as ZeroDivisionError; float cents
+        # returned a float price and confidence.
+        for fn, args in ((O.combine_btc_venues, (0, 0)),
+                         (O.corroborate_equity_close, (0, 0)),
+                         (O.combine_btc_venues, (100.5, 100)),
+                         (O.combine_btc_venues, (True, 100)),
+                         (O.corroborate_equity_close, (-100, 100))):
+            with self.assertRaises(O.OracleError):
+                fn(*args)
+        self.assertEqual(O.combine_btc_venues(9_950, 10_050),
+                         (10_000, 100))
+
+
 if __name__ == "__main__":
     unittest.main()

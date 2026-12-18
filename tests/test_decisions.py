@@ -524,5 +524,71 @@ class BreakerHaltLifting(unittest.TestCase):
             D.breaker_halt_trip(None, "price_move", -1)
 
 
+class Maintenance20261218(unittest.TestCase):
+    def test_operator_month_exact_ratio_not_floored_bps(self):
+        # 43,200 minutely rounds: 4,320 missed is exactly 10%
+        # (paid), 4,321 is 10.0023% -- floored bps read it as
+        # 1,000 and paid anyway. Same at 25%: 10,800 forfeits,
+        # 10,801 (25.0023%) removes by reshare.
+        self.assertEqual(D.operator_month_status(4_320, 43_200),
+                         "paid")
+        self.assertEqual(D.operator_month_status(4_321, 43_200),
+                         "forfeit_month_pay")
+        self.assertEqual(D.operator_month_status(10_800, 43_200),
+                         "forfeit_month_pay")
+        self.assertEqual(D.operator_month_status(10_801, 43_200),
+                         "remove_by_reshare")
+
+    def test_clockless_halt_adopts_first_clocked_retrip(self):
+        # Latched with no clock, re-tripped at minute 1,000: the
+        # halt provably existed then, so the vote opens strictly
+        # after 1,060 -- before the fix a vote at 100,000 still
+        # refused ("halt start minute unknown").
+        record, _ = D.breaker_halt_trip(None, "price_move", None)
+        record, out = D.breaker_halt_trip(
+            record, "oracle_disagreement", 1_000)
+        self.assertEqual(record["since_minute"], 1_000)
+        self.assertEqual(out["since_minute"], 1_000)
+        self.assertEqual(record["trigger"], "price_move")
+        self.assertFalse(
+            D.breaker_halt_vote_lift(record, 7, 1_060)[1]["lifted"])
+        self.assertTrue(
+            D.breaker_halt_vote_lift(record, 7, 1_061)[1]["lifted"])
+        # A clockless re-trip adopts nothing; a later clocked
+        # re-trip never postpones an adopted start.
+        record, _ = D.breaker_halt_trip(None, "price_move", None)
+        record, _ = D.breaker_halt_trip(record, "price_move", None)
+        self.assertIsNone(record["since_minute"])
+        record, _ = D.breaker_halt_trip(record, "price_move", 500)
+        record, _ = D.breaker_halt_trip(record, "price_move", 900)
+        self.assertEqual(record["since_minute"], 500)
+
+    def test_asset_halt_evidence_new_to_episode_not_just_last(self):
+        # A -> B -> A reached the full 216 hours on two pieces of
+        # evidence; a lift overwriting the stored hash also let
+        # the original A re-halt at once.
+        a, b, c, e = "a" * 64, "b" * 64, "c" * 64, "e" * 64
+        rec, _ = D.asset_halt_transition(None, "oracle_dead", 7, a, 100)
+        rec, _ = D.asset_halt_transition(rec, "oracle_dead", 7, b, 150)
+        kept, out = D.asset_halt_transition(
+            rec, "oracle_dead", 7, a, 200)
+        self.assertFalse(out["declared"])
+        self.assertIs(kept, rec)
+        rec, out = D.asset_halt_transition(
+            rec, "oracle_dead", 7, c, 200)
+        self.assertEqual((out["until_hour"], out["extensions"]),
+                         (316, 2))
+        rec, _ = D.asset_halt_transition(None, "oracle_dead", 7, a, 100)
+        rec, _ = D.asset_halt_lift(rec, 7, e, 120)
+        for reused in (a, e):
+            self.assertFalse(D.asset_halt_transition(
+                rec, "oracle_dead", 7, reused, 130)[1]["declared"])
+        # A fresh episode after the cooldown resets the history.
+        rec, out = D.asset_halt_transition(
+            rec, "oracle_dead", 7, a, 120 + 72)
+        self.assertTrue(out["declared"])
+        self.assertEqual(out["extensions"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
