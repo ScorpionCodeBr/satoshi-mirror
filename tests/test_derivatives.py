@@ -194,5 +194,50 @@ class SolvencyUnderBtcCrash(unittest.TestCase):
         engine.conservation_check()
 
 
+class AdversarialMaintenance20261217(unittest.TestCase):
+    """Flaws reproduced with numbers before the fix (amendment 4)."""
+
+    def setUp(self):
+        self.engine = DerivativeEngine()
+
+    def test_no_lookback_fix_but_late_execution_is_fine(self):
+        cid = forward(self.engine)  # expiry day 30, cap 3 x SPY
+        with self.assertRaises(DerivativeError):
+            self.engine.settle(cid, 3 * SPY, day=10000, fix_day=10000)
+        # The expiry fix itself may be executed late, like a CET.
+        result = self.engine.settle(cid, SPY, day=10000, fix_day=30)
+        self.assertEqual(result["a_payout_cents"], 6_800_000)
+        self.assertEqual(result["fix_day"], 30)
+        self.engine.conservation_check()
+
+    def test_strict_types_no_float_or_bool_money(self):
+        bad = [
+            dict(units=0.1), dict(price=True), dict(price=68_000.5),
+        ]
+        for over in bad:
+            engine = DerivativeEngine()
+            with self.assertRaises(DerivativeError):
+                engine.open_forward(
+                    "a", "b", "mSPY", "A", over.get("units", 1),
+                    over.get("price", SPY), 3 * SPY, 30, BTC)
+        with self.assertRaises(DerivativeError):
+            self.engine.open_forward("a", "b", "mSPY", "A", 1, SPY,
+                                     3 * SPY, 30, BTC, day=-1000)
+        cid = forward(self.engine)
+        with self.assertRaises(DerivativeError):
+            self.engine.settle(cid, float(SPY), day=30)
+        self.assertFalse(self.engine.contracts[cid].settled)
+
+    def test_symbol_class_pinned_and_parties_distinct(self):
+        forward(self.engine)
+        with self.assertRaises(DerivativeError):
+            self.engine.open_forward("a", "b", "mSPY", "C", 1, SPY,
+                                     3 * SPY, 30, BTC)
+        with self.assertRaises(DerivativeError):
+            self.engine.open_forward("a", "a", "mX", "A", 1, SPY,
+                                     3 * SPY, 30, BTC)
+        self.engine.conservation_check()
+
+
 if __name__ == "__main__":
     unittest.main()

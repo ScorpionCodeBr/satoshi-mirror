@@ -92,6 +92,13 @@ def _check_sources(sources):
         if not name or not upstream:
             raise ListingError("each source needs a name and an "
                                "upstream_feed identity")
+        # Identities, not spellings: " FEED-A " and "feed-a" are
+        # one feed wearing two coats of paint.
+        name = str(name).strip().casefold()
+        upstream = str(upstream).strip().casefold()
+        if not name or not upstream:
+            raise ListingError("each source needs a name and an "
+                               "upstream_feed identity")
         if name in names:
             raise ListingError(f"duplicate source name: {name!r}")
         if not source.get("public"):
@@ -164,11 +171,24 @@ class Proposal:
         self.second_half_released = False
         self.delisting_review_day = None
         self._below_threshold_streak = 0
+        self._last_volume_day = None
 
     # -- sequencing -------------------------------------------------
     def _tick(self, day):
+        """Validate the logical day without mutating anything.
+
+        A refused call must leave no trace: advancing the clock
+        before validation let one bad-bond challenge on day 106
+        make the legitimate day-105 challenge "run backwards".
+        Callers commit the day with ``_commit_day`` only once
+        every check has passed.
+        """
+        if isinstance(day, bool) or not isinstance(day, int):
+            raise ListingError("logical day must be an integer")
         if day < self._last_day:
             raise ListingError("logical days do not run backwards")
+
+    def _commit_day(self, day):
         self._last_day = day
 
     @property
@@ -189,6 +209,7 @@ class Proposal:
             raise ListingError(
                 f"challenge bond is 10% of the listing bond: "
                 f"{required} cents")
+        self._commit_day(day)
         self.challenges[challenger] = bond_cents
 
     def oracle_diversity_review(self, day):
@@ -207,6 +228,7 @@ class Proposal:
         independent = _check_sources(self.sources)
         if independent < 2:
             raise ListingError("sources are not genuinely independent")
+        self._commit_day(day)
         self.diversity_review = {"day": day, "independent": independent}
         return dict(self.diversity_review)
 
@@ -256,6 +278,7 @@ class Proposal:
             raise ListingError(
                 "no asset lists without its oracle-diversity review")
 
+        self._commit_day(day)
         challenge_bonds = sum(self.challenges.values())
         if outcome == "listed":
             first_half = self.bond_cents // 2
@@ -294,6 +317,7 @@ class Proposal:
         way the challenge bonds pay the proposer, as a failed
         challenge always did.
         """
+        self._tick(day)
         if self.outcome is not None:
             raise ListingError("proposal already resolved")
         if day < self.challenge_closes_day:
@@ -306,6 +330,18 @@ class Proposal:
         if len(set(ballot)) != len(ballot) or not all(ballot):
             raise ListingError(
                 "each operator votes or recuses at most once")
+        # Declared conflicts (beyond contributor/challenger) may
+        # recuse -- that is what recusal is for -- but a vote from
+        # one refuses the whole ballot, exactly as a contributor
+        # vote does. Stored-but-never-checked was a hole: two
+        # declared-conflicted operators could supply the margin
+        # of a 9-of-11 fraud confiscation.
+        declared = set(self.conflicts) & set(fraud_voters + spam_voters)
+        if declared:
+            raise ListingError(
+                "declared-conflicted operators cannot vote on "
+                f"this proposal (recusal is open to them): "
+                f"{sorted(declared)}")
         conflicted = (set(self.bond_contributors)
                       | set(self.challenges)) & set(ballot)
         if conflicted:
@@ -349,10 +385,18 @@ class Proposal:
             raise ListingError("no locked second half to release")
         if day < self.resolved_day + CLEAN_DAYS_FOR_SECOND_HALF:
             raise ListingError("90 clean days have not elapsed")
-        if self.delisting_review_day is not None:
+        # Only a review inside the 90-day window breaks "clean".
+        # One triggered after the window closed (say day 300 of a
+        # day-107 listing) cannot retroactively confiscate a half
+        # already earned; delisting still freezes minting.
+        if self.delisting_review_day is not None and \
+                self.delisting_review_day < \
+                self.resolved_day + CLEAN_DAYS_FOR_SECOND_HALF:
             raise ListingError(
-                "a delisting review was triggered; the second half "
-                "stays locked pending adjudication")
+                "a delisting review was triggered inside the "
+                "90 clean days; the second half stays locked "
+                "pending adjudication")
+        self._commit_day(day)
         self._pay_contributors(self.locked_cents)
         self.locked_cents = 0
         self.second_half_released = True
@@ -365,12 +409,29 @@ class Proposal:
         self._tick(day)
         if self.outcome != "listed":
             raise ListingError("only a listed asset records volume")
-        if volume_cents < 0:
-            raise ListingError("volume cannot be negative")
+        if isinstance(volume_cents, bool) or \
+                not isinstance(volume_cents, int) or volume_cents < 0:
+            raise ListingError("volume must be non-negative integer cents")
+        if self._last_volume_day is not None and \
+                day <= self._last_volume_day:
+            raise ListingError(
+                "one volume reading per day: replaying one bad day "
+                "30 times is not 30 consecutive days")
+        self._commit_day(day)
         if volume_cents < VOLUME_THRESHOLD_CENTS[self.market]:
-            self._below_threshold_streak += 1
+            # Consecutive means consecutive. An unrecorded gap
+            # proves nothing about the missing days, so the streak
+            # restarts at this reading instead of bridging it
+            # (30 readings spaced 10 days apart once opened a
+            # review over a 290-day span).
+            if self._last_volume_day is not None and \
+                    day == self._last_volume_day + 1:
+                self._below_threshold_streak += 1
+            else:
+                self._below_threshold_streak = 1
         else:
             self._below_threshold_streak = 0
+        self._last_volume_day = day
         if self._below_threshold_streak >= DELISTING_VOLUME_DAYS \
                 and self.delisting_review_day is None:
             self.delisting_review_day = day
@@ -382,7 +443,9 @@ class Proposal:
         self._tick(day)
         if self.outcome != "listed":
             raise ListingError("only a listed asset records source loss")
-        self.independent_sources = _check_sources(sources)
+        independent = _check_sources(sources)
+        self._commit_day(day)
+        self.independent_sources = independent
         self.sources = [dict(s) for s in sources]
         if self.independent_sources < 2 \
                 and self.delisting_review_day is None:
@@ -428,7 +491,22 @@ class ListingRegistry:
         self._live = {}       # symbol -> Proposal (proposed or listed)
         self._history = []    # resolved rejections, in order
 
+    def _sync(self):
+        """Move resolved rejections out of the live book.
+
+        A proposal can resolve through its own ``adjudicate`` /
+        ``resolve``, not only through this registry; without the
+        sync a fraud verdict left the symbol "live" forever and
+        no fresh-bond proposal could ever replace it.
+        """
+        for symbol, proposal in list(self._live.items()):
+            if proposal.outcome is not None and \
+                    proposal.outcome != "listed":
+                del self._live[symbol]
+                self._history.append(proposal)
+
     def propose(self, **kwargs):
+        self._sync()
         symbol = kwargs.get("symbol")
         if symbol in self._live:
             raise ListingError(
@@ -438,22 +516,33 @@ class ListingRegistry:
         return proposal
 
     def resolve(self, symbol, day, outcome, challenge_upheld=None):
+        self._sync()
         proposal = self._live.get(symbol)
         if proposal is None:
             raise ListingError(f"no live proposal for {symbol!r}")
         state = proposal.resolve(day, outcome, challenge_upheld)
-        if outcome != "listed":
-            del self._live[symbol]
-            self._history.append(proposal)
+        self._sync()
+        return state
+
+    def adjudicate(self, symbol, day, **kwargs):
+        self._sync()
+        proposal = self._live.get(symbol)
+        if proposal is None:
+            raise ListingError(f"no live proposal for {symbol!r}")
+        state = proposal.adjudicate(day, **kwargs)
+        self._sync()
         return state
 
     def get(self, symbol):
+        self._sync()
         return self._live.get(symbol)
 
     def listed(self):
+        self._sync()
         return sorted(s for s, p in self._live.items()
                       if p.outcome == "listed")
 
     def history(self):
+        self._sync()
         return [{"symbol": p.symbol, "outcome": p.outcome,
                  "resolved_day": p.resolved_day} for p in self._history]

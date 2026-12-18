@@ -62,7 +62,18 @@ Mechanics modelled:
   buyer's maximum loss is the premium, paid up front, so the
   buyer posts no collateral and can never be margin-called.
 - Settlement before expiry is refused, as is settling twice:
-  these are expiry instruments, not American exercise.
+  these are expiry instruments, not American exercise. The
+  settlement *price* is bound to the expiry day (``fix_day``):
+  execution may happen late, as a DLC CET can be broadcast late,
+  but a later price is refused -- otherwise whoever calls
+  settle holds a free lookback option, waiting years for a fix
+  that wipes the other side. The emulation still cannot verify
+  that a caller-supplied expiry fix is the true oracle
+  attestation; that binding belongs to the section 5 oracle set.
+- A symbol pins its asset class in this book, as in the spot
+  engine; prices/days are strict integers (no bool, no float
+  cents) and units/premiums exact int/Fraction, so no float
+  rounding ever enters a pot.
 
 All amounts are exact ``Fraction`` qBTC; prices are integer USD
 cents; time is logical days, caller-supplied. Honest limits --
@@ -124,12 +135,42 @@ class DerivativeEngine:
         self.events = []
         self._in = Fraction(0)
         self._out = Fraction(0)
+        self._symbol_class = {}
 
     # -- helpers --------------------------------------------------
     @staticmethod
     def _check_positive(name, value):
         if value <= 0:
             raise DerivativeError(f"{name} must be positive")
+
+    @staticmethod
+    def _check_int(name, value, minimum=0):
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < minimum:
+            raise DerivativeError(
+                f"{name} must be an integer >= {minimum}, "
+                f"not {value!r}")
+
+    @staticmethod
+    def _check_exact(name, value, allow_zero=False):
+        if isinstance(value, bool) or \
+                not isinstance(value, (int, Fraction)):
+            raise DerivativeError(
+                f"{name} must be exact int/Fraction, not {value!r}")
+        if value < 0 or (value == 0 and not allow_zero):
+            raise DerivativeError(f"{name} must be positive")
+
+    def _check_pin(self, symbol, asset_class, party_a, party_b):
+        if not symbol or not isinstance(symbol, str):
+            raise DerivativeError("symbol is required")
+        if not party_a or not party_b or party_a == party_b:
+            raise DerivativeError(
+                "a contract needs two distinct parties")
+        pinned = self._symbol_class.get(symbol)
+        if pinned is not None and pinned != asset_class:
+            raise DerivativeError(
+                f"{symbol} is pinned to class {pinned} in this "
+                f"book; it cannot also trade as class {asset_class}")
 
     def _open(self, cid):
         con = self.contracts.get(cid)
@@ -140,6 +181,7 @@ class DerivativeEngine:
     def _register(self, kind, symbol, asset_class, units,
                   strike_cents, cap_cents, expiry_day, pot_cents,
                   btc_usd_cents, party_a, party_b, premium_cents):
+        self._symbol_class.setdefault(symbol, asset_class)
         pot_qbtc = Fraction(pot_cents) / btc_usd_cents
         self._in += pot_qbtc
         cid = self._next_cid
@@ -167,9 +209,13 @@ class DerivativeEngine:
         case, fix at/above cap). Returns the contract id.
         """
         D._check_class(asset_class)
-        self._check_positive("units", units)
-        self._check_positive("forward price", forward_price_cents)
-        self._check_positive("BTC price", btc_usd_cents)
+        self._check_pin(symbol, asset_class, long_owner, short_owner)
+        self._check_exact("units", units)
+        self._check_int("forward price", forward_price_cents, 1)
+        self._check_int("cap", cap_cents, 1)
+        self._check_int("BTC price", btc_usd_cents, 1)
+        self._check_int("day", day)
+        self._check_int("tenor", tenor_days, 1)
         if cap_cents <= forward_price_cents:
             raise DerivativeError(
                 "cap must exceed the forward price, or the short "
@@ -212,13 +258,15 @@ class DerivativeEngine:
         D._check_class(asset_class)
         if kind not in ("call", "put"):
             raise DerivativeError(f"unknown option kind: {kind!r}")
-        self._check_positive("units", units)
-        self._check_positive("strike", strike_cents)
-        self._check_positive("BTC price", btc_usd_cents)
-        if premium_cents < 0:
-            raise DerivativeError("premium cannot be negative")
-        if expiry_days <= 0:
-            raise DerivativeError("expiry must be in the future")
+        self._check_pin(symbol, asset_class, buyer, writer)
+        self._check_exact("units", units)
+        self._check_int("strike", strike_cents, 1)
+        self._check_int("BTC price", btc_usd_cents, 1)
+        self._check_int("day", day)
+        self._check_exact("premium", premium_cents, allow_zero=True)
+        if cap_cents is not None:
+            self._check_int("cap", cap_cents, 1)
+        self._check_int("expiry", expiry_days, 1)
         units = Fraction(units)
         if kind == "put":
             if cap_cents is not None:
@@ -241,7 +289,7 @@ class DerivativeEngine:
             buyer, writer, premium_cents)
 
     # -- settlement -------------------------------------------------
-    def settle(self, cid, fix_cents, day):
+    def settle(self, cid, fix_cents, day, fix_day=None):
         """Settle at/after expiry at the oracle fix (integer cents,
         zero allowed: a worthless asset is a real outcome).
 
@@ -251,8 +299,17 @@ class DerivativeEngine:
         qBTC share and the USD payout the split encodes.
         """
         con = self._open(cid)
-        if fix_cents < 0:
-            raise DerivativeError("fix cannot be negative")
+        self._check_int("fix", fix_cents)
+        self._check_int("day", day)
+        if fix_day is None:
+            fix_day = con.expiry_day
+        self._check_int("fix day", fix_day)
+        if fix_day != con.expiry_day:
+            raise DerivativeError(
+                f"the settlement fix is the expiry-day "
+                f"({con.expiry_day}) oracle fix, not day "
+                f"{fix_day}'s: a later price would be a free "
+                "lookback option for whoever calls settle")
         if day < con.expiry_day:
             raise DerivativeError(
                 f"contract {cid} expires on day {con.expiry_day}; "
@@ -277,6 +334,7 @@ class DerivativeEngine:
         result = {"kind": f"settle_{con.kind}", "cid": cid,
                   "symbol": con.symbol, "class": con.asset_class,
                   "fix_cents": fix_cents, "day": day,
+                  "fix_day": fix_day,
                   "party_a": con.party_a, "party_b": con.party_b,
                   "a_payout_cents": a_cents,
                   "b_payout_cents": con.pot_cents - a_cents,

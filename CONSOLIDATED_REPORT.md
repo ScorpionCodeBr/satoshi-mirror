@@ -270,6 +270,47 @@ reopened on these flaws and closed again on the reverified fix;
 the mandatory label stands: not a product, adoption zero, real peg
 unproven, L1 backing not quantum-protected.
 
+**Maintenance amendment 4, 2026-12-17 (adversarial listing +
+derivatives probe).** Slices 13-14 had not been in the F1-F7 pass;
+every flaw below was reproduced with numbers before any fix.
+Listing (`prototype/listing.py`): (1) one below-threshold day
+replayed 30 times opened a delisting review, froze minting and
+trapped the US$ 500 second half -- now one reading per day; (2)
+30 readings spaced 10 days apart (290-day span) counted as "30
+consecutive days" -- an unrecorded gap now restarts the streak,
+since missing days prove nothing; (3) declared `conflicts` were
+stored and never checked, so two conflicted operators could
+supply the margin of a 9-of-11 fraud confiscation -- they may
+recuse, never vote; (4) a delisting review on day 300
+retroactively blocked a second half earned over clean days
+107-197 -- only a review inside the 90-day window blocks it,
+while minting still freezes; (5) adjudicating through the
+proposal left a rejected symbol "live" forever -- the registry
+syncs rejections and gained `adjudicate`; (6) `"  FEED-A "` and
+`"feed-a"` counted as two independent sources -- identities are
+normalised, not spellings; (7) a refused call advanced the
+logical clock, so a bad-bond challenge on day 106 made the
+legitimate day-105 challenge "run backwards" -- validation now
+precedes any mutation. Derivatives (`prototype/derivatives.py`):
+(8) a contract expiring day 30 could settle on day 10,000 at
+that day's cap price, wiping the short -- a free lookback option
+for whoever calls settle; the fix is bound to the expiry day
+(`fix_day`), late execution of the expiry fix stays allowed, and
+the honest limit stands that emulation cannot verify a
+caller-supplied fix is the true oracle attestation; (9) float
+units/cents, a boolean strike and a negative start day were
+accepted -- strict integer cents/days, exact int/Fraction
+units/premiums; (10) one symbol could trade as two asset classes
+and a party could contract with itself -- class pinned, parties
+distinct. Ten regression tests (suite 1,213 Python tests);
+listing/derivatives 48/48 and the neighbouring derivative-run,
+criterion, decisions and qBTC modules 74/74 re-run green. The
+full slow suite was not re-run for this amendment, so no
+full-suite claim is made here. No slice count changes -- slices
+13-14 reopened on these flaws and closed again on the reverified
+fix; the mandatory label stands: not a product, adoption zero,
+real peg unproven, L1 backing not quantum-protected, price-only.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

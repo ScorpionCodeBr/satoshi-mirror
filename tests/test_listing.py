@@ -321,5 +321,75 @@ class TestAdjudication(unittest.TestCase):
                          {"alice": 450_00, "bob": 300_00})
 
 
+class TestAdversarialMaintenance20261217(unittest.TestCase):
+    """Flaws reproduced with numbers before the fix (amendment 4)."""
+
+    def test_one_bad_day_replayed_is_not_thirty_days(self):
+        _, proposal = listed_proposal()
+        proposal.record_daily_volume(108, 10_00)
+        with self.assertRaises(ListingError):
+            proposal.record_daily_volume(108, 10_00)
+        self.assertIsNone(proposal.state()["delisting_review_day"])
+        self.assertTrue(proposal.state()["minting_open"])
+
+    def test_gaps_do_not_bridge_a_consecutive_streak(self):
+        _, proposal = listed_proposal()
+        for i in range(30):  # 30 readings, 290-day span
+            state = proposal.record_daily_volume(108 + i * 10, 10_00)
+        self.assertIsNone(state["delisting_review_day"])
+        # 29 more truly consecutive bad days after the last one do.
+        last = 108 + 29 * 10
+        for day in range(last + 1, last + 30):
+            state = proposal.record_daily_volume(day, 10_00)
+        self.assertEqual(state["delisting_review_day"], last + 29)
+
+    def test_declared_conflicts_cannot_vote_but_may_recuse(self):
+        proposal = ListingRegistry().propose(
+            **proposal_kwargs(conflicts=("op1", "op2")))
+        proposal.oracle_diversity_review(day=107)
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108, fraud_voters=OPERATORS[:9],
+                                evidence_hash=EVIDENCE)
+        self.assertIsNone(proposal.outcome)
+        # Recused, the remaining 9 can still meet the absolute bar.
+        state = proposal.adjudicate(
+            day=108, fraud_voters=OPERATORS[2:11],
+            recused_operators=OPERATORS[:2], evidence_hash=EVIDENCE)
+        self.assertEqual(state["outcome"], "fraud")
+
+    def test_review_after_clean_window_keeps_earned_half(self):
+        _, proposal = listed_proposal()  # listed day 107
+        proposal.record_source_loss(day=300, sources=[SOURCES[0]])
+        state = proposal.release_second_half(day=301)
+        self.assertEqual(state["locked_cents"], 0)
+        self.assertEqual(sum(state["payouts"].values()), 1_000_00)
+        self.assertFalse(state["minting_open"])  # delisting still bites
+
+    def test_direct_adjudication_frees_the_symbol(self):
+        registry = ListingRegistry()
+        proposal = registry.propose(**proposal_kwargs())
+        proposal.adjudicate(day=108, spam_voters=OPERATORS[:7],
+                            evidence_hash=EVIDENCE)
+        self.assertIsNone(registry.get("mTEST"))
+        self.assertEqual(registry.history()[0]["outcome"],
+                         "spam_or_incomplete")
+        again = registry.propose(**proposal_kwargs(day=200))
+        self.assertIsNone(again.outcome)
+
+    def test_respelled_feed_is_the_same_feed(self):
+        sources = [dict(SOURCES[0]),
+                   {"name": "other", "upstream_feed": "  EXCHANGE-AUCTION ",
+                    "public": True}]
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(sources=sources))
+
+    def test_refused_call_leaves_no_clock_trace(self):
+        proposal = ListingRegistry().propose(**proposal_kwargs())
+        with self.assertRaises(ListingError):
+            proposal.challenge("carol", 1, day=106)  # wrong bond
+        proposal.challenge("carol", 100_00, day=105)  # still open
+        self.assertEqual(proposal.challenges, {"carol": 100_00})
+
+
 if __name__ == "__main__":
     unittest.main()
