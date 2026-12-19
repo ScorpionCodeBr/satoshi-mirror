@@ -111,6 +111,7 @@ from amm import (
     SWAP_FEE_BPS,
     AmmError,
     BreakerHaltMixin,
+    _depeg_guard_refuses,
     _deviation_bps,
     _effective_max_deviation_bps,
     _insurance_skim,
@@ -528,9 +529,15 @@ class RangePool(BreakerHaltMixin):
             raise AmmError(
                 f"slippage: {quote.amount_out} out is below "
                 f"min_out {min_out}")
-        before = abs(self.deviation_bps())
+        # Signed guard shared with amm.py (2026-12-18): the
+        # absolute-value rule let a pool 481.9 bps under the
+        # oracle be bought in one swap to 294.4 bps *over* it
+        # -- the corrective exemption was a licence to flip
+        # the peg. Crossing is allowed only landing in-cap.
         after = abs(quote.deviation_after_bps)
-        if after > limit_bps and after > before:
+        if _depeg_guard_refuses(self.deviation_bps(),
+                                quote.deviation_after_bps,
+                                limit_bps):
             raise AmmError(
                 f"depeg guard: post-trade deviation "
                 f"{float(after):.1f} bps exceeds "

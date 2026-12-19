@@ -71,6 +71,12 @@ _ASSET_JUMPS = {30: ("mPETR4", -280), 60: ("mQQQ", 350),
                 83: ("mMXRF11", -300)}
 DEFAULT_DAYS = 90
 DEFAULT_SEED = 20261216
+# Declared driver caps (maintenance amendment, 2026-12-18):
+# ten logical years is forty times the 90-day book (measured
+# 9,000 days in ~4 s on a shared VM, linear); an unbounded
+# horizon or a 200,000-digit seed is unlimited, not fast.
+MAX_DAYS = 3660
+MAX_SEED = 2 ** 63 - 1
 
 
 class DerivativeRunError(ValueError):
@@ -101,6 +107,15 @@ def _check_shock(shock, label, days, with_symbol):
         raise DerivativeRunError(
             f"{label} must be {shape}, got {shock!r}") from None
     _require_int(day, f"{label} day", minimum=0)
+    if day == 0:
+        # Measured 2026-12-18: a day-0 shock was accepted and
+        # never landed (the loop starts at day 1), so a -90%
+        # BTC "shock" returned a record identical to the calm
+        # run. Fault injection that cannot fire is fake stress.
+        raise DerivativeRunError(
+            f"{label} day 0 never lands (contracts open at "
+            "mark 0, the first move is day 1); state the day "
+            "the shock is meant to hit")
     if day > days:
         raise DerivativeRunError(
             f"{label} day {day} is outside the {days}-day run")
@@ -108,6 +123,14 @@ def _check_shock(shock, label, days, with_symbol):
         raise DerivativeRunError(
             f"{label} symbol {symbol!r} is not one of {list(SYMBOLS)}")
     _require_int(bps, f"{label} bps")
+    if bps == 0:
+        # Measured 2026-12-18: btc_shock=(42, 0) silently
+        # cancelled the scheduled -20% crash (final BTC
+        # 7,396,000 -> 9,243,000 cents). A shock may add
+        # stress, never erase the scheduled move it replaces.
+        raise DerivativeRunError(
+            f"{label} bps must be non-zero: a zero shock "
+            "would silently cancel a scheduled move")
     if not -9_999 < bps < 100_000:
         raise DerivativeRunError(
             f"{label} bps {bps} outside (-9999, 100000)")
@@ -142,21 +165,25 @@ def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
     contract expiring on/before it settles and rolls.
     """
     _require_int(days, "days", minimum=1)
+    if days > MAX_DAYS:
+        raise DerivativeRunError(
+            f"days {days} above the declared cap {MAX_DAYS} "
+            "(ten logical years)")
     _require_int(seed, "seed")
+    if abs(seed) > MAX_SEED:
+        raise DerivativeRunError(f"seed outside +/-{MAX_SEED}")
     btc_shock = _check_shock(btc_shock, "btc_shock", days, False)
     asset_shock = _check_shock(asset_shock, "asset_shock", days, True)
     path = None
     if price_path is not None:
         try:
             path = check_price_path(price_path, days * 24, SYMBOLS)
-            # A day-0 shock never landed in the legacy walk
-            # (the loop starts at day 1); keep that meaning.
-            if btc_shock is not None and btc_shock[0] > 0:
+            if btc_shock is not None:
                 day = btc_shock[0]
                 path = path.with_btc_shock(
                     day * 24 - 1, btc_shock[2],
                     base_mark=(day - 1) * 24)
-            if asset_shock is not None and asset_shock[0] > 0:
+            if asset_shock is not None:
                 day = asset_shock[0]
                 path = path.with_asset_shock(
                     day * 24 - 1, asset_shock[1], asset_shock[2],
@@ -182,24 +209,61 @@ def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
     settled_pot_inception_cents = Fraction(0)
     settled_pot_settlement_cents = Fraction(0)
     live = {}          # (symbol, kind, tenor) -> cid
+    # Independent conservation audit (maintenance amendment,
+    # 2026-12-18). The record used to carry only the engine's
+    # own boolean, and the engine books the whole pot as
+    # outflow whatever the payout dict says: a probe skimming
+    # 1 qBTC from each of 49 settlements (486,570,000 cents of
+    # settled value) still reported conservation_ok=True. The
+    # driver now keeps its own ledger from the contract terms
+    # it agreed -- pot and premium recomputed at inception,
+    # the payout split recomputed from the fix at settlement,
+    # payouts required to sum to the pot exactly -- and the
+    # record carries the amounts, not only a boolean.
+    ledger = {}        # cid -> terms the driver agreed
+    audit_in = Fraction(0)
+    audit_out = Fraction(0)
+    settled_cids = set()
 
     def open_contract(symbol, kind, tenor, day):
+        nonlocal audit_in, audit_out
         price = asset_cents[symbol]
         units = Fraction(_NOTIONAL_CENTS, price)
         cap = _CAP_MULTIPLE * price
+        premium = Fraction(0)
         if kind == "forward":
+            pot_cents = units * cap
             cid = engine.open_forward(
                 f"{symbol}-long", f"{symbol}-short", symbol,
                 _SYMBOL_CLASS[symbol], units, price, cap, tenor,
                 btc_cents, day=day)
         else:
             premium = Fraction(_NOTIONAL_CENTS * _PREMIUM_BPS, 10_000)
-            premiums[0] += premium
+            pot_cents = (units * (cap - price) if kind == "call"
+                         else units * price)
             cid = engine.open_option(
                 f"{symbol}-buyer", f"{symbol}-writer", symbol,
                 _SYMBOL_CLASS[symbol], kind, units, price, premium,
                 btc_cents, tenor,
                 cap_cents=cap if kind == "call" else None, day=day)
+            premiums[0] += premium
+        pot_qbtc = pot_cents / btc_cents
+        con = engine.contracts[cid]
+        if con.pot_cents != pot_cents or con.pot_qbtc != pot_qbtc \
+                or con.expiry_day != day + tenor:
+            raise DerivativeRunError(
+                f"contract {cid} booked pot "
+                f"{con.pot_cents} cents / {con.pot_qbtc} qBTC, "
+                f"expiry {con.expiry_day}; the agreed terms say "
+                f"{pot_cents} / {pot_qbtc}, expiry {day + tenor}")
+        ledger[cid] = {"kind": kind, "units": units,
+                       "price": price,
+                       "cap": cap if kind != "put" else None,
+                       "pot_cents": pot_cents,
+                       "pot_qbtc": pot_qbtc,
+                       "expiry_day": day + tenor}
+        audit_in += pot_qbtc + premium / btc_cents
+        audit_out += premium / btc_cents   # premium to the writer
         opened[kind] += 1
         live[(symbol, kind, tenor)] = cid
 
@@ -245,6 +309,33 @@ def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
             if con.cap_cents is not None and fix >= con.cap_cents:
                 cap_hits += 1
             result = engine.settle(con.cid, fix, day)
+            terms = ledger[con.cid]
+            if kind == "forward":
+                a_cents = terms["units"] * min(fix, terms["cap"])
+            elif kind == "put":
+                a_cents = terms["units"] * max(
+                    terms["price"] - fix, 0)
+            else:
+                a_cents = terms["units"] * max(
+                    min(fix, terms["cap"]) - terms["price"], 0)
+            a_qbtc = (terms["pot_qbtc"] * a_cents
+                      / terms["pot_cents"])
+            if result["fix_cents"] != fix \
+                    or result["a_payout_cents"] != a_cents \
+                    or result["b_payout_cents"] \
+                    != terms["pot_cents"] - a_cents \
+                    or result["a_qbtc"] != a_qbtc \
+                    or result["a_qbtc"] + result["b_qbtc"] \
+                    != terms["pot_qbtc"]:
+                raise DerivativeRunError(
+                    f"settlement of contract {con.cid} at fix "
+                    f"{fix} does not split its pot as the agreed "
+                    f"terms require: reported a="
+                    f"{result['a_qbtc']} b={result['b_qbtc']} "
+                    f"qBTC, terms say a={a_qbtc} of a "
+                    f"{terms['pot_qbtc']} qBTC pot")
+            audit_out += result["a_qbtc"] + result["b_qbtc"]
+            settled_cids.add(con.cid)
             settled[kind] += 1
             # A wipeout is a collateral poster losing its whole
             # pot share: either forward side, or an option writer.
@@ -263,6 +354,30 @@ def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
                 open_contract(symbol, kind, tenor, day)
                 rolls += 1
 
+    open_cids = set(ledger) - settled_cids
+    engine_open = {cid for cid, c in engine.contracts.items()
+                   if not c.settled}
+    if engine_open != open_cids:
+        raise DerivativeRunError(
+            f"engine open contracts {sorted(engine_open)} are "
+            f"not the driver's ledger {sorted(open_cids)}")
+    for cid in open_cids:
+        if ledger[cid]["expiry_day"] <= days:
+            raise DerivativeRunError(
+                f"contract {cid} expired on day "
+                f"{ledger[cid]['expiry_day']} and never settled; "
+                "an expired book must not read as a live one")
+        if engine.contracts[cid].pot_qbtc \
+                != ledger[cid]["pot_qbtc"]:
+            raise DerivativeRunError(
+                f"open contract {cid} pot moved after inception")
+    audit_held = sum((ledger[cid]["pot_qbtc"] for cid in open_cids),
+                     Fraction(0))
+    if audit_in != audit_held + audit_out:
+        raise DerivativeRunError(
+            f"derivative book does not conserve: in {audit_in}, "
+            f"held {audit_held}, out {audit_out} qBTC")
+
     return {
         "days": days,
         "seed": seed,
@@ -280,5 +395,12 @@ def run_emulated_derivatives(days=DEFAULT_DAYS, seed=DEFAULT_SEED,
         "final_btc_cents": btc_cents,
         "final_asset_cents": dict(asset_cents),
         "price_path": path.summary() if path is not None else None,
-        "conservation_ok": engine.conservation_check(),
+        # Amounts, not only a boolean: a judge can re-close
+        # in == held + out from the record. The boolean is the
+        # driver's independent ledger above AND the engine's
+        # own counter check.
+        "conservation": {"in_qbtc": audit_in,
+                         "held_qbtc": audit_held,
+                         "out_qbtc": audit_out},
+        "conservation_ok": engine.conservation_check() is True,
     }

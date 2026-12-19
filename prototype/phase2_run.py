@@ -103,13 +103,30 @@ recorded per symbol book against that symbol's class
 sub-fund. Exact int/Fraction arithmetic throughout, no
 floats near money, throwaway amounts, never real funds or
 mainnet.
+
+What the peg leg can and cannot prove (measured 2026-12-18):
+every accepted oracle update recentres the pool on the oracle
+and the swap guard caps post-trade deviation at 100 bps, so
+the observed maximum deviation was 10.6 bps on the published
+seed and at most 20.0 bps across six further seeds (all seven
+full runs passed, 7-10 liquidations, zero draws -- no seed in
+that sweep changed the verdict, but seven seeds are not a
+pre-registered seed set, and seed shopping stays an open
+design decision). The depeg leg therefore mostly proves the
+breaker, halt and guard machinery runs without a draw; it is
+not evidence that a live pool with real flow, latency and
+adversaries would hold a peg. Halted buckets (24 of 15,120
+symbol-buckets on the published run) are counted in the
+record: they are observed against a stale oracle, not live
+peg evidence.
 """
 
 import random
 from fractions import Fraction
 
+import decisions as D
 from amm import AmmError
-from mirror_chain import MirrorChain
+from mirror_chain import MINT_FEE_BPS, MirrorChain
 from price_path import PricePathError, check_price_path
 from amm_testnet import (
     EXPANSION_SYMBOLS, LAUNCH_SYMBOLS, SECOND_WAVE_SYMBOLS,
@@ -121,6 +138,14 @@ REQUIRED_HOURS = 90 * 24          # 3 months, stated convention
 MAX_DEPEG_STRETCH_BUCKETS = 1     # ">1 hour" = >1 hourly bucket
 DEPEG_LIMIT_BPS = 100             # 1%
 DEFAULT_SEED = 20261216
+# Declared driver caps (maintenance amendment, 2026-12-18):
+# an unbounded horizon is not "fast", it is unlimited. Five
+# logical years is twenty times the 2,160-hour criterion
+# window (measured ~3 ms/hour on a shared VM, so the cap is
+# minutes, not hours); the seed bound keeps random seeding
+# from chewing on a 200,000-digit integer.
+MAX_HOURS = 24 * 366 * 5
+MAX_SEED = 2 ** 63 - 1
 
 # Round qBTC-per-mASSET oracle prices and proportional depth:
 # every pool seeds 20,000,000 mASSET minor units against
@@ -381,6 +406,29 @@ def _moved_price(price, bps):
     return _quantised(price * Fraction(10_000 + bps, 10_000))
 
 
+def _chain_held(chain):
+    """qBTC the chain visibly holds: collateral + funds + treasury."""
+    return (sum((p.collateral for p in chain.positions.values()),
+                Fraction(0))
+            + sum(chain.insurance.values(), Fraction(0))
+            + chain.treasury)
+
+
+def _at_or_below_line(pos, btc_cents, asset_cents):
+    """Independent liquidation-line test for a long position.
+
+    Recomputed from collateral, debt units and the published
+    class line -- never the engine's own predicate, so a
+    keeper pass that skipped (or invented) a liquidation is
+    caught by the driver that reports the evidence.
+    """
+    if pos.closed or pos.debt_units == 0:
+        return False
+    debt_cents = pos.debt_units * asset_cents
+    return (pos.collateral * btc_cents * D.BPS
+            <= D.CR_LIQUIDATION_BPS[pos.asset_class] * debt_cents)
+
+
 def _deploy_seeded():
     net = AmmTestnet()
     net.deploy_launch_pools(
@@ -422,7 +470,14 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
     path object is unchanged).
     """
     _require_int(hours, "hours", minimum=1)
+    if hours > MAX_HOURS:
+        raise Phase2Error(
+            f"hours {hours} above the declared cap {MAX_HOURS} "
+            "(five logical years); a longer claim needs a "
+            "declared window, not an unbounded run")
     _require_int(seed, "seed")
+    if abs(seed) > MAX_SEED:
+        raise Phase2Error(f"seed outside +/-{MAX_SEED}")
     if btc_shock is not None:
         try:
             shock_hour, shock_bps = btc_shock
@@ -436,6 +491,15 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                 f"btc_shock hour {shock_hour} is outside the "
                 f"{hours}-hour run")
         _require_int(shock_bps, "btc_shock bps")
+        if shock_bps == 0:
+            # Measured 2026-12-18: btc_shock=(1000, 0) silently
+            # cancelled the scheduled -20% crash (final BTC
+            # 8,352,190 -> 10,440,252 cents, liquidations 3 -> 0
+            # at 1,100 hours). A fault injection may add stress,
+            # never erase the scheduled stress it replaces.
+            raise Phase2Error(
+                "btc_shock bps must be non-zero: a zero shock "
+                "would silently cancel a scheduled move")
         if not -9_999 < shock_bps < 100_000:
             raise Phase2Error(
                 f"btc_shock bps {shock_bps} outside (-9999, 100000)")
@@ -482,10 +546,97 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         chain.mint("lp", symbol, _SYMBOL_CLASS[symbol],
                    _POSITION_VALUE_CENTS, btc_cents,
                    asset_cents[symbol])
+    # Independent conservation audit (maintenance amendment,
+    # 2026-12-18). The record used to carry only
+    # ``chain.conservation_check()`` -- the engine grading its
+    # own in/out counters, with the AMM pools outside it
+    # entirely: a probe draining 1,000 qBTC minor units from a
+    # pool on every one of 328 swaps, and one leaking half the
+    # chain treasury into the engine's own outflow counter,
+    # both still reported conservation_ok=True. The driver now
+    # keeps its own books: chain inflow recomputed from the
+    # published class targets and mint fee, every liquidation
+    # outflow rebuilt from the reported results and the
+    # pre-hour collateral, every swap's reserve/insurance
+    # movement checked against its quote (a refusal must move
+    # nothing), and the final pool equation closed per token.
+    # The engine check still runs; it is no longer the evidence.
+    chain_in = sum(
+        (Fraction(_POSITION_VALUE_CENTS)
+         * (D.CR_TARGET_BPS[_SYMBOL_CLASS[symbol]] + MINT_FEE_BPS)
+         / D.BPS / btc_cents for symbol in ALL_SYMBOLS),
+        Fraction(0))
+    if _chain_held(chain) != chain_in:
+        raise Phase2Error(
+            f"chain holds {_chain_held(chain)} qBTC after the "
+            f"mints, not the independently computed inflow "
+            f"{chain_in}")
+    chain_out = Fraction(0)
+    amm_flows = {symbol: {"in_m": 0, "in_q": 0,
+                          "out_m": 0, "out_q": 0}
+                 for symbol in ALL_SYMBOLS}
+    halted_buckets = {symbol: 0 for symbol in ALL_SYMBOLS}
+    draw_cents_total = Fraction(0)
+    haircut_cents_total = Fraction(0)
+
+    def audited_swap(symbol, direction, amount_in):
+        pool = net.pool(symbol)
+        before = (pool.reserve_m, pool.reserve_q,
+                  pool.insurance_m, pool.insurance_q)
+        try:
+            quote = net.swap(symbol, direction, amount_in)
+        except AmmError:
+            actual = (pool.reserve_m, pool.reserve_q,
+                      pool.insurance_m, pool.insurance_q)
+            if actual != before:
+                raise Phase2Error(
+                    f"refused {symbol} swap still moved the pool: "
+                    f"{before} -> {actual}") from None
+            raise
+        if quote.direction != direction \
+                or quote.amount_in != amount_in \
+                or quote.amount_out < 0 or quote.insurance_fee < 0:
+            raise Phase2Error(
+                f"{symbol} swap quote does not describe the "
+                f"requested trade: {quote!r}")
+        rm, rq, im, iq = before
+        if direction == "q_to_m":
+            expected = (rm - quote.amount_out,
+                        rq + amount_in - quote.insurance_fee,
+                        im, iq + quote.insurance_fee)
+            amm_flows[symbol]["in_q"] += amount_in
+            amm_flows[symbol]["out_m"] += quote.amount_out
+        else:
+            expected = (rm + amount_in - quote.insurance_fee,
+                        rq - quote.amount_out,
+                        im + quote.insurance_fee, iq)
+            amm_flows[symbol]["in_m"] += amount_in
+            amm_flows[symbol]["out_q"] += quote.amount_out
+        actual = (pool.reserve_m, pool.reserve_q,
+                  pool.insurance_m, pool.insurance_q)
+        if actual != expected:
+            raise Phase2Error(
+                f"{symbol} swap conservation break: pool moved "
+                f"{before} -> {actual}, its own quote allows "
+                f"only {expected}")
+        return quote
+
+    def require_accepted(accepted, hour, symbol, bad_btc_bps):
+        # Outside a scheduled bad-print hour every update this
+        # driver sends is corroborated or a +/-25 bps walk: a
+        # refusal means the scenario silently did not happen,
+        # the same fake stress the systemic halt already refuses.
+        if not accepted and bad_btc_bps is None:
+            raise Phase2Error(
+                f"oracle update for {symbol} at hour {hour} was "
+                "refused outside a scheduled bad-print hour; "
+                "the run would report stress that never landed")
+
     liquidations = full_liquidations = 0
-    modelled_draws = []      # (hour, symbol, draw_qbtc, haircut_cents)
+    modelled_draws = []      # (hour, symbol, shortfall_qbtc, haircut_cents)
     swaps_executed = swaps_refused = 0
     halts = corroborated_jumps = oversized_attempts = 0
+    oversized_executed = oversized_skipped_halted = 0
     halt_events = []
     systemic_halts = systemic_halt_lifts = 0
     systemic_halt_events = []
@@ -592,10 +743,16 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             symbol, price = pending_corroboration
             if path is not None:
                 price = path_oracle_price(symbol, hour + 1)
-            net.update_oracle(symbol, price, corroborated=True,
-                              minute=hour * 60, **btc_leg)
+            require_accepted(
+                net.update_oracle(symbol, price, corroborated=True,
+                                  minute=hour * 60, **btc_leg),
+                hour, symbol, bad_btc_bps)
             net.report_oracle_round(symbol, 10, True)
             net.report_oracle_round(symbol, 10, True)
+            if bad_btc_bps is None and net.pool(symbol).halted:
+                raise Phase2Error(
+                    "two clean oracle rounds did not lift the "
+                    f"{symbol} halt at hour {hour}")
             corroborated_this_hour = symbol
             pending_corroboration = None
 
@@ -603,12 +760,19 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             pool = net.pool(symbol)
             if symbol == halt_symbol:
                 attempted = _moved_price(pool.oracle_price, 1_200)
-                if not net.update_oracle(symbol, attempted,
-                                         minute=hour * 60,
-                                         **btc_leg):
-                    halts += 1
-                    halt_events.append((hour, symbol))
-                    pending_corroboration = (symbol, attempted)
+                if net.update_oracle(symbol, attempted,
+                                     minute=hour * 60, **btc_leg):
+                    # An uncorroborated +12% print that sails
+                    # through is a breaker failure, not a calm
+                    # hour to report (the systemic scenario
+                    # already refused its own silent no-show).
+                    raise Phase2Error(
+                        f"scheduled uncorroborated +12% print for "
+                        f"{symbol} at hour {hour} was accepted; "
+                        "the breaker did not trip")
+                halts += 1
+                halt_events.append((hour, symbol))
+                pending_corroboration = (symbol, attempted)
                 continue
             if symbol == corroborated_this_hour:
                 continue
@@ -616,16 +780,16 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                 # Path moves are corroborated by construction:
                 # a BTC crash reprices every pool's qBTC oracle
                 # at once, and the pool recentres on it.
-                net.update_oracle(
+                require_accepted(net.update_oracle(
                     symbol, path_oracle_price(symbol, hour + 1),
                     corroborated=True, minute=hour * 60,
-                    **btc_leg)
+                    **btc_leg), hour, symbol, bad_btc_bps)
                 continue
             if jump is not None and symbol == jump[0]:
-                net.update_oracle(
+                require_accepted(net.update_oracle(
                     symbol, _moved_price(pool.oracle_price, jump[1]),
                     corroborated=True, minute=hour * 60,
-                    **btc_leg)
+                    **btc_leg), hour, symbol, bad_btc_bps)
                 corroborated_jumps += 1
                 continue
             bps = rng.randint(-_WALK_BPS, _WALK_BPS)
@@ -634,9 +798,10 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
             # on a bad-print hour every pool still gets the
             # update, so the systemic trip is judged venue-wide.
             if bps or bad_btc_bps is not None:
-                net.update_oracle(
+                require_accepted(net.update_oracle(
                     symbol, _moved_price(pool.oracle_price, bps),
-                    minute=hour * 60, **btc_leg)
+                    minute=hour * 60, **btc_leg),
+                    hour, symbol, bad_btc_bps)
 
         if bad_btc_bps is not None:
             # The scheduled bad print must actually latch the
@@ -671,7 +836,7 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
                 amount_m = Fraction(value_q) / pool.oracle_price
                 amount_in = amount_m.numerator // amount_m.denominator
             try:
-                net.swap(symbol, direction, amount_in)
+                audited_swap(symbol, direction, amount_in)
                 swaps_executed += 1
             except AmmError:
                 swaps_refused += 1
@@ -680,12 +845,20 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         # guard must refuse, counted rather than hidden.
         oversized_symbol = _OVERSIZED_ATTEMPTS.get(hour)
         if oversized_symbol is not None \
-                and not net.pool(oversized_symbol).halted:
+                and net.pool(oversized_symbol).halted:
+            oversized_skipped_halted += 1
+        elif oversized_symbol is not None:
             oversized_attempts += 1
             try:
-                net.swap(oversized_symbol, "q_to_m",
-                         net.pool(oversized_symbol).reserve_q)
+                audited_swap(oversized_symbol, "q_to_m",
+                             net.pool(oversized_symbol).reserve_q)
                 swaps_executed += 1
+                # Named, never lumped into ordinary flow: the
+                # guard may legitimately allow a corrective
+                # trade under "no worse than before", but a
+                # full-reserve swap executing is evidence the
+                # record must show, not a calm swap count.
+                oversized_executed += 1
             except AmmError:
                 swaps_refused += 1
 
@@ -708,24 +881,123 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         # leg was fed to the pools) and let keepers act.
         btc_cents = next_btc_cents
         asset_cents = next_asset_cents
+        held_before = _chain_held(chain)
+        collateral_before = {pid: pos.collateral for pid, pos
+                             in chain.positions.items()}
+        debt_before = {pid: pos.debt_units * asset_cents[pos.symbol]
+                       for pid, pos in chain.positions.items()}
+        liquidatable_before = {
+            pid for pid, pos in chain.positions.items()
+            if _at_or_below_line(pos, btc_cents,
+                                 asset_cents[pos.symbol])}
+        hour_out = Fraction(0)
         for result in chain.liquidate_all(
                 {s: (btc_cents, asset_cents[s])
                  for s in ALL_SYMBOLS}):
             liquidations += 1
             full_liquidations += bool(result["full"])
+            pid = result["pid"]
+            if pid not in liquidatable_before:
+                raise Phase2Error(
+                    f"liquidation of position {pid} at hour "
+                    f"{hour} that was above its class line")
+            keeper_qbtc = result["keeper_cents"] / btc_cents
+            hour_out += keeper_qbtc \
+                + result["draw_cents"] / btc_cents
+            if result["full"]:
+                # Collateral above the keeper share returns to
+                # the owner; the result dict does not carry it,
+                # so the driver rebuilds it from the pre-hour
+                # collateral instead of trusting a counter.
+                hour_out += max(Fraction(0),
+                                collateral_before[pid] - keeper_qbtc)
+                expected_shortfall = max(
+                    Fraction(0), debt_before[pid]
+                    - collateral_before[pid] * btc_cents)
+                if result["draw_cents"] + result["haircut_cents"] \
+                        != expected_shortfall:
+                    raise Phase2Error(
+                        f"full liquidation of {pid} at hour {hour}: "
+                        f"draw + haircut "
+                        f"{result['draw_cents'] + result['haircut_cents']} "
+                        f"cents is not the independently computed "
+                        f"shortfall {expected_shortfall}")
             shortfall_cents = (result["draw_cents"]
                                + result["haircut_cents"])
+            draw_cents_total += result["draw_cents"]
+            haircut_cents_total += result["haircut_cents"]
             if shortfall_cents > 0:
-                draw_qbtc = shortfall_cents / btc_cents
+                # The criterion is fed the whole shortfall, so a
+                # pure haircut on an empty fund still fails it;
+                # the record's draw/haircut totals keep the two
+                # apart (the tuple element is the shortfall in
+                # qBTC, not the fund's share alone).
+                shortfall_qbtc = shortfall_cents / btc_cents
                 criterion.record_insurance_draw(
-                    hour, result["symbol"], draw_qbtc)
+                    hour, result["symbol"], shortfall_qbtc)
                 modelled_draws.append(
-                    (hour, result["symbol"], draw_qbtc,
+                    (hour, result["symbol"], shortfall_qbtc,
                      result["haircut_cents"]))
+        if _chain_held(chain) != held_before - hour_out:
+            raise Phase2Error(
+                f"chain conservation break at hour {hour}: held "
+                f"{held_before} -> {_chain_held(chain)} qBTC, "
+                f"the reported liquidations account for "
+                f"{hour_out} of outflow")
+        chain_out += hour_out
+        for pid, pos in chain.positions.items():
+            if _at_or_below_line(pos, btc_cents,
+                                 asset_cents[pos.symbol]):
+                raise Phase2Error(
+                    f"keeper pass at hour {hour} left position "
+                    f"{pid} ({pos.symbol}) at or below its "
+                    "liquidation line; a skipped liquidation "
+                    "must not read as a calm book")
 
+        for symbol in ALL_SYMBOLS:
+            if net.pool(symbol).halted:
+                # A halted bucket is observed against a stale
+                # oracle with trading stopped. The criterion's
+                # words do not exclude it, so the verdict is
+                # unchanged -- but the record now says how many
+                # of its "clean" buckets were halted, instead
+                # of letting them read as live peg evidence.
+                halted_buckets[symbol] += 1
         criterion.observe(hour, net.observe(hour))
 
     verdict = criterion.verdict()
+    amm_conservation = {}
+    for symbol in ALL_SYMBOLS:
+        pool = net.pool(symbol)
+        flows = amm_flows[symbol]
+        seeded_m = _SEED_M
+        seeded_q = int(_PRICES[symbol] * _SEED_M)
+        swept_m, swept_q = swept_per_symbol[symbol]
+        if seeded_m + flows["in_m"] != (pool.reserve_m
+                                        + pool.insurance_m
+                                        + swept_m + flows["out_m"]) \
+                or seeded_q + flows["in_q"] != (pool.reserve_q
+                                                + pool.insurance_q
+                                                + swept_q
+                                                + flows["out_q"]):
+            raise Phase2Error(
+                f"{symbol} pool does not conserve over the run: "
+                f"seeded ({seeded_m}, {seeded_q}), flows {flows}, "
+                f"swept {(swept_m, swept_q)}, final reserves "
+                f"{(pool.reserve_m, pool.reserve_q)}, insurance "
+                f"{(pool.insurance_m, pool.insurance_q)}")
+        amm_conservation[symbol] = {
+            "seeded_m": seeded_m, "seeded_q": seeded_q, **flows,
+            "swept_m": swept_m, "swept_q": swept_q,
+            "reserve_m": pool.reserve_m,
+            "reserve_q": pool.reserve_q,
+            "insurance_m": pool.insurance_m,
+            "insurance_q": pool.insurance_q}
+    chain_held = _chain_held(chain)
+    if chain_in != chain_held + chain_out:
+        raise Phase2Error(
+            f"chain does not conserve over the run: in "
+            f"{chain_in}, held {chain_held}, out {chain_out}")
     return {
         "verdict": verdict,
         "hours": hours,
@@ -745,6 +1017,9 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         "final_btc_breaker_halt": net.btc_breaker_halt(),
         "corroborated_jumps": corroborated_jumps,
         "oversized_attempts": oversized_attempts,
+        "oversized_executed": oversized_executed,
+        "oversized_skipped_halted": oversized_skipped_halted,
+        "halted_buckets": dict(halted_buckets),
         "insurance_sweeps": insurance_sweeps,
         "insurance_swept_per_symbol": {
             s: tuple(swept_per_symbol[s]) for s in ALL_SYMBOLS},
@@ -766,5 +1041,16 @@ def run_emulated_phase2(hours=REQUIRED_HOURS, seed=DEFAULT_SEED,
         "final_btc_cents": btc_cents,
         "final_asset_cents": dict(asset_cents),
         "price_path": path.summary() if path is not None else None,
-        "conservation_ok": chain.conservation_check(),
+        "insurance_draw_cents_total": draw_cents_total,
+        "haircut_cents_total": haircut_cents_total,
+        # Amounts, not only a boolean: a judge can re-close
+        # in == held + out and each pool equation from the
+        # record. The boolean is the driver's independent
+        # audit above AND the engine's own counter check.
+        "conservation": {
+            "chain_in_qbtc": chain_in,
+            "chain_held_qbtc": chain_held,
+            "chain_out_qbtc": chain_out,
+            "amm": amm_conservation},
+        "conservation_ok": chain.conservation_check() is True,
     }

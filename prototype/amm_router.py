@@ -70,7 +70,7 @@ from dataclasses import dataclass
 from itertools import combinations
 
 from amm import (DEFAULT_MAX_DEVIATION_BPS, PROTOCOL_MAX_DEVIATION_BPS,
-                 AmmError, _require_int)
+                 AmmError, _depeg_guard_refuses, _require_int)
 from amm_ranges import RangePool
 
 
@@ -224,9 +224,14 @@ class TierRouter:
             quote = pool.quote(direction, amount_in)
         except AmmError as exc:
             return None, str(exc)
-        before = abs(pool.deviation_bps())
+        # Signed guard shared with amm.py (2026-12-18): a leg
+        # that flips the peg to the other side beyond the cap
+        # is ineligible here exactly as swap() refuses it, so
+        # the router never quotes a leg execution would reject.
         after = abs(quote.deviation_after_bps)
-        if after > max_deviation_bps and after > before:
+        if _depeg_guard_refuses(pool.deviation_bps(),
+                                quote.deviation_after_bps,
+                                max_deviation_bps):
             return None, (
                 f"depeg guard: post-trade deviation "
                 f"{float(after):.1f} bps exceeds "

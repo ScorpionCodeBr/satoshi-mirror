@@ -275,5 +275,26 @@ class TestAdversarialMaintenance20261218(unittest.TestCase):
         self.assertEqual(router.pool(1).fee_tier_bps, 1)
 
 
+
+class TestSignedDepegGuard20261218(unittest.TestCase):
+    """A peg-flipping leg is ineligible, not quoted (2026-12-18).
+
+    Same hand numbers as the ranges probe: spot -481.9 bps,
+    80,000 q would land +294.4 bps. The old absolute rule made
+    the leg eligible here while swap() -- once signed -- would
+    refuse it; quote and execution must agree.
+    """
+
+    def test_peg_flip_leg_has_no_route(self):
+        pool = make_pool(5)
+        pool.update_oracle(Fraction(205, 100), corroborated=True)
+        self.assertLess(pool.deviation_bps(), -481)
+        router = TierRouter([pool])
+        with self.assertRaises(AmmError) as caught:
+            router.quote("q_to_m", 80_000)
+        self.assertIn("depeg guard", str(caught.exception))
+        # Same-side correction still routes.
+        self.assertGreater(router.quote("q_to_m", 20_000).amount_out, 0)
+
 if __name__ == "__main__":
     unittest.main()

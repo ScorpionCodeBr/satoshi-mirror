@@ -553,5 +553,78 @@ class TestRouter(unittest.TestCase):
         self.assertEqual(routed.path, "redeem")
 
 
+class TestAdversarialMaintenance20261218Core(unittest.TestCase):
+    """AMM core probe, 2026-12-18: signed guard, honest router.
+
+    Hand numbers: concentration 1, 1,000,000/1,000,000 at
+    oracle 1, corroborated oracle 1.05 leaves spot -476.2 bps
+    (recentring cannot express it with no virtual depth).
+    Buying 48,000 q used to land at +459.8 bps and pass,
+    because 459.8 < 476.2 in absolute value.
+    """
+
+    def _off_peg(self):
+        pool = AmmPool("mSPY", Fraction(1), concentration=1)
+        pool.add_liquidity("lp", 1_000_000, 1_000_000)
+        pool.update_oracle(Fraction(105, 100), corroborated=True)
+        self.assertLess(pool.deviation_bps(), -476)
+        return pool
+
+    def test_corrective_exemption_cannot_flip_the_peg(self):
+        pool = self._off_peg()
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 48_000)  # would land +459.8 bps
+        self.assertEqual((pool.reserve_m, pool.reserve_q),
+                         (1_000_000, 1_000_000))
+
+    def test_same_side_correction_and_crossing_within_cap_pass(self):
+        pool = self._off_peg()
+        pool.swap("q_to_m", 10_000)      # still far under, same side
+        self.assertLess(pool.deviation_bps(), -100)
+        pool = self._off_peg()
+        pool.swap("q_to_m", 26_000)      # crosses, lands +25.3 bps
+        self.assertGreater(pool.deviation_bps(), 0)
+        self.assertLessEqual(pool.deviation_bps(), 100)
+
+    def test_router_never_names_a_guard_refused_amm(self):
+        # Seeded exactly 100 bps under the oracle: 200,000 q
+        # quotes 99,950 m on the AMM (mint: 99,900) but lands
+        # +100.9 bps, so swap() refuses it. The router used to
+        # name the AMM anyway.
+        pool = AmmPool("mSPY", Fraction(2), concentration=10)
+        pool.add_liquidity("lp", 1_000_000, 1_980_000)
+        routed = quote_router(pool, "q_to_m", 200_000)
+        self.assertEqual(routed.amm_quote.amount_out, 99_950)
+        self.assertEqual(routed.path, "mint")
+        self.assertEqual(routed.amount_out, 99_900)
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 200_000)
+
+    def test_halted_mint_is_refused_redeem_stays_open(self):
+        # Section 5.3 halts minting and trading; redemption
+        # never halts. The router used to quote a 49,950 mint
+        # straight through a latched breaker.
+        pool = make_pool()
+        pool.update_oracle(Fraction(23, 10))  # trips breaker
+        self.assertTrue(pool.halted)
+        with self.assertRaises(AmmError):
+            quote_router(pool, "q_to_m", 100_000)
+        self.assertEqual(quote_router(pool, "m_to_q", 100_000).path,
+                         "redeem")
+
+    def test_garbage_direction_and_all_dust_route_refused(self):
+        pool = make_pool()
+        with self.assertRaises(AmmError):
+            backstop_out("SELL_EVERYTHING", 100_000, PRICE)
+        with self.assertRaises(AmmError):
+            quote_router(pool, "SELL_EVERYTHING", 100_000)
+        with self.assertRaises(AmmError):
+            quote_router(pool, "q_to_m", 1)  # every path pays 0
+
+    def test_remove_liquidity_malformed_provider_is_amm_error(self):
+        pool = make_pool()
+        with self.assertRaises(AmmError):
+            pool.remove_liquidity(["lp1"], 1)
+
 if __name__ == "__main__":
     unittest.main()

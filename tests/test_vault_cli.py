@@ -178,6 +178,15 @@ def _binary_or_none():
     return None
 
 
+def _close_pipes(proc):
+    # Popen tests that hold stdin open on purpose left
+    # stdout/stderr unclosed: ResourceWarnings in the suite
+    # output a manual-only user reads as a failure.
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
+
+
 @unittest.skipUnless(_binary_or_none(), "mirror-vault binary not built")
 class TestMirrorVaultCli(unittest.TestCase):
     def run_cli(self, args, stdin):
@@ -650,6 +659,7 @@ class TestMirrorVaultCli(unittest.TestCase):
             stderr = proc.stderr.read()
             self.assertEqual(proc.returncode, 2, args)
             self.assertIn("usage: mirror-vault", stderr, args)
+            _close_pipes(proc)
 
     def test_canonical_integer_spelling_gate(self):
         # The Python CLIs refuse non-canonical integer spellings,
@@ -715,6 +725,7 @@ class TestMirrorVaultCli(unittest.TestCase):
             proc.stdin.close()
             self.assertEqual(proc.returncode, 2, args)
             self.assertEqual(proc.stdout.read(), "", args)
+            _close_pipes(proc)
 
     def test_canonical_vault_id_spelling_gate(self):
         # The vault id enters the mint/burn signed message as
@@ -760,6 +771,7 @@ class TestMirrorVaultCli(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(proc.stdout.read(), "")
         self.assertIn("lowercase hex", proc.stderr.read())
+        _close_pipes(proc)
 
     def test_refused_argv_values_never_read_stdin(self):
         # Mode/arity, integer spelling and the vault id were
@@ -815,6 +827,7 @@ class TestMirrorVaultCli(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, args)
             self.assertEqual(proc.stdout.read(), "", args)
             self.assertIn(wording, proc.stderr.read(), args)
+            _close_pipes(proc)
 
     def test_amount_domains_refused_before_stdin(self):
         # Spelling and shape were judged before stdin, but the
@@ -866,6 +879,7 @@ class TestMirrorVaultCli(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, args)
             self.assertEqual(proc.stdout.read(), "", args)
             self.assertIn(wording, proc.stderr.read(), args)
+            _close_pipes(proc)
 
     def test_valid_argv_values_still_reach_signing(self):
         # The pre-stdin gate must not refuse the happy path:
@@ -884,6 +898,44 @@ class TestMirrorVaultCli(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("lock to self", proc.stderr)
 
+
+
+class TestStatusShapeGate20261218(unittest.TestCase):
+    """Shape-corrupt books refuse by name, never traceback.
+
+    Hidden-client probe 2026-12-18: a stateless vault raised
+    KeyError, vaults as list/string and a null vault or int log
+    raised AttributeError, and seq="9" exited 0 unflagged.
+    Values the audit can judge (negative/fractional accounting)
+    stay flagged in status, not refused -- pinned elsewhere.
+    """
+
+    def test_shape_corrupt_books_are_ledger_error(self):
+        cases = [
+            {"vaults": {"a" * 64: {}}},
+            {"vaults": {"a" * 64: None}},
+            {"vaults": []},
+            {"vaults": "x"},
+            {"log": [1, 2]},
+            {"log": "x"},
+            {"seq": "9"},
+            {"seq": -1},
+            {"seq": True},
+            {"synthetic_supply_cents": "100"},
+        ]
+        for patch in cases:
+            led = ledger.Ledger()
+            led.state.update(patch)
+            with self.assertRaises(ledger.LedgerError, msg=repr(patch)):
+                led.status()
+
+    def test_clean_and_value_corrupt_books_still_audit(self):
+        led = ledger.Ledger()
+        self.assertEqual(led.status()["vaults"], {})
+        led.state["insurance_fund_cents"] = 10.5
+        self.assertEqual(
+            led.status()["non_integer_accounting_fields"],
+            ["insurance_fund_cents"])
 
 if __name__ == "__main__":
     unittest.main()

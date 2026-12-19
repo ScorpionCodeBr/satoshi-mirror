@@ -114,6 +114,7 @@ print IS the adjusted print, and the adjustment gap is 0.00,
 as with mBOVA11.
 """
 
+import math
 import sys
 
 # ---------------------------------------------------------------- rates
@@ -370,6 +371,23 @@ def mint_redeem_round_trip(amount):
     return amount * MINT_FEE + amount * REDEEM_FEE
 
 
+def _check_vol(vol_90d):
+    """A volatility print is a finite, non-negative number.
+
+    NaN compared False against the band in both directions, so
+    a missing print read as "confirmed" Class A; a negative
+    print read as calm. Missing evidence is refused, never
+    judged as a clean window.
+    """
+    if isinstance(vol_90d, bool) \
+            or not isinstance(vol_90d, (int, float)) \
+            or not math.isfinite(vol_90d) or vol_90d < 0:
+        raise ValueError(
+            f"volatility print must be finite and >= 0, "
+            f"got {vol_90d!r}")
+    return vol_90d
+
+
 def class_for_vol(vol_90d):
     """Class implied by 90-day realized volatility (annualized).
 
@@ -377,7 +395,7 @@ def class_for_vol(vol_90d):
     (Class C is assigned on other grounds — small-cap, emerging,
     commodity — not by this band alone.)
     """
-    return "A" if vol_90d <= CLASS_A_VOL_MAX else "B"
+    return "A" if _check_vol(vol_90d) <= CLASS_A_VOL_MAX else "B"
 
 
 def review_class(prints, current="A"):
@@ -390,21 +408,56 @@ def review_class(prints, current="A"):
     asset in B moves back to A only after two consecutive prints at
     or below the band; one print inside is not enough.
     Returns (cls, status): ("A", "confirmed"), ("A", "watch"),
-    ("B", "reclassified") or ("B", "unchanged").
-    """
-    above = [p > CLASS_A_VOL_MAX for p in prints]
-    if current == "A":
-        if len(above) >= 2 and above[-1] and above[-2]:
-            return ("B", "reclassified")
-        if above and above[-1]:
-            return ("A", "watch")
-        return ("A", "confirmed")
-    if len(above) >= 2 and not above[-1] and not above[-2]:
-        return ("A", "restored")
-    return ("B", "unchanged")
+    ("A", "restored"), ("B", "reclassified") or ("B", "unchanged").
 
+    The whole history is walked in order (maintenance amendment,
+    2026-12-18). Judging only the last two prints erased a
+    reclassification that had already happened: [0.42, 0.42, 0.39]
+    from A returned ("A", "confirmed") although the second print
+    moved the asset to B and one calm print cannot restore it, and
+    [0.39, 0.38, 0.42] from B returned ("B", "unchanged") although
+    it had been restored to A and then put on watch.
+    """
+    if current not in ("A", "B"):
+        raise ValueError(
+            f"current class must be 'A' or 'B' (C is structural, "
+            f"not a volatility verdict), got {current!r}")
+    prints = [_check_vol(print_) for print_ in prints]
+    if not prints:
+        raise ValueError(
+            "no volatility prints: an unobserved asset has no "
+            "review verdict, not a confirmed one")
+    cls = current
+    streak = 0            # consecutive prints against the class
+    moved_to = None       # last class a transition landed in
+    for print_ in prints:
+        above = print_ > CLASS_A_VOL_MAX
+        if above == (cls == "A"):
+            streak += 1
+            if streak >= 2:
+                cls = "B" if cls == "A" else "A"
+                moved_to = cls
+                streak = 0
+        else:
+            streak = 0
+    if cls == "A":
+        if streak:
+            return ("A", "watch")
+        return ("A", "restored" if moved_to == "A" else "confirmed")
+    return ("B", "reclassified" if moved_to == "B" else "unchanged")
 
 if __name__ == "__main__":
+    if not __debug__:
+        # Every verification below is an assert, and -O strips
+        # asserts: ``python3 -O simulate.py`` printed the same
+        # tables and exited 0 having verified nothing
+        # (measured 2026-12-18, byte-identical output). Refuse
+        # rather than let an unverified run pass as the gate.
+        print("simulate: refusing to run under -O/-OO, which "
+              "strips the asserts that verify every number "
+              "below; run plain python3 simulate.py",
+              file=sys.stderr)
+        raise SystemExit(2)
     # No-argument gate: until 2026-12-14 every argument was
     # silently ignored -- ``--help`` ran the full simulation
     # and exited 0, so a script passing a flag it believed
@@ -440,7 +493,7 @@ if __name__ == "__main__":
             print(f"   BTC {btc:+.0%}  asset {ast:+.0%}: CR {cr1*100:6.2f}%  {status}")
         print()
     # Asserts: the headline rows quoted in the whitepaper.
-    assert abs(cr_after(2.00, -0.25, 0.00) - 1.50) < 1e-9   # 200% survives -25% exactly at the line
+    assert abs(cr_after(2.00, -0.25, 0.00) - 1.50) < 1e-9   # -25% lands 200% exactly ON the line: liquidated, the line is inclusive
     assert abs(cr_after(2.00, -0.33, 0.00) - 1.34) < 1e-9   # -33% needs top-up / liquidation
     assert abs(cr_after(2.00, -0.50, 0.10) - 0.9090909091) < 1e-9  # -50% BTC + 10% asset = 90.91%
     assert abs(cr_after(1.80, -0.10, 0.00) - 1.62) < 1e-9
@@ -509,9 +562,14 @@ if __name__ == "__main__":
           f"via AMM swaps: R$ {2 * mirror_swap:.2f}")
     print(f"    no brokerage, no custody fee, settlement ~2 s vs T+2 on B3")
     print("    Honest note: B3 exchange fees alone (R$ 6.50) are LOWER than Mirror "
-          "fees (R$ 10-20). Mirror wins on a winning trade because of the R$ 150 "
-          "IR on the gain, and on 24/7 access, self-custody and instant settlement — "
-          "not on the exchange fee line. On a zero-gain trade B3 is cheaper on fees.")
+          "fees (R$ 10-20), on a winning trade as on a zero-gain one. The "
+          "R$ 156.50 above is fees PLUS the R$ 150 IR on the gain; the Mirror "
+          "R$ 10-20 is fees alone, before whatever tax applies to the same "
+          "gain there — the two totals are not comparable, and no tax saving "
+          "is claimed or measured here. If the same R$ 150 applied, Mirror "
+          "would total R$ 160-170, MORE than the incumbent. Mirror's case is 24/7 "
+          "access, self-custody and instant settlement, not the fee or tax "
+          "line.")
     print("    An on-chain swap levies no brokerage withholding, but it does NOT "
           "remove tax/reporting duties where you live. Not tax advice.")
     assert abs(b3_fee_one_way - 3.25) < 1e-9
@@ -521,6 +579,10 @@ if __name__ == "__main__":
     assert abs(mirror_mint - 10.00) < 1e-9
     assert abs(mirror_swap - 5.00) < 1e-9
     assert abs(mint_redeem_round_trip(10_000.0) - 20.00) < 1e-9
+    # Same-tax ruler: fees plus the same R$ 150 gain tax on both
+    # sides leaves Mirror dearer, never cheaper.
+    assert 2 * mirror_swap + ir_on_1000_gain > b3_round_trip + ir_on_1000_gain
+    assert abs(mint_redeem_round_trip(10_000.0) + ir_on_1000_gain - 170.00) < 1e-9
 
     # ---------------------------------------------------------- (d) insurance
     print("\n== (d) Insurance fund (WHITEPAPER.md section 10) ==")

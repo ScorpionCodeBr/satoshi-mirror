@@ -358,5 +358,92 @@ class TestFirstSixWaves(unittest.TestCase):
         self.assertIsNone(net.waves()["next_wave"])
 
 
+class TestAdversarialMaintenance20261218Testnet(unittest.TestCase):
+    """Venue probe, 2026-12-18: pool-hopping, silence, LP cost."""
+
+    def test_btc_crash_reported_through_another_pool_still_trips(self):
+        # The BTC reference was per pool: pre-crash print via
+        # mSPY, -20% print via mAAPL (no reference of its own),
+        # and the system-wide breaker never tripped.
+        net = make_testnet()
+        self.assertTrue(net.update_oracle(
+            "mSPY", Fraction(2), btc_usd_cents=10_000_000))
+        self.assertFalse(net.update_oracle(
+            "mAAPL", Fraction(1), btc_usd_cents=8_000_000))
+        self.assertIsNotNone(net.btc_breaker_halt())
+        for symbol in LAUNCH_SYMBOLS:
+            self.assertTrue(net.pool(symbol).halted)
+            with self.assertRaises(AmmError):
+                net.swap(symbol, "q_to_m", 10_000)
+            # Exit never halts.
+            net.remove_liquidity(symbol, "lp", 1)
+
+    def test_depeg_criterion_cannot_pass_on_even_ticks(self):
+        # 9,950 bps off peg at every observation, observed on
+        # even ticks only: the longest observed stretch is 1,
+        # but the criterion must not pass on the silence.
+        net = AmmTestnet()
+        net.deploy("mSPY", Fraction(2))
+        net.add_liquidity("mSPY", "lp", 1_000_000, 2_000_000)
+        net.update_oracle("mSPY", Fraction(400), corroborated=True)
+        for tick in range(0, 200, 2):
+            net.observe(tick)
+        report = net.depeg_report(max_stretch_ticks=1)
+        self.assertEqual(
+            report["per_symbol"]["mSPY"]["longest_depeg_stretch"], 1)
+        self.assertEqual(
+            report["per_symbol"]["mSPY"]["missing_ticks"], 99)
+        self.assertFalse(report["criterion_met"])
+
+    def test_pool_seeded_late_cannot_pass_on_its_slice(self):
+        net = AmmTestnet()
+        net.deploy("mSPY", Fraction(2))
+        net.deploy("mAAPL", Fraction(1))
+        net.add_liquidity("mSPY", "lp", 1_000_000, 2_000_000)
+        for tick in range(5):
+            net.observe(tick)
+        net.add_liquidity("mAAPL", "lp", 1_000_000, 1_000_000)
+        net.observe(5)
+        report = net.depeg_report(max_stretch_ticks=0)
+        self.assertEqual(
+            report["per_symbol"]["mAAPL"]["missing_ticks"], 5)
+        self.assertFalse(report["criterion_met"])
+
+    def test_cross_rollback_never_copies_the_lp_book(self):
+        # Rollback snapshots the six scalar fields a swap can
+        # assign; the shares dict is the same object after a
+        # refused cross trade (a deep copy per trade made the
+        # path O(LPs): ~240 ms at 50,000 LPs/pool, measured),
+        # and reserves/insurance/residues restore exactly.
+        net = make_testnet()
+        net.swap("mSPY", "m_to_q", 12_345)  # residues non-trivial
+        src, dst = net.pool("mSPY"), net.pool("mAAPL")
+        shares = (src.shares, dst.shares)
+        before = [(p.reserve_m, p.reserve_q, p.insurance_m,
+                   p.insurance_q, p._insurance_residue_m,
+                   p._insurance_residue_q) for p in (src, dst)]
+        with self.assertRaises(AmmError):
+            net.swap_cross("mSPY", "mAAPL", 10_000,
+                           min_out=10 ** 12)
+        self.assertIs(src.shares, shares[0])
+        self.assertIs(dst.shares, shares[1])
+        self.assertEqual(
+            [(p.reserve_m, p.reserve_q, p.insurance_m,
+              p.insurance_q, p._insurance_residue_m,
+              p._insurance_residue_q) for p in (src, dst)], before)
+        # Quote is still the execution, LP book untouched.
+        quoted = net.quote_cross("mSPY", "mAAPL", 10_000)
+        self.assertEqual(net.swap_cross("mSPY", "mAAPL", 10_000),
+                         quoted)
+
+    def test_malformed_symbol_and_prices_are_amm_errors(self):
+        net = AmmTestnet()
+        with self.assertRaises(AmmError):
+            net.deploy(["mSPY"], Fraction(2))
+        with self.assertRaises(AmmError):
+            net.pool(["mSPY"])
+        with self.assertRaises(AmmError):
+            net.deploy_launch_pools(5)
+
 if __name__ == "__main__":
     unittest.main()

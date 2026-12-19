@@ -551,8 +551,8 @@ mSPY +10% → CR 90.91%, fund draw US$ 499.50, haircut US$ 500.42,
 vault DEFAULTED. Crafted attestations and test keys; nothing
 here touches a chain. The demo prints the full ledger status
 JSON before/after (long audit lists — that is the evidence,
-not an error); the three numbers above are in the after-mint
-shock summary. `synthetic_supply_cents: 999000` after the
+not an error); the three numbers above are in the after-shock
+summary ("after simultaneous shock"), not the after-mint one. `synthetic_supply_cents: 999000` after the
 US$ 10,000 mint is the 0.10% mint fee netted out
 (US$ 10,000 − US$ 10 fee = US$ 9,990 of supply).
 

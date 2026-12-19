@@ -29,7 +29,7 @@ Emitir **US$ 10.000 de mAAPL a 200% de colateral**: travar **0,421053 BTC** (20.
 | BTC −33%, ativo parado | 134,00% — reforce ou seja liquidado |
 | BTC −50%, ativo +10% | 90,91% — subcolateralizado; o fundo de seguro paga a diferença |
 
-Preços ilustrativos datados de 8 de dezembro de 2026. Negociar tokens on-chain não remove obrigações fiscais ou de declaração onde você vive; isto não é consultoria tributária.
+Preços ilustrativos datados de 8 de dezembro de 2026. Custo, na mesma régua (corrigido em 2026-12-18): as taxas de bolsa da rota tradicional (R$ 6,50 ida e volta em R$ 10.000) são *menores* que as do Mirror (R$ 10–20, AMM sem slippage); com o mesmo imposto de R$ 150 sobre um ganho de R$ 1.000 dos dois lados, R$ 156,50 contra R$ 160–170 — nenhuma economia de imposto é prometida ou medida, e o próprio imposto é condicional (dependendo do total de vendas de ações no mês e das regras vigentes, uma venda desse tamanho pode até cair na isenção mensal de vendas pequenas de ações). O caso do Mirror é acesso 24/7, autocustódia e liquidação em segundos, não a linha de taxa ou imposto. Negociar tokens on-chain não remove obrigações fiscais ou de declaração onde você vive; isto não é consultoria tributária.
 
 ## qBTC — o embrulho resistente a quântica
 
@@ -41,7 +41,7 @@ Confiança minimizada, não 100% sem confiança: restam o conjunto de oráculos 
 
 ## Rodar (quickstart)
 
-Pré-requisitos: Python 3.12+ (só biblioteca padrão; nada para instalar com pip). A demo de choque e o protótipo também precisam de Rust/cargo (verificado com Rust 1.100.1; instale via <https://rustup.rs> — o rustup põe o cargo em `~/.cargo/bin`, que um shell novo pode não ter no `PATH`). Na primeira compilação o cargo baixa as crates fixadas em `prototype/Cargo.lock` (rede necessária uma vez; testado de um cache vazio em 2026-12-17).
+Pré-requisitos: Linux ou macOS (a CLI do ledger usa trava de arquivo e aberturas não bloqueantes do Unix; no Windows use WSL — Windows nativo não é suportado nem testado), Python 3.12+ (só biblioteca padrão; nada para instalar com pip). A primeira compilação do cargo leva minutos e centenas de megabytes de crates e saída de compilação, uma vez; as seguintes são rápidas. A demo de choque e o protótipo também precisam de Rust/cargo (verificado com Rust 1.100.1; instale via <https://rustup.rs> — o rustup põe o cargo em `~/.cargo/bin`, que um shell novo pode não ter no `PATH`). Na primeira compilação o cargo baixa as crates fixadas em `prototype/Cargo.lock` (rede necessária uma vez; testado de um cache vazio em 2026-12-17).
 
 ```bash
 python3 simulate.py                  # referência matemática, segundos, só stdlib
@@ -53,7 +53,7 @@ python3 -m unittest tests.test_runbook tests.test_simulate
 python3 -m unittest discover -s tests -v
 ```
 
-1.315 testes Python em 35 módulos e 72 testes Rust do cofre. Sem fundos reais; o protótipo usa só moedas de teste da Signet.
+1.350 testes Python em 36 módulos e 72 testes Rust do cofre. Sem fundos reais; o protótipo usa só moedas de teste da Signet.
 
 ## Documentos
 

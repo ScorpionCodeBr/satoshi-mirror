@@ -32,9 +32,11 @@ cannot express:
   depeg guard, slippage, exhausted range) the first leg is
   rolled back exactly, reserves and insurance accumulators
   included. A half-executed cross trade would strand the
-  trader in qBTC they never asked to hold. ``quote_cross``
-  runs the same two legs on deep copies, so the quote is the
-  execution, not an approximation of it.
+  trader in qBTC they never asked to hold.  ``quote_cross``
+  runs the same two legs on shallow copies (a swap assigns
+  only scalar fields), so the quote is the execution, not an
+  approximation of it, and its cost does not grow with the
+  LP count.
 - **One insurance sweep.** Each pool skims its 20% fee share
   into its own accumulator (``amm.py``); the deployment
   sweeps all pools in one call and reports per-symbol amounts
@@ -53,7 +55,8 @@ cannot express:
   halted pool still observes: trading cannot correct its
   spot, and an uncorrected off-peg spot is exactly the depeg
   the criterion exists to catch. Ticks must not run backwards, and a skipped tick
-  breaks a stretch (unobserved time proves nothing).
+  breaks a stretch and fails the criterion outright
+  (unobserved time proves nothing, in any position).
 
 - **Wave-gated expansion to the first six.** The roadmap's
   next Phase 2 step is the first six assets live (mSPY,
@@ -132,6 +135,7 @@ class AmmTestnet:
         self.pools = {}
         self._observations = {}   # symbol -> list[(tick, abs_dev_bps)]
         self._last_tick = None
+        self._first_tick = None
 
     @property
     def systemic_btc_halt(self):
@@ -144,6 +148,8 @@ class AmmTestnet:
     # -- deployment --------------------------------------------------
 
     def deploy(self, symbol, oracle_price, concentration=10):
+        if not isinstance(symbol, str):
+            raise AmmError(f"bad asset symbol {symbol!r}")
         if symbol in self.pools:
             raise AmmError(
                 f"pool {symbol} already deployed; a second pool for "
@@ -162,6 +168,8 @@ class AmmTestnet:
         price (Fraction/int). All three or none: a partial
         launch set is refused before anything is deployed.
         """
+        if not isinstance(oracle_prices, dict):
+            raise AmmError("oracle_prices must be a dict")
         missing = [s for s in LAUNCH_SYMBOLS if s not in oracle_prices]
         extra = [s for s in oracle_prices if s not in LAUNCH_SYMBOLS]
         if missing or extra:
@@ -199,6 +207,8 @@ class AmmTestnet:
                 f"{wave} wave is gated on the previous pools "
                 f"being live (deployed and seeded); not live: "
                 f"{unseeded}")
+        if not isinstance(oracle_prices, dict):
+            raise AmmError("oracle_prices must be a dict")
         missing = [s for s in symbols if s not in oracle_prices]
         extra = [s for s in oracle_prices if s not in symbols]
         if missing or extra:
@@ -268,6 +278,8 @@ class AmmTestnet:
         return report
 
     def pool(self, symbol):
+        if not isinstance(symbol, str):
+            raise AmmError(f"bad asset symbol {symbol!r}")
         try:
             return self.pools[symbol]
         except KeyError:
@@ -365,7 +377,14 @@ class AmmTestnet:
     def quote_cross(self, from_symbol, to_symbol, amount_in):
         """Exact two-hop quote on deep copies; state untouched."""
         src, dst = self._cross_pools(from_symbol, to_symbol)
-        src, dst = copy.deepcopy(src), copy.deepcopy(dst)
+        # Shallow copies, not deep: a swap assigns only scalar
+        # pool fields (reserves, insurance, residues) and never
+        # mutates the shares dict or the shared halt, so copying
+        # every LP on every quote was pure hostile cost --
+        # measured 2026-12-18, 50,000 LPs/pool: ~276 ms per
+        # quote_cross against ~0.6 ms at 10 LPs, for a quote
+        # that touches no LP at all.
+        src, dst = copy.copy(src), copy.copy(dst)
         leg1 = src.swap("m_to_q", amount_in)
         leg2 = dst.swap("q_to_m", leg1.amount_out)
         return CrossQuote(
@@ -386,19 +405,26 @@ class AmmTestnet:
                 or min_out < 1:
             raise AmmError(f"min_out must be an integer >= 1, "
                            f"got {min_out!r}")
-        snapshot = (copy.deepcopy(src.__dict__),
-                    copy.deepcopy(dst.__dict__))
-        # Rollback restores the same shared systemic halt
-        # object, never a deep copy that would decouple the
-        # pool from the venue/books (a swap cannot trip it).
-        snapshot[0]["_systemic_btc_halt"] = src.systemic_btc_halt
-        snapshot[1]["_systemic_btc_halt"] = dst.systemic_btc_halt
+        # Snapshot exactly the fields a swap can assign --
+        # reserves, insurance accumulators, skim residues.
+        # Deep-copying both pools (the pre-2026-12-18 rollback)
+        # made every cross trade cost O(LPs) twice (~240 ms at
+        # 50,000 LPs/pool, measured) and risked decoupling
+        # shared state; shares, offsets, oracle and the shared
+        # systemic halt are never touched by a swap.
+        fields = ("reserve_m", "reserve_q", "insurance_m",
+                  "insurance_q", "_insurance_residue_m",
+                  "_insurance_residue_q")
+        snapshot = [tuple(getattr(pool, f) for f in fields)
+                    for pool in (src, dst)]
         try:
             leg1 = src.swap("m_to_q", amount_in)
             leg2 = dst.swap("q_to_m", leg1.amount_out,
                             min_out=min_out)
         except AmmError:
-            src.__dict__, dst.__dict__ = snapshot
+            for pool, values in zip((src, dst), snapshot):
+                for f, value in zip(fields, values):
+                    setattr(pool, f, value)
             raise
         return CrossQuote(
             from_symbol=from_symbol, to_symbol=to_symbol,
@@ -440,6 +466,8 @@ class AmmTestnet:
                 f"tick {tick} does not advance past "
                 f"{self._last_tick}; observations are append-only")
         self._last_tick = tick
+        if self._first_tick is None:
+            self._first_tick = tick
         recorded = {}
         for symbol, pool in self.pools.items():
             if pool.total_shares == 0:
@@ -454,9 +482,16 @@ class AmmTestnet:
 
         A stretch is consecutive ticks (no gaps) with absolute
         deviation above 100 bps. ``criterion_met`` is True only
-        if every deployed pool was observed at least once and
-        no stretch exceeds ``max_stretch_ticks`` -- an
-        unobserved pool cannot pass by silence.
+        if every deployed pool was observed at *every* tick of
+        the venue window and no stretch exceeds
+        ``max_stretch_ticks``. Silence proves nothing in any
+        position (2026-12-18 probe): before this, a pool
+        9,950 bps off peg at every observation passed a
+        1-tick budget by being observed only on even ticks,
+        and a pool seeded late or drained early passed on the
+        slice it happened to cover. ``missing_ticks`` names
+        the uncovered ticks per pool; the longest *observed*
+        stretch is still reported as measured.
         """
         if isinstance(max_stretch_ticks, bool) \
                 or not isinstance(max_stretch_ticks, int) \
@@ -479,11 +514,16 @@ class AmmTestnet:
                     current = 0
                 previous_tick = tick
             observed = len(self._observations[symbol])
+            window = (0 if self._first_tick is None else
+                      self._last_tick - self._first_tick + 1)
+            missing = window - observed
             per_symbol[symbol] = {
                 "observed_ticks": observed,
                 "longest_depeg_stretch": longest,
+                "missing_ticks": missing,
             }
-            if observed == 0 or longest > max_stretch_ticks:
+            if (observed == 0 or missing > 0
+                    or longest > max_stretch_ticks):
                 criterion_met = False
         return {"per_symbol": per_symbol,
                 "max_stretch_ticks": max_stretch_ticks,

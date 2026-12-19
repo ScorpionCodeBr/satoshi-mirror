@@ -136,7 +136,12 @@ class TestSwapsAndFees(unittest.TestCase):
         narrow, _, _ = pool.add_position("narrow", *NARROW, LIQ)
         pool.add_position("wide", *WIDE, LIQ)
         pool.update_oracle(Fraction(3, 2), corroborated=True)
-        pool.swap("m_to_q", 200_000)
+        # 150,000, not the old 200,000: that size overshot the
+        # oracle to -204.3 bps and only passed the absolute-
+        # value guard -- the peg flip refused since 2026-12-18.
+        # This size is a same-side correction (+7,778 -> +1,429
+        # bps) and still crosses below the narrow range.
+        pool.swap("m_to_q", 150_000)
         self.assertLess(pool.sqrt_price, NARROW[0])
         # Buying back up re-enters the narrow range; the exact
         # boundary is active going up, exhausted coming down.
@@ -608,6 +613,41 @@ class TestAdversarialMaintenance20261218(unittest.TestCase):
         with self.assertRaises(AmmError):
             pool.active_liquidity(2.0)  # no floats near money
 
+
+
+class TestSignedDepegGuard20261218(unittest.TestCase):
+    """The corrective exemption cannot flip the peg (ranges).
+
+    Hand numbers: sqrt 2, wide position 1,000,000, corroborated
+    oracle sqrt 2.05 leaves spot -481.9 bps. Buying 80,000 q
+    lands +294.4 bps -- smaller in absolute value, so the old
+    absolute rule passed it; 20,000 stays same-side (-290.6) and
+    55,000 crosses landing in-cap (+48.6).
+    """
+
+    def _off_peg(self):
+        pool = make_pool()
+        pool.add_position("lp", *WIDE, LIQ)
+        pool.update_oracle(Fraction(205, 100), corroborated=True)
+        self.assertLess(pool.deviation_bps(), -481)
+        return pool
+
+    def test_peg_flip_refused_state_unchanged(self):
+        pool = self._off_peg()
+        before = (pool.reserve_m, pool.reserve_q, pool.sqrt_price)
+        with self.assertRaises(AmmError):
+            pool.swap("q_to_m", 80_000)
+        self.assertEqual(
+            (pool.reserve_m, pool.reserve_q, pool.sqrt_price), before)
+
+    def test_same_side_and_in_cap_crossing_pass(self):
+        pool = self._off_peg()
+        pool.swap("q_to_m", 20_000)
+        self.assertLess(pool.deviation_bps(), -100)
+        pool = self._off_peg()
+        pool.swap("q_to_m", 55_000)
+        self.assertGreater(pool.deviation_bps(), 0)
+        self.assertLessEqual(pool.deviation_bps(), 100)
 
 if __name__ == "__main__":
     unittest.main()

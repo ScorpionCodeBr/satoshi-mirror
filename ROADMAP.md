@@ -3457,7 +3457,14 @@
   frozen off-peg spot is the depeg the criterion catches;
   skipped ticks break a stretch; unobserved pools cannot pass
   by silence), and `depeg_report` returns the longest >1%
-  stretch per pool against the caller's tick budget.
+  stretch per pool against the caller's tick budget. Dated
+  amendment 2026-12-18: that silence claim was only half true --
+  a pool 9,950 bps off peg at every observation passed a 1-tick
+  budget by being observed only on even ticks, and a pool seeded
+  late or drained early passed on the slice it covered. The
+  criterion now requires every pool observed at every tick of
+  the venue window (`missing_ticks` names the gaps); the longest
+  observed stretch is still reported as measured.
   `launch_prices_from_usd` derives exact qBTC oracle prices
   from registry USD closes over BTC/USD. Honest limits in the
   module: no rollup/token contracts/public testnet/bug bounty

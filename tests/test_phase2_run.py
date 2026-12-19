@@ -4,12 +4,16 @@
 import os
 import sys
 import unittest
+from unittest import mock
 from fractions import Fraction
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
 
+import amm_testnet  # noqa: E402
+import mirror_chain  # noqa: E402
 from phase2_run import (  # noqa: E402
-    ALL_SYMBOLS, Phase2Criterion, Phase2Error, run_emulated_phase2,
+    ALL_SYMBOLS, MAX_HOURS, Phase2Criterion, Phase2Error,
+    run_emulated_phase2,
 )
 
 SYMBOLS = ("mSPY", "mAAPL")
@@ -285,6 +289,100 @@ class TestEmulatedDriver(unittest.TestCase):
             run_emulated_phase2(hours=48, btc_shock=(48, -100))
         with self.assertRaises(Phase2Error):
             run_emulated_phase2(hours=48, btc_shock=(1, -10_000))
+
+
+class TestEvidenceAudit(unittest.TestCase):
+    """Maintenance amendment 2026-12-18: the driver audits its
+    engines instead of relaying their own boolean. Each probe
+    below reported conservation_ok=True (or a calm book) on the
+    original code."""
+
+    def test_amm_drain_is_caught(self):
+        real = amm_testnet.AmmTestnet.swap
+
+        def drain(self, symbol, direction, amount_in, min_out=1):
+            quote = real(self, symbol, direction, amount_in,
+                         min_out=min_out)
+            self.pool(symbol).reserve_q -= 1_000
+            return quote
+
+        with mock.patch.object(amm_testnet.AmmTestnet, "swap", drain):
+            with self.assertRaisesRegex(Phase2Error, "conservation"):
+                run_emulated_phase2(hours=48)
+
+    def test_treasury_leak_booked_as_outflow_is_caught(self):
+        real = mirror_chain.MirrorChain.liquidate_all
+
+        def leak(self, prices):
+            results = real(self, prices)
+            if results:
+                self.treasury -= self.treasury / 2
+                self._out += self.treasury  # engine books balance
+            return results
+
+        with mock.patch.object(mirror_chain.MirrorChain,
+                               "liquidate_all", leak):
+            with self.assertRaisesRegex(Phase2Error, "conservation"):
+                run_emulated_phase2(hours=48, btc_shock=(30, -6_000))
+
+    def test_skipped_liquidation_is_caught(self):
+        with mock.patch.object(mirror_chain.MirrorChain,
+                               "liquidate_all",
+                               lambda self, prices: []):
+            with self.assertRaisesRegex(Phase2Error, "skipped"):
+                run_emulated_phase2(hours=48, btc_shock=(30, -6_000))
+
+    def test_breaker_that_never_trips_is_caught(self):
+        real = amm_testnet.AmmTestnet.update_oracle
+
+        def wave_through(self, symbol, price, **kwargs):
+            if symbol == "mPETR4" and kwargs.get("minute") == 24 * 60 \
+                    and not kwargs.get("corroborated"):
+                return True       # +12% print accepted, no halt
+            return real(self, symbol, price, **kwargs)
+
+        with mock.patch.object(amm_testnet.AmmTestnet,
+                               "update_oracle", wave_through):
+            with self.assertRaisesRegex(Phase2Error, "did not trip"):
+                run_emulated_phase2(hours=48)
+
+    def test_zero_shock_and_unbounded_inputs_refused(self):
+        for kwargs in ({"hours": 48, "btc_shock": (30, 0)},
+                       {"hours": MAX_HOURS + 1},
+                       {"hours": 48, "seed": 2 ** 63}):
+            with self.assertRaises(Phase2Error, msg=str(kwargs)):
+                run_emulated_phase2(**kwargs)
+
+    def test_record_carries_amounts_and_halted_buckets(self):
+        summary = run_emulated_phase2(hours=48)
+        books = summary["conservation"]
+        self.assertEqual(books["chain_in_qbtc"],
+                         books["chain_held_qbtc"]
+                         + books["chain_out_qbtc"])
+        for symbol, pool in books["amm"].items():
+            self.assertEqual(
+                pool["seeded_m"] + pool["in_m"],
+                pool["reserve_m"] + pool["insurance_m"]
+                + pool["swept_m"] + pool["out_m"], symbol)
+            self.assertEqual(
+                pool["seeded_q"] + pool["in_q"],
+                pool["reserve_q"] + pool["insurance_q"]
+                + pool["swept_q"] + pool["out_q"], symbol)
+        # One pool halt (hour 24) plus the venue-wide bad print
+        # (hour 42): 8 of the 48x7 observed buckets were halted,
+        # and the record says so instead of reading all-clean.
+        self.assertEqual(sum(summary["halted_buckets"].values()), 8)
+        self.assertEqual(summary["halted_buckets"]["mPETR4"], 2)
+        self.assertEqual(summary["oversized_executed"], 0)
+
+    def test_draw_and_haircut_kept_apart(self):
+        summary = run_emulated_phase2(
+            hours=48, btc_shock=(30, -6_000))
+        self.assertGreater(summary["insurance_draw_cents_total"], 0)
+        self.assertGreater(summary["haircut_cents_total"],
+                           summary["insurance_draw_cents_total"])
+        # The criterion still fails on the whole shortfall.
+        self.assertEqual(summary["verdict"]["status"], "fail")
 
 
 if __name__ == "__main__":

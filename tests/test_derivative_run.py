@@ -4,12 +4,14 @@
 import os
 import sys
 import unittest
+from unittest import mock
 from fractions import Fraction
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
 
+import derivatives  # noqa: E402
 from derivative_run import (  # noqa: E402
-    DerivativeRunError, run_emulated_derivatives)
+    MAX_DAYS, DerivativeRunError, run_emulated_derivatives)
 
 
 class TestLongRun(unittest.TestCase):
@@ -100,6 +102,52 @@ class TestInputRefusal(unittest.TestCase):
                        {"asset_shock": (-1, "mSPY", 100)}):
             with self.assertRaises(DerivativeRunError, msg=str(kwargs)):
                 run_emulated_derivatives(**kwargs)
+
+
+class TestEvidenceAudit(unittest.TestCase):
+    """Maintenance amendment 2026-12-18: independent ledger,
+    shocks that must fire, declared caps."""
+
+    def test_payout_skim_is_caught(self):
+        # Original code: 1 qBTC skimmed from each of 49
+        # settlements still reported conservation_ok=True,
+        # because the engine books the whole pot as outflow
+        # whatever the payout dict says.
+        real = derivatives.DerivativeEngine.settle
+
+        def skim(self, *args, **kwargs):
+            result = real(self, *args, **kwargs)
+            result["a_qbtc"] -= 1
+            return result
+
+        with mock.patch.object(derivatives.DerivativeEngine,
+                               "settle", skim):
+            with self.assertRaisesRegex(DerivativeRunError,
+                                        "agreed"):
+                run_emulated_derivatives(days=30)
+
+    def test_day_zero_and_zero_shocks_refused(self):
+        for kwargs in ({"btc_shock": (0, -9_000)},
+                       {"asset_shock": (0, "mSPY", 50_000)},
+                       {"btc_shock": (42, 0)},
+                       {"asset_shock": (30, "mPETR4", 0)},
+                       {"days": MAX_DAYS + 1},
+                       {"seed": 2 ** 63}):
+            with self.assertRaises(DerivativeRunError,
+                                   msg=str(kwargs)):
+                run_emulated_derivatives(**kwargs)
+
+    def test_record_carries_conservation_amounts(self):
+        result = run_emulated_derivatives()
+        books = result["conservation"]
+        self.assertEqual(books["in_qbtc"],
+                         books["held_qbtc"] + books["out_qbtc"])
+        self.assertGreater(books["held_qbtc"], 0)
+        # Published default numbers unchanged by the audit.
+        self.assertEqual(result["final_btc_cents"], 7_396_000)
+        self.assertEqual(result["premiums_cents"], 8_400_000)
+        self.assertEqual(result["settled_pot_inception_cents"],
+                         2_660_000_000)
 
 
 if __name__ == "__main__":

@@ -675,14 +675,30 @@ arithmetic is not a proposal; it is a wish.
 
 - **Mint:** lock qBTC worth `CR × V` (CR from the asset's class,
   §3.2) at the 1-minute TWAP (5-minute for illiquid), pay the 0.10%
-  mint fee, receive `V` of mASSET. Minting is permissionless — no
-  account, no KYC at the protocol level.
+  mint fee in qBTC on top of the collateral, receive `V` of mASSET;
+  debt and supply are both `V`, and the insurance target is 5% of
+  that supply (the Mirror Chain emulation books it exactly this
+  way). Minting is permissionless — no account, no KYC at the
+  protocol level. Stated divergence (2026-12-18): the Phase 1 local
+  ledger prototype instead nets the fee out of minted accounting,
+  as its own plan specified — a US$ 10,000 mint books 999,000 cents
+  of supply, liquidation debt stays gross (1,000,000 scaled), and
+  its 5% target is 49,950 cents on the net supply. That basis is
+  conservative toward holders and can overstate a liquidation gap
+  by at most the scaled mint fee (1,100 cents in the shock demo);
+  unifying the prototype to the design basis needs a state
+  migration and is a recorded queue item, not a silent difference.
 - **Redeem:** burn mASSET, receive qBTC worth `V` at the TWAP, minus
   the 0.10% redeem fee. Redemption is the guarantee that makes the
   peg real: if mASSET ever trades below its oracle value on the AMM,
   arbitrageurs buy it and redeem it for the full value until the gap
-  closes. Redemption never pauses except the short automatic circuit
-  breaker after an extreme oracle move (§5.3).
+  closes. Redemption never halts for a circuit breaker alone (§5.3):
+  the breaker halts minting and trading, and in the emulation redeem,
+  top-up and liquidation never consult a breaker, asset or systemic
+  halt at all — exits stay open at the last good price, minus the
+  redeem fee. (An earlier sentence here excepted a "short automatic
+  circuit breaker"; the code and §5.3 never did that. Corrected
+  2026-12-18.)
 - **Top-up and partial close:** a minter can add collateral or redeem
   part of a position at any time, with no fee beyond the standard
   mint/redeem fee on the amount moved.
@@ -948,27 +964,34 @@ day), USD/BRL 5.68. Verified in `simulate.py`.
 | AMM swap 0.05% (alternative to mint) | — | R$ 5.00 |
 | Settlement | T+2 | ~2 seconds |
 | **Round trip, fees only** | **R$ 6.50** | **R$ 10.00 (AMM) – R$ 20.00 (mint/redeem)** |
-| IR 15% on a R$ 1,000 gain at sale | R$ 150.00 | — (see caveat below) |
-| **Total on a R$ 1,000 gain** | **R$ 156.50** | **R$ 10.00 – R$ 20.00** |
+| IR 15% on a R$ 1,000 gain at sale | R$ 150.00, if it applies (below) | not levied by the protocol; whatever tax applies is still owed (below) |
+| **Total on a R$ 1,000 gain, same tax both sides** | **R$ 156.50** | **R$ 160.00 – R$ 170.00** |
 
-The honest reading, which the paper keeps instead of hiding: **B3's
-exchange fees alone (R$ 6.50 round trip) are lower than Mirror's fees
-(R$ 10–20).** Mirror does not win on the exchange fee line. It wins
-on a winning trade because of the R$ 150 of IR levied on the gain at
-sale on B3 (day-trade: 20%, R$ 200.00 on the same R$ 1,000 gain), and
-it wins on 24/7 access, self-custody, no broker, and 2-second
-settlement. On a zero-gain trade, B3 is cheaper on fees — and this
-paper says so, because a design that hides its losing comparison is
-not a design to trust.
+The honest reading, corrected 2026-12-18 and kept instead of hiding:
+**B3's exchange fees alone (R$ 6.50 round trip) are lower than
+Mirror's fees (R$ 10–20), on a winning trade as on a zero-gain one.**
+Earlier text compared B3 fees *plus* R$ 150 of IR against Mirror
+fees alone and called that a win; that ruler was rigged and the
+claim is withdrawn. On the same ruler — the same R$ 150 applied to
+the same gain both sides — Mirror totals R$ 160–170, *more* than the
+incumbent's R$ 156.50, and the AMM figure is fee-only, before any
+slippage a real pool would add. The IR line itself is conditional,
+not a fact about this example: depending on the seller's total stock
+sales in the month and the rules then in force, a sale of this size
+may even fall under Brazil's small monthly stock-sale exemption, and
+day-trade treatment (20%) depends on how the trade was done. No tax
+saving is claimed or measured here. Mirror's case is 24/7 access,
+self-custody, no broker, and 2-second settlement — not the fee or
+tax line. A design that hides its losing comparison is not a design
+to trust.
 
 The caveat, exactly as in Satoshi Forex DEX and non-negotiable:
 **an on-chain swap levies no brokerage withholding, but it does NOT
 remove tax or reporting duties where you live.** Whether a mirror
 trade is taxed, and how, depends on your jurisdiction and on rules
 that change; the protocol collects no tax and gives no tax advice.
-Do not treat the R$ 150 above as a tax saving that is guaranteed —
-treat it as the cost of the traditional route that the mirror route
-does not itself levy, and check your own obligations.
+The protocol not levying a tax is not a tax saving; check your own
+obligations.
 
 ## 10. Insurance fund and liquidation
 

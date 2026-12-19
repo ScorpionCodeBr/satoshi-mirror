@@ -609,6 +609,141 @@ not quantum-protected (qBTC protects authorisation, never the L1
 vault), price-only. Dated readings 2027-01-17, 2027-03-17,
 2027-06-17, executed by the loop, not automatic in code.
 
+**Maintenance amendment 8, 2026-12-18 (adversarial AMM/drivers +
+hidden clients; a rigged tax ruler withdrawn).** Three disjoint
+fronts, one sequential integrator, no file conflict; one integration
+failure found and fixed without weakening an assertion (below).
+Every flaw reproduced with numbers before its fix; 35 new regression
+tests (suite 1,350 Python tests in 36 modules, up from 1,315 in 35).
+The VM was shared and loaded during timing, so ratios and scaling
+are the evidence, not absolutes.
+
+AMM core and deployment, 7 real flaws. The corrective exemption was
+a licence to flip the peg: the depeg guard compared absolute
+deviations, so a pool 476.2 bps under the oracle could be bought in
+one swap to +459.8 bps over it and pass. The guard is now signed and
+shared (`_depeg_guard_refuses`): beyond the cap a trade must stay on
+the same side and end no further out; crossing lands in-cap or
+refuses. The integrator found the same absolute rule in the range
+pool and the tier router and closed both with the shared guard
+(range hand numbers: -481.9 bps, 80,000 q would land +294.4 bps,
+now refused state-unchanged; same-side -290.6 and in-cap crossing
++48.6 still pass) -- and one pre-existing range test had been
+relying on the flip (200,000 m overshot the oracle to -204.3 bps);
+its size is now a same-side correction (+7,778 to +1,429 bps) with
+every original assertion intact. The systemic BTC breaker could be
+dodged by pool-hopping, because each pool kept its own last accepted
+BTC print and a pool's first print cannot trip the move trigger;
+wired pools now measure from one print on the shared systemic state.
+The router named paths that cannot execute: a mint straight through
+a latched section 5.3 breaker (redemption stays open, minting
+halts), an AMM quote the guard would refuse, an all-dust size, and a
+garbage direction silently priced as a redemption. The depeg
+criterion passed on silence: a pool 9,950 bps off peg at every
+observation passed a 1-tick budget by being observed only on even
+ticks, and a late-seeded or early-drained pool passed on the slice
+it covered; every pool must now be observed at every tick of the
+venue window, `missing_ticks` names the gaps, and the roadmap line
+that claimed otherwise carries a dated amendment. Speed: a cross
+trade deep-copied every LP twice (~276 ms per quote at 50,000
+LPs/pool, ~0.6 ms at 10, for a quote that touches no LP); shallow
+copies and a scalar-field snapshot bring it to ~1.45 ms with exact
+rollback, an ordinary swap measures ~0.239 ms, and amounts still
+have no declared digit cap -- that is unbounded, not "fast", and is
+recorded as such. A dust-depth pool can still satisfy the seeded
+gate; no threshold was invented this round, and that limit is named
+rather than papered over.
+
+Drivers and simulation. Driver conservation was the engine grading
+itself; the Phase 2 and derivative drivers now keep an independent
+ledger, and probes that used to pass are caught: an AMM drain of
+1,000 qBTC minor units on every one of 328 swaps, a treasury leak,
+skipped liquidations, and a skimmed payout. Fake stress is refused
+(a zero or day-0 shock that silently cancelled the scheduled move, a
+refused scenario reporting stress that never landed), halted buckets
+are counted by name instead of lumped into ordinary flow, insurance
+draw and haircut are reported split, `review_class` walks the whole
+volatility history ([0.42, 0.42, 0.39] from A used to return
+"confirmed" after a reclassification had already happened; NaN and
+negative prints refuse), `python3 -O simulate.py` refuses instead of
+printing byte-identical tables having verified nothing, and driver
+caps are declared (MAX_HOURS, MAX_DAYS, seed bounds; the independent
+Phase 2 audit costs about 25% more CPU, ~3 ms/hour on a shared VM,
+and that price is paid on purpose). Verdicts unchanged: Phase 2
+still passes on its stated ruler (final BTC 8,563,869 cents, 15,096
+swaps, 7 liquidations, 10.59 bps), and `simulate.py` runs in ~0.25 s.
+The tax ruler was rigged and is withdrawn everywhere it appeared
+(`simulate.py`, WHITEPAPER.md section 9.2, both READMEs): B3 fees
+plus R$ 150 of IR (R$ 156.50) had been compared against Mirror fees
+alone (R$ 10-20) and called a win. Same tax both sides, Mirror
+totals R$ 160-170, more than the incumbent; the AMM figure is
+fee-only, before slippage; and the IR line is conditional -- depending
+on total stock sales in the month and the rules then in force, a sale
+of this size may even fall under Brazil's small monthly stock-sale
+exemption. No tax saving is claimed or measured. Mirror's case is
+24/7 access, self-custody and fast settlement, not the fee or tax
+line.
+
+Hidden rigorous clients (manual-only 7.5/10, technician 8/10, hurried
+user 8/10). The WP6 shock demo's only checks were asserts, so
+`python3 -O` printed "WP6 demo OK" over a tampered outcome; it now
+checks exact independently recomputed numbers (debt 1,099,992,
+collateral 1,000,000, draw 49,950, haircut 50,042 cents, conservation
+exact) with plain comparisons, and an engine refusal is a result, not
+a traceback. Ledger `status` crashed on shape-corrupt books (stateless
+or null vault, vaults as list/string, int or string log) and a string
+`seq` exited 0 unflagged; shape-corrupt books now refuse by name while
+value-corrupt books (negative, fractional, mismatched accounting)
+stay flagged in the audit, never refused. Two documentation
+contradictions were decided against the code. Redemption: section 7.1
+excepted a "short automatic circuit breaker", but section 5.3 and the
+emulation never did -- redeem, top-up and liquidation never consult a
+breaker, asset or systemic halt; the wrong sentence is corrected with
+a dated note. Mint fee basis: the design pays the 0.10% fee in qBTC
+on top of collateral, so the minter receives V and supply = debt = V,
+booked exactly so in the Mirror Chain emulation; the Phase 1 local
+ledger instead nets the fee out of minted accounting, as its own plan
+specified (US$ 10,000 mint: 999,000 cents of supply, gross debt, 5%
+target 49,950 on the net supply). That basis is conservative toward
+holders and can overstate a liquidation gap by at most the scaled fee
+(1,100 cents in the demo); it is now stated in the whitepaper, and
+unifying the prototype -- which needs a state migration -- is a
+recorded queue item, not a silent difference and not a half-done
+change. Prerequisites now say what was true: Linux or macOS (Unix
+file locking; Windows via WSL, native Windows untested), and a first
+cargo build of minutes and hundreds of megabytes. The runbook pointed
+at the after-mint summary for after-shock numbers; "bitcoin gains
+value" is labelled speculation, not a design target. Demo and
+quickstart were re-run as a user; the ledger state cap is 32 MiB and
+`status` is linear within it, with no declared vault-count cap.
+
+Honest residuals, named as queue, none hidden: the spot/perp books
+still keep their own BTC breaker references, so pool-to-book hopping
+closes only when the systemic state itself carries the reference;
+`perp_run.py` still relays the engine's own `conservation_check()`
+instead of the independent-ledger pattern the other drivers now use
+(ADL and funding flows make it its own slice; not half-done here);
+the Phase 2 seeds were not pre-registered (7 seeds, seed-shopping not
+excluded by construction); dust-depth seeded pools, no amount-digit
+cap, and fee-only AMM figures without slippage in `simulate.py`, as
+above; the Phase 1 ledger fee basis awaits its migration.
+
+Reverified by the integrator: `simulate.py` exit 0 and the full
+Python suite module by module with durable logs -- all 1,350 tests in
+36 modules green. Two honest footnotes: the range module first failed
+on the pre-existing peg-flip test described above and was re-run green
+after the size fix, and two ledger bounds tests first errored with
+"No space left on device" writing 32 MiB fixtures to a 93%-full tmpfs
+and passed unchanged with the temporary directory on disk (the other
+257 ledger tests were green in the main run). Rust vault not re-run
+this round (untouched; its CLI tests ran inside the Python suite).
+20/20 unchanged. Mandatory label stands: design/engine/simulations,
+not a product, adoption zero, no live rollup or operators, real
+peg/stability unproven, L1 backing not quantum-protected (qBTC
+protects authorisation, never the L1 vault), price-only. Dated
+readings 2027-01-17, 2027-03-17, 2027-06-17, executed by the loop,
+not automatic in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

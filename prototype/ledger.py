@@ -7977,6 +7977,50 @@ class Ledger:
     def status(self, now_unix=None):
         if now_unix is not None:
             _require_int(now_unix, "status time", 0)
+        # Shape gate (2026-12-18 hidden-client probe): status
+        # audits hand-edited *values* (negative, fractional or
+        # mismatched accounting is flagged below, never refused),
+        # but shape-corrupt books escaped as tracebacks --
+        # vaults as a list/string, a null or stateless vault, a
+        # log of ints or a string -- and a string ``seq`` exited
+        # 0 with nothing flagged. Books whose shape cannot be
+        # audited refuse by name; writing commands already did.
+        vaults = self.state.get("vaults")
+        log = self.state.get("log")
+        seq = self.state.get("seq")
+        malformed = []
+        if not isinstance(vaults, dict):
+            malformed.append(
+                f"vaults is {type(vaults).__name__}, not an object")
+        else:
+            malformed += [
+                f"vault {vid!r} is not an object with a string state"
+                for vid, v in vaults.items()
+                if not isinstance(v, dict)
+                or not isinstance(v.get("state"), str)]
+        if not isinstance(log, list) or any(
+                not isinstance(entry, dict) for entry in log):
+            malformed.append("log is not a list of objects")
+        if isinstance(seq, bool) or not isinstance(seq, int) \
+                or seq < 0:
+            malformed.append(
+                f"seq {seq!r} is not a non-negative integer")
+        malformed += [
+            f"{field} is {type(self.state.get(field)).__name__}, "
+            "not a number"
+            for field in ("synthetic_supply_cents",
+                          "fees_collected_cents",
+                          "insurance_fund_cents",
+                          "insurance_draws_cents", "haircuts_cents")
+            if isinstance(self.state.get(field), bool)
+            or not isinstance(self.state.get(field), (int, float))]
+        if malformed:
+            raise LedgerError(
+                "ledger books are shape-corrupt and cannot be "
+                "audited: " + "; ".join(malformed[:8])
+                + ("; ..." if len(malformed) > 8 else "")
+                + " (hand-edited or foreign state file -- fix it "
+                "visibly; nothing was written)")
         supply = self.state["synthetic_supply_cents"]
         # When each vault minted / liquidated, from the transition
         # log: the stale-attestation flag below ages the recorded

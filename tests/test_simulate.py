@@ -4,6 +4,8 @@ Stdlib unittest only. Every test pins a number that also appears in
 WHITEPAPER.md, so a doc edit that changes a number must change the
 simulation too — or a test fails.
 """
+import math
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -166,9 +168,12 @@ class TestCosts(unittest.TestCase):
         self.assertAlmostEqual(mint_redeem_round_trip(10_000.0), 20.00, places=9)
 
     def test_b3_exchange_fees_alone_are_lower_than_mirror_fees(self):
-        # The honest caveat in WHITEPAPER.md section 9: Mirror wins on a
-        # winning trade via the R$ 150 IR, not on the exchange fee line.
+        # Fees alone, and fees plus the same R$ 150 gain tax on
+        # both sides: the incumbent is cheaper either way. The
+        # old "wins via the IR" line compared fees+tax against
+        # fees alone (maintenance amendment, 2026-12-18).
         self.assertLess(6.50, 10.00)
+        self.assertLess(6.50 + 150.00, 10.00 + 150.00)
 
 
 class TestInsuranceFund(unittest.TestCase):
@@ -944,3 +949,50 @@ class TestPhase1Funding(unittest.TestCase):
         self.assertEqual(sats, 378_947)
         self.assertEqual(faucet_requests_needed(sats, FAUCET_MAX_SATS), 38)
         self.assertEqual(faucet_requests_needed(sats, FAUCET_MIN_SATS), 379)
+
+
+class TestEvidenceJudge(unittest.TestCase):
+    """Maintenance amendment 2026-12-18."""
+
+    def test_review_walks_the_whole_history(self):
+        # Last-two-prints judging returned ("A", "confirmed")
+        # and ("B", "unchanged") for these two histories.
+        self.assertEqual(review_class([0.42, 0.42, 0.39], "A"),
+                         ("B", "reclassified"))
+        self.assertEqual(review_class([0.39, 0.38, 0.42], "B"),
+                         ("A", "watch"))
+        self.assertEqual(
+            review_class([0.42, 0.42, 0.39, 0.38], "A"),
+            ("A", "restored"))
+        self.assertEqual(
+            review_class([0.42, 0.39, 0.42, 0.42], "A"),
+            ("B", "reclassified"))
+
+    def test_missing_or_absurd_prints_refused(self):
+        for bad in (math.nan, math.inf, -0.1, True, "0.3"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                class_for_vol(bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                review_class([bad], "A")
+        with self.assertRaises(ValueError):
+            review_class([], "A")
+        with self.assertRaises(ValueError):
+            review_class([0.9, 0.9], "C")
+
+    def test_optimised_run_refuses_to_fake_verification(self):
+        root = Path(__file__).resolve().parent.parent
+        run = subprocess.run(
+            [sys.executable, "-O", str(root / "simulate.py")],
+            capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("strips the asserts", run.stderr)
+
+    def test_cost_table_claims_no_tax_saving(self):
+        root = Path(__file__).resolve().parent.parent
+        run = subprocess.run(
+            [sys.executable, str(root / "simulate.py")],
+            capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("not comparable", run.stdout)
+        self.assertIn("R$ 160-170, MORE than", run.stdout)
+        self.assertNotIn("Mirror wins", run.stdout)

@@ -57,7 +57,11 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
   cannot waive the peg guarantee. A corrective arbitrage
   trade that moves the price back toward the oracle is
   always allowed, however far out the pool starts -- the
-  guard must never trap the peg it protects.
+  guard must never trap the peg it protects. The exemption
+  is signed: beyond the cap the trade must stay on the
+  same side and end no further out, so fixing the peg is
+  not a licence to flip it almost as far the other way
+  (2026-12-18).
 - Circuit breaker (WHITEPAPER.md section 5.3, ORACLE_SPEC.md
   section 5): all three triggers latch a halt -- an oracle
   move over 10% without corroboration, oracle disagreement
@@ -106,7 +110,9 @@ marginal price is ``(y + b) / (x + a)`` qBTC per mASSET.
 - Router (ARCHITECTURE.md): ``quote_router`` compares the
   AMM quote against the mint/redeem backstop (0.10% fee at
   the oracle price) and names the better path with both
-  quotes shown; it never silently picks the worse one. This
+  quotes shown; it never silently picks the worse one, nor
+  one that cannot execute (guard-refused AMM, mint under a
+  section 5.3 halt, all-dust size). This
   is the arbitrage bound that makes the peg real: a pool
   quoting worse than mint/redeem simply loses the flow.
 
@@ -168,6 +174,26 @@ def _require_price(value, label="oracle price"):
 def _deviation_bps(price, oracle):
     """Signed deviation of price from oracle, in bps (Fraction)."""
     return (price - oracle) * BPS / oracle
+
+
+def _depeg_guard_refuses(before_bps, after_bps, limit_bps):
+    """Signed-deviation depeg guard, shared by swap and router.
+
+    Within the limit always passes. Beyond it, only a trade
+    that stays on the same side of the oracle and ends no
+    further out than it started is corrective. Comparing
+    absolute values alone (the pre-2026-12-18 rule) let a
+    pool 476 bps under the oracle be bought in one swap to
+    460 bps *over* it -- the exemption for fixing the peg
+    was a licence to flip it almost as far the other way.
+    Crossing the oracle is allowed only when the landing
+    spot is itself within the limit.
+    """
+    if abs(after_bps) <= limit_bps:
+        return False
+    corrective = (before_bps * after_bps > 0
+                  and abs(after_bps) <= abs(before_bps))
+    return not corrective
 
 
 def _effective_max_deviation_bps(requested):
@@ -241,10 +267,37 @@ class BreakerHaltMixin:
         self._systemic_btc_halt = systemic_btc_halt
         self._breaker_halt = None
         self._halt_reason = None
-        # Last accepted BTC/USD print (cents), the reference
-        # the >10% BTC-leg move is measured from, as in the
-        # books; None until a caller reports one.
-        self._breaker_btc_ref_cents = None
+        # The last accepted BTC/USD print lives on the shared
+        # systemic state (see the property below), not here.
+        self._systemic_btc_halt.__dict__.setdefault(
+            "_pool_btc_ref_cents", None)
+
+    @property
+    def _breaker_btc_ref_cents(self):
+        """Last accepted BTC/USD print (cents), or None.
+
+        Stored on the shared systemic halt state, because a
+        per-pool reference is a halt bypass by pool-hopping
+        (found 2026-12-18): report the pre-crash print
+        through one pool, the -20% print through a second
+        wired pool with no reference of its own, and the
+        system-wide breaker never trips -- the first print a
+        pool sees cannot trip the move trigger. Pools wired
+        to one systemic state now measure from one print.
+        Honest residual: the spot/perp books still keep
+        their own references (``mirror_chain.py`` /
+        ``perps.py``), so pool-to-book hopping is only
+        closed when ``decisions.SystemicBtcHalt`` itself
+        carries the reference; unwired pools are private
+        by construction.
+        """
+        return self._systemic_btc_halt.__dict__.get(
+            "_pool_btc_ref_cents")
+
+    @_breaker_btc_ref_cents.setter
+    def _breaker_btc_ref_cents(self, cents):
+        self._systemic_btc_halt.__dict__[
+            "_pool_btc_ref_cents"] = cents
 
     @property
     def systemic_btc_halt(self):
@@ -617,6 +670,8 @@ class AmmPool(BreakerHaltMixin):
 
     def remove_liquidity(self, provider, shares):
         # Never halted: exit is always open (section 5.3 asymmetry).
+        if not isinstance(provider, str) or not provider:
+            raise AmmError("provider must be a non-empty string")
         _require_int(shares, "shares")
         held = self.shares.get(provider, 0)
         if shares > held:
@@ -807,16 +862,17 @@ class AmmPool(BreakerHaltMixin):
             raise AmmError(
                 f"slippage: {quote.amount_out} out is below "
                 f"min_out {min_out}")
-        before = abs(self.deviation_bps())
+        before = self.deviation_bps()
         after = abs(quote.deviation_after_bps)
-        if after > limit_bps and after > before:
+        if _depeg_guard_refuses(before, quote.deviation_after_bps,
+                                limit_bps):
             raise AmmError(
                 f"depeg guard: post-trade deviation "
                 f"{float(after):.1f} bps exceeds "
                 f"{limit_bps} bps (protocol cap "
                 f"{PROTOCOL_MAX_DEVIATION_BPS} bps; caller limit "
                 f"{max_deviation_bps} bps can only tighten it) "
-                "and worsens the peg; "
+                "and is not a same-side correction; "
                 "use the mint/redeem backstop or a smaller size")
         if direction == "q_to_m":
             self.reserve_q += amount_in - quote.insurance_fee
@@ -833,6 +889,10 @@ class AmmPool(BreakerHaltMixin):
 
 def backstop_out(direction, amount_in, oracle_price):
     """Mint/redeem output at the oracle price, 0.10% fee."""
+    if direction not in ("q_to_m", "m_to_q"):
+        # Never guess: a garbage direction used to fall into
+        # the redeem branch and price a trade nobody named.
+        raise AmmError(f"bad direction {direction!r}")
     price = _require_price(oracle_price)
     _require_int(amount_in, "amount_in")
     net = Fraction(amount_in * (BPS - MINT_REDEEM_FEE_BPS), BPS)
@@ -843,16 +903,37 @@ def backstop_out(direction, amount_in, oracle_price):
 def quote_router(pool, direction, amount_in):
     """Best of AMM vs mint/redeem backstop, both quotes shown.
 
-    Never silently picks the worse path (ARCHITECTURE.md); a
-    halted or exhausted pool routes to the backstop, which is
-    the point of having one.
+    Never silently picks the worse path (ARCHITECTURE.md), and
+    never names a path that cannot execute (2026-12-18 probe):
+    an AMM quote the depeg guard would refuse is shown but
+    not chosen, however good its output; a halted pool routes
+    redemption to the backstop (redemption never halts) but
+    minting halts with trading under section 5.3, so a halted
+    ``q_to_m`` route is refused instead of quoting a mint the
+    breaker forbids; and a size whose every path pays zero is
+    dust, not a route. The guard is judged at the protocol
+    cap; a caller tightening ``max_deviation_bps`` on the
+    swap itself may still refuse a quote routed here.
     """
     backstop = backstop_out(direction, amount_in, pool.oracle_price)
+    if pool.halted and direction == "q_to_m":
+        raise AmmError(
+            "minting halted with trading (WHITEPAPER.md "
+            f"section 5.3): {pool.halt_reason}; redemption "
+            "stays open")
     try:
         amm = pool.quote(direction, amount_in)
     except AmmError:
         amm = None
-    if amm is not None and not pool.halted and amm.amount_out >= backstop:
+    if (amm is not None and not pool.halted
+            and not _depeg_guard_refuses(
+                pool.deviation_bps(), amm.deviation_after_bps,
+                PROTOCOL_MAX_DEVIATION_BPS)
+            and amm.amount_out >= backstop):
         return RouterQuote("amm", amm.amount_out, amm, backstop)
+    if backstop <= 0:
+        raise AmmError(
+            "amount too small for any path to pay one minor "
+            "unit (dust)")
     path = "mint" if direction == "q_to_m" else "redeem"
     return RouterQuote(path, backstop, amm, backstop)

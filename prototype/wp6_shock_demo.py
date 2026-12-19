@@ -81,6 +81,49 @@ def signed_attestation(asset, price_cents):
 
 USAGE = "usage: wp6_shock_demo.py (no arguments)"
 
+# Expected outcome, recomputed independently of the ledger:
+# debt = round_half_up(1,000,000 * 79,679 / 72,436) = 1,099,992
+# cents (the +10% print floors to 79,679), collateral =
+# 2,000,000 / 2 = 1,000,000, gap 99,992, fund at its 5% target
+# on the 999,000-cent net supply = 49,950, haircut the rest.
+# NOTE the supply/debt asymmetry this exposes, decided
+# 2026-12-18: the design (WHITEPAPER.md section 7.1, booked so
+# in mirror_chain.py) pays the mint fee in qBTC on top, so the
+# minter receives V and supply = debt = V. This Phase 1 ledger
+# instead nets the fee out of minted accounting, as its own
+# plan specified: supply 999,000, debt gross (1,000,000
+# scaled), target 5% of net. Conservative toward holders; a
+# liquidation gap can be overstated by at most the scaled fee
+# (1,100 cents here). Unifying the prototype needs a state
+# migration and is a recorded queue item.
+EXPECTED = {"state": "DEFAULTED", "cr_bps": 9_091,
+            "debt_cents": 1_099_992,
+            "collateral_cents": 1_000_000,
+            "fund_draw_cents": 49_950, "haircut_cents": 50_042}
+
+
+def check_outcome(state, liq):
+    """Problems with the shock outcome, [] when it is exact.
+
+    Plain comparisons, never ``assert``: until 2026-12-18 the
+    demo's only checks were asserts, so ``python3 -O`` stripped
+    every one and a tampered/wrong outcome still printed
+    "WP6 demo OK" and exited 0 (reproduced). Conservation is
+    checked too: debt = collateral + draw + haircut.
+    """
+    got = {"state": state, **{k: liq.get(k) for k in EXPECTED
+                              if k != "state"}}
+    problems = [f"{k}: got {got[k]!r}, expected {v!r}"
+                for k, v in EXPECTED.items() if got[k] != v]
+    parts = [liq.get(k) for k in ("debt_cents", "collateral_cents",
+                                  "fund_draw_cents", "haircut_cents")]
+    if all(isinstance(x, int) for x in parts) \
+            and parts[0] != sum(parts[1:]):
+        problems.append(
+            f"conservation: debt {parts[0]} != collateral + draw "
+            f"+ haircut {sum(parts[1:])}")
+    return problems
+
 
 def main(argv=None):
     # No-argument gate: until 2026-12-14 every argument was
@@ -97,6 +140,17 @@ def main(argv=None):
         print(f"wp6 demo: takes no arguments, got "
               f"{' '.join(args)!r}; {USAGE}", file=sys.stderr)
         return 2
+    try:
+        return _demo()
+    except L.LedgerError as exc:
+        # An engine refusal is a demo result, not a crash:
+        # until 2026-12-18 it escaped as a raw traceback
+        # (reproduced with a shock above the liquidation line).
+        print(f"wp6 demo: ledger refused: {exc}", file=sys.stderr)
+        return 1
+
+
+def _demo():
     oracle_pubkey = signed_attestation("mSPY", SPY_CENTS)["oracle_pubkey"]
     owner_point = L._point_mul(L._G, 7)
     owner_pubkey = (bytes([0x02 | (owner_point[1] & 1)])
@@ -152,19 +206,31 @@ def main(argv=None):
     led.liquidate(vault["vault_id"], btc, asset, oracle_pubkey, NOW)
     liq = vault["liquidation"]
     print("\nafter simultaneous shock (BTC -50%, mSPY +10%):")
-    print(f"vault state: {vault['state']} (not settled)")
-    print(f"CR {liq['cr_bps']} bps (90.91%), debt {liq['debt_cents']} "
+    print(f"vault state: {vault['state']}")
+    # Percent derived from the measured bps, never a literal:
+    # a mutated shock used to print "CR 7273 bps (90.91%)".
+    print(f"CR {liq['cr_bps']} bps ({liq['cr_bps'] / 100:.2f}%), "
+          f"debt {liq['debt_cents']} "
           f"cents, collateral {liq['collateral_cents']} cents")
     print(f"fund draw {liq['fund_draw_cents']} cents, "
           f"haircut {liq['haircut_cents']} cents")
     print(json.dumps(led.status(), indent=2, sort_keys=True))
 
-    assert vault["state"] == "DEFAULTED"
-    assert liq["cr_bps"] == 9_091
-    assert liq["fund_draw_cents"] == 49_950
-    assert liq["haircut_cents"] == 50_042
+    problems = check_outcome(vault["state"], liq)
+    if problems:
+        print("wp6 demo: outcome does not match the independent "
+              "recomputation: " + "; ".join(problems),
+              file=sys.stderr)
+        return 1
+    # simulate.py section (d) is a different scenario (US$ 1M
+    # supply at CR 95%/90%); this demo is consistent with its
+    # arithmetic, it does not reproduce its numbers -- the old
+    # "matches simulate.py section (d)" claimed more than that.
     print("\nWP6 demo OK: draw visible, haircut recorded, "
-          "matches simulate.py section (d).")
+          "exact against the independent recomputation above "
+          "(consistent with, not identical to, simulate.py "
+          "section (d)).")
+    return 0
 
 
 if __name__ == "__main__":
