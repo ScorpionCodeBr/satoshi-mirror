@@ -1,0 +1,14 @@
+[project]
+name = "satoshi-mirror"
+version = "0.1.0"
+description = "Research prototype and simulations for synthetic mirrored assets anchored on Bitcoin"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
