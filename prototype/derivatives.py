@@ -161,9 +161,25 @@ class DerivativeEngine:
             raise DerivativeError(f"{name} must be positive")
 
     def _check_pin(self, symbol, asset_class, party_a, party_b):
-        if not symbol or not isinstance(symbol, str):
-            raise DerivativeError("symbol is required")
-        if not party_a or not party_b or party_a == party_b:
+        # A symbol or party name carrying surrounding whitespace
+        # is a second identity for the same name: "mSPY " pinned
+        # to a different class than "mSPY" would bypass the pin
+        # below, and "alice " would let one party pose as the
+        # counterparty of "alice". Names are therefore required
+        # to be non-blank strings with no surrounding whitespace,
+        # exactly as written.
+        if not isinstance(symbol, str) or not symbol.strip() \
+                or symbol != symbol.strip():
+            raise DerivativeError(
+                "symbol must be a non-blank string with no "
+                "surrounding whitespace")
+        for party in (party_a, party_b):
+            if not isinstance(party, str) or not party.strip() \
+                    or party != party.strip():
+                raise DerivativeError(
+                    "parties must be non-blank strings with no "
+                    "surrounding whitespace")
+        if party_a == party_b:
             raise DerivativeError(
                 "a contract needs two distinct parties")
         pinned = self._symbol_class.get(symbol)
@@ -173,6 +189,14 @@ class DerivativeEngine:
                 f"book; it cannot also trade as class {asset_class}")
 
     def _open(self, cid):
+        # Strict int id: True and 1.0 hash and compare equal to 1,
+        # so a dict lookup alone would let them settle contract 1,
+        # and an unhashable id crashed with a raw TypeError.
+        if isinstance(cid, bool) or not isinstance(cid, int) \
+                or cid < 1:
+            raise DerivativeError(
+                f"contract id must be a positive integer, "
+                f"not {cid!r}")
         con = self.contracts.get(cid)
         if con is None or con.settled:
             raise DerivativeError(f"no open contract {cid}")

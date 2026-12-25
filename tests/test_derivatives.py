@@ -239,5 +239,58 @@ class AdversarialMaintenance20261217(unittest.TestCase):
         self.engine.conservation_check()
 
 
+class AdversarialMaintenance20261225(unittest.TestCase):
+    """Flaws reproduced with numbers before the fix (amendment 11)."""
+
+    def setUp(self):
+        self.engine = DerivativeEngine()
+
+    def test_whitespace_symbol_cannot_bypass_class_pin(self):
+        forward(self.engine)  # mSPY pinned to class A
+        for sym in ("mSPY ", " mSPY", "mSPY\n", "mSPY\t"):
+            with self.assertRaises(DerivativeError):
+                self.engine.open_forward(
+                    "carol", "dave", sym, "C", 1, SPY, 3 * SPY,
+                    30, BTC)
+        self.engine.conservation_check()
+
+    def test_blank_symbol_and_nonstring_parties_refused(self):
+        for sym in (" ", "   ", "\n"):
+            with self.assertRaises(DerivativeError):
+                self.engine.open_forward(
+                    "alice", "bob", sym, "A", 1, SPY, 3 * SPY,
+                    30, BTC)
+        for party in (["alice"], {"name": "alice"}, 7, " alice",
+                      "alice ", " "):
+            with self.assertRaises(DerivativeError):
+                self.engine.open_forward(
+                    party, "bob", "mSPY", "A", 1, SPY, 3 * SPY,
+                    30, BTC)
+            with self.assertRaises(DerivativeError):
+                self.engine.open_forward(
+                    "alice", party, "mSPY", "A", 1, SPY, 3 * SPY,
+                    30, BTC)
+        # One party cannot pose as its own counterparty by
+        # padding its name with a trailing space.
+        with self.assertRaises(DerivativeError):
+            self.engine.open_forward(
+                "alice", "alice ", "mSPY", "A", 1, SPY, 3 * SPY,
+                30, BTC)
+        self.engine.conservation_check()
+
+    def test_bool_and_float_cid_cannot_settle_contract_1(self):
+        cid = forward(self.engine)
+        self.assertEqual(cid, 1)
+        for fake in (True, 1.0, "1", [1], {"cid": 1}, 0, -1, None):
+            with self.assertRaises(DerivativeError):
+                self.engine.settle(fake, SPY, day=30)
+            with self.assertRaises(DerivativeError):
+                self.engine.forward_collateral_cents(fake)
+        self.assertFalse(self.engine.contracts[cid].settled)
+        result = self.engine.settle(cid, SPY, day=30)
+        self.assertEqual(result["a_payout_cents"], 6_800_000)
+        self.engine.conservation_check()
+
+
 if __name__ == "__main__":
     unittest.main()

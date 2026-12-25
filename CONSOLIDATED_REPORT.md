@@ -867,6 +867,55 @@ protects authorisation, never the L1 vault), price-only. Dated
 readings 2027-01-17, 2027-03-17, 2027-06-17, executed by the
 loop, not automatic in code.
 
+**Maintenance amendment 11, 2026-12-25 (adversarial probe of
+the derivatives book: whitespace identities bypassing the
+symbol-class pin, and contract ids that aliased contract 1).**
+The derivatives module (slice 13) had not been probed in the
+recent rotation. Two real flaw classes, each reproduced with
+numbers before its fix; 3 new regression tests, all failing on
+the pre-amendment code and passing after.
+
+Whitespace was a second identity. The book states that a
+symbol pins its asset class, but the pin was keyed on the raw
+string: after `"mSPY"` was pinned to class A, `"mSPY "`,
+`" mSPY"`, `"mSPY\n"` and `"mSPY\t"` each opened a forward in
+class C -- the same human asset trading under a second class.
+A symbol of pure whitespace (`" "`) was accepted as a name,
+non-string parties (a list, a dict, an int) were accepted and
+stored, and `"alice "` was accepted as a counterparty distinct
+from `"alice"`, so one party could pose as its own other side
+by padding its name. Symbols and parties must now be non-blank
+strings with no surrounding whitespace, exactly as written.
+
+A bool or float id settled contract 1. `settle` and
+`forward_collateral_cents` looked the id up in a dict without
+a type check: `True` and `1.0` hash and compare equal to `1`,
+so both settled contract 1, while an unhashable id (a list or
+dict) crashed with a raw `TypeError` instead of refusing. A
+contract id must now be a non-bool positive int; every other
+value refuses with `DerivativeError` and settles nothing,
+verified by regression (the real id still settles, for the
+exact payout).
+
+Speed, measured this round on the shared VM: open + settle of
+a forward ~0.030 ms CPU, the hostile whitespace/bool inputs
+refused in ~0.005 ms for three, 20,000 opens in ~420 ms with
+the 20,000-pot conservation check exact in ~25 ms,
+`simulate.py` exit 0. No pathological cost found.
+Reverified by the integrator: the touched module's suite,
+23/23 green (20 before this round), plus its consumers
+(derivative run, criterion run, Phase 2 run) 68/68 green in
+the same batch; the full suite was NOT re-run this round and
+no full-suite pass is claimed -- the discovered inventory is
+1,370 tests in 38 modules. Rust vault not re-run (untouched).
+20/20 unchanged. Mandatory label stands:
+design/engine/simulations, not a product, adoption zero, no
+live rollup or operators, real peg/stability unproven, L1
+backing not quantum-protected (qBTC protects authorisation,
+never the L1 vault), price-only. Dated readings 2027-01-17,
+2027-03-17, 2027-06-17, executed by the loop, not automatic
+in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;
