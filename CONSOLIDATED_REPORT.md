@@ -809,6 +809,64 @@ backing not quantum-protected (qBTC protects authorisation, never
 the L1 vault), price-only. Dated readings 2027-01-17, 2027-03-17,
 2027-06-17, executed by the loop, not automatic in code.
 
+**Maintenance amendment 10, 2026-12-25 (adversarial probe of the
+listing flow: type confusion at the proposal boundary, and a
+declared-conflict guard a single string could bypass).** The
+listing module (slice 14) had not been probed in the recent
+rotation. Two real flaw classes, each reproduced with numbers
+before its fix; 5 new regression tests, all failing or erroring
+on the pre-amendment code and passing after.
+
+Accepted-then-crashing money inputs. The module states "integer
+cents throughout", but the constructor judged the bond and the
+90-day volume by comparison alone: a float bond contributor
+(`50000.0`) passed the exact-sum check, the proposal was
+accepted, and `resolve()` then died with a raw `TypeError`
+inside the pro-rata allocation, mid-settlement of the escrow.
+A string volume or bond crashed the constructor itself with a
+raw `TypeError`, a bool contributor (`True` for 1 cent) was
+accepted, the logical `day` was never validated at construction
+(float, bool, `None` and strings were stored, strings crashing
+later at `challenge_closes_day`), a non-mapping price source
+crashed with `AttributeError`, a float challenge bond was stored
+as a float, and an unhashable adjudication voter crashed with
+`TypeError`. Every one of these inputs now refuses at the
+boundary with `ListingError`: day, volume, bond and challenge
+bond must be non-bool ints, contributors must be named payees
+with positive int amounts, sources must be mappings, voter names
+must be strings, and a symbol must be a string whose ticker part
+is non-blank (`"m "` and `"mTEST "` previously passed).
+
+A declared conflict written as one string disarmed the guard.
+`conflicts="op1"` -- the natural way to name a single conflicted
+operator -- was stored as the tuple `('o', 'p', '1')`, so the
+declared-conflict check in `adjudicate` never matched: op1
+supplied the ninth fraud vote and the ballot slashed 100% of a
+50,000-cent bond. The same call with `conflicts=("op1",)` was
+correctly refused. A single string (for `conflicts` or for any
+voter/recusal list) is now refused instead of being split into
+characters; the tuple form still refuses the ballot, verified
+by regression.
+
+Speed, measured this round on the shared VM: proposal
+construction ~0.005 ms CPU, propose + diversity review + listed
+resolution ~0.014 ms CPU, 20,000 declared sources checked in
+~18 ms, a 20,000-payee allocation in ~12 ms with the total
+conserved exactly, the hostile float-bond and string-conflict
+inputs refused in under 0.04 ms, `simulate.py` exit 0. No
+pathological cost found. Reverified by the integrator: the
+touched module's suite, 33/33 green (28 before this round);
+`listing` has no consumers outside its own tests, so the full
+suite was NOT re-run this round and no full-suite pass is
+claimed -- the discovered inventory is 1,367 tests in 38
+modules. Rust vault not re-run (untouched). 20/20 unchanged.
+Mandatory label stands: design/engine/simulations, not a
+product, adoption zero, no live rollup or operators, real
+peg/stability unproven, L1 backing not quantum-protected (qBTC
+protects authorisation, never the L1 vault), price-only. Dated
+readings 2027-01-17, 2027-03-17, 2027-06-17, executed by the
+loop, not automatic in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

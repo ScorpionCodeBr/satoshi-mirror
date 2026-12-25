@@ -59,9 +59,12 @@ def _allocate(total_cents, weights):
     Largest-remainder allocation, ties broken by payee name so the
     split is deterministic and reproducible by any observer.
     """
-    if total_cents < 0 or not weights or any(w <= 0 for w in weights.values()):
-        raise ListingError("allocation needs a non-negative total and "
-                           "positive weights")
+    if isinstance(total_cents, bool) or not isinstance(total_cents, int) \
+            or total_cents < 0 or not weights or any(
+                isinstance(w, bool) or not isinstance(w, int) or w <= 0
+                for w in weights.values()):
+        raise ListingError("allocation needs a non-negative integer total "
+                           "and positive integer weights")
     total_weight = sum(weights.values())
     shares = {name: total_cents * w // total_weight
               for name, w in weights.items()}
@@ -87,6 +90,9 @@ def _check_sources(sources):
     names = set()
     upstreams = set()
     for source in sources:
+        if not isinstance(source, dict):
+            raise ListingError("each source must be a mapping with a "
+                               "name and an upstream_feed identity")
         name = source.get("name")
         upstream = source.get("upstream_feed")
         if not name or not upstream:
@@ -116,8 +122,12 @@ class Proposal:
                  sources, corporate_action_source, avg_daily_volume_cents,
                  settlement_fix, bond_contributors, day,
                  insider_only_pricing=False, conflicts=()):
-        if not symbol or not symbol.startswith("m") or len(symbol) < 2:
+        if not isinstance(symbol, str) or symbol != symbol.strip() \
+                or not symbol.startswith("m") or len(symbol) < 2 \
+                or not symbol[1:].strip():
             raise ListingError(f"symbol must look like m<TICKER>: {symbol!r}")
+        if isinstance(day, bool) or not isinstance(day, int):
+            raise ListingError("logical day must be an integer")
         if not ticker_or_isin:
             raise ListingError("a public ticker / ISIN is required")
         if market not in VOLUME_THRESHOLD_CENTS:
@@ -131,6 +141,10 @@ class Proposal:
                                "(splits and ex-dates, WHITEPAPER 6.1)")
         if not settlement_fix:
             raise ListingError("a settlement fix is required")
+        if isinstance(avg_daily_volume_cents, bool) \
+                or not isinstance(avg_daily_volume_cents, int):
+            raise ListingError(
+                "90-day average daily volume must be integer cents")
         if avg_daily_volume_cents < VOLUME_THRESHOLD_CENTS[market]:
             raise ListingError(
                 "90-day average daily volume below the "
@@ -141,9 +155,25 @@ class Proposal:
                 "at least 2 independent public price sources are "
                 "required; two front-ends for the same feed are one")
         bond = decisions.LISTING_BOND_CENTS[asset_class]
-        if not bond_contributors or any(
-                v <= 0 for v in bond_contributors.values()):
-            raise ListingError("bond contributors must post positive amounts")
+        if not isinstance(bond_contributors, dict) \
+                or not bond_contributors or any(
+                    not isinstance(name, str) or not name
+                    or isinstance(v, bool) or not isinstance(v, int)
+                    or v <= 0
+                    for name, v in bond_contributors.items()):
+            raise ListingError("bond contributors must post positive "
+                               "integer cent amounts under named payees")
+        if isinstance(conflicts, (str, bytes)):
+            raise ListingError("conflicts must be a collection of "
+                               "operator names, not a single string")
+        try:
+            conflicts = tuple(conflicts)
+        except TypeError:
+            raise ListingError("conflicts must be a collection of "
+                               "operator names") from None
+        if any(not isinstance(c, str) or not c for c in conflicts):
+            raise ListingError("conflicts must be a collection of "
+                               "operator names")
         if sum(bond_contributors.values()) != bond:
             raise ListingError(
                 f"listing bond for class {asset_class} is {bond} cents; "
@@ -202,8 +232,11 @@ class Proposal:
             raise ListingError("proposal already resolved")
         if day >= self.challenge_closes_day:
             raise ListingError("the 7-day challenge period has closed")
-        if not challenger or challenger in self.challenges:
+        if not isinstance(challenger, str) or not challenger \
+                or challenger in self.challenges:
             raise ListingError("each challenger challenges once")
+        if isinstance(bond_cents, bool) or not isinstance(bond_cents, int):
+            raise ListingError("challenge bond must be integer cents")
         required = decisions.challenge_bond_cents(self.asset_class)
         if bond_cents != required:
             raise ListingError(
@@ -323,9 +356,22 @@ class Proposal:
         if day < self.challenge_closes_day:
             raise ListingError(
                 "no adjudication inside the 7-day challenge period")
-        fraud_voters = tuple(fraud_voters)
-        spam_voters = tuple(spam_voters)
-        recused_operators = tuple(recused_operators)
+        for group in (fraud_voters, spam_voters, recused_operators):
+            if isinstance(group, (str, bytes)):
+                raise ListingError(
+                    "voter and recusal lists must be collections of "
+                    "operator names, not a single string")
+        try:
+            fraud_voters = tuple(fraud_voters)
+            spam_voters = tuple(spam_voters)
+            recused_operators = tuple(recused_operators)
+        except TypeError:
+            raise ListingError(
+                "voter and recusal lists must be collections of "
+                "operator names") from None
+        if any(not isinstance(v, str)
+               for v in fraud_voters + spam_voters + recused_operators):
+            raise ListingError("each operator name must be a string")
         ballot = fraud_voters + spam_voters + recused_operators
         if len(set(ballot)) != len(ballot) or not all(ballot):
             raise ListingError(
@@ -508,6 +554,9 @@ class ListingRegistry:
     def propose(self, **kwargs):
         self._sync()
         symbol = kwargs.get("symbol")
+        if not isinstance(symbol, str):
+            raise ListingError(
+                f"symbol must look like m<TICKER>: {symbol!r}")
         if symbol in self._live:
             raise ListingError(
                 f"{symbol} already has a live proposal or listing")

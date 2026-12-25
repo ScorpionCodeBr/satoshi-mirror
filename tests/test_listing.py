@@ -390,6 +390,68 @@ class TestAdversarialMaintenance20261217(unittest.TestCase):
         proposal.challenge("carol", 100_00, day=105)  # still open
         self.assertEqual(proposal.challenges, {"carol": 100_00})
 
+    def test_float_bond_is_refused_before_it_can_crash_settlement(self):
+        # Regression (2026-12-25 probe): a float bond passed the
+        # sum check, was accepted, and resolve() then died with a
+        # raw TypeError inside _allocate mid-settlement. Integer
+        # cents throughout means the proposal itself is refused.
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(
+                bond_contributors={"alice": 60000.0, "bob": 400_00}))
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(
+                bond_contributors={"alice": True, "bob": 999_99}))
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(
+                bond_contributors={"alice": "60000", "bob": 400_00}))
+
+    def test_constructor_rejects_non_integer_day_and_volume(self):
+        for bad_day in (100.5, "100", True, None):
+            with self.assertRaises(ListingError):
+                ListingRegistry().propose(**proposal_kwargs(day=bad_day))
+        for bad_volume in (2_000_000_00.0, "200000000"):
+            with self.assertRaises(ListingError):
+                ListingRegistry().propose(**proposal_kwargs(
+                    avg_daily_volume_cents=bad_volume))
+
+    def test_conflicts_as_single_string_cannot_bypass_the_guard(self):
+        # Regression (2026-12-25 probe): conflicts="op1" was stored
+        # as ('o', 'p', '1'), so the declared-conflict guard never
+        # matched and op1 supplied a fraud vote that slashed the
+        # whole bond. A single string is refused, not char-split.
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(conflicts="op1"))
+        proposal = ListingRegistry().propose(
+            **proposal_kwargs(conflicts=("op1",)))
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(
+                day=108,
+                fraud_voters=[f"op{i}" for i in range(1, 10)],
+                evidence_hash="a" * 64)
+        self.assertIsNone(proposal.outcome)
+        self.assertEqual(proposal.slashed_cents, 0)
+
+    def test_non_mapping_source_and_blank_ticker_symbol_refused(self):
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(
+                sources=["exchange-close", dict(SOURCES[1])]))
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(symbol="m "))
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(symbol=123))
+        with self.assertRaises(ListingError):
+            ListingRegistry().propose(**proposal_kwargs(symbol="mTEST "))
+
+    def test_float_challenge_bond_and_unhashable_voter_refused(self):
+        proposal = ListingRegistry().propose(**proposal_kwargs())
+        with self.assertRaises(ListingError):
+            proposal.challenge("carol", 100_00.0, day=101)
+        self.assertEqual(proposal.challenges, {})
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108, fraud_voters=[["op1"]])
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108, fraud_voters="op1")
+
 
 if __name__ == "__main__":
     unittest.main()
