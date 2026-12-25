@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from fractions import Fraction
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "prototype"))
 
@@ -40,6 +41,28 @@ class PegSeriesTests(unittest.TestCase):
             evaluate_peg_series("mPETR4", [], min_consecutive=3)
         with self.assertRaises(PegMonitorError):
             evaluate_peg_series("mPETR4", samples, min_consecutive=0)
+
+
+class PegSeriesAmendment9Tests(unittest.TestCase):
+    """Regressão da emenda 9: height é dado de terceiro que entra no
+    relatório assinado por hash — height não-inteiro derrubava a série
+    com TypeError cru (Fraction) ou entrava sem sentido (dict)."""
+
+    def test_height_invalido_recusado_com_erro_do_contrato(self) -> None:
+        base = {"pool_price": "100", "oracle_price": "100"}
+        for bad_height in (Fraction(1, 3), {"a": 1}, -1, True, "12", 1.5):
+            with self.assertRaises(PegMonitorError, msg=f"height={bad_height!r}"):
+                evaluate_peg_series("mSPY", [{**base, "height": bad_height}])
+
+    def test_height_ausente_usa_indice_e_zero_e_valido(self) -> None:
+        res = evaluate_peg_series(
+            "mSPY",
+            [
+                {"pool_price": "100", "oracle_price": "100"},
+                {"height": 0, "pool_price": "100", "oracle_price": "100"},
+            ],
+        )
+        self.assertEqual([s["height"] for s in res["series"]], [0, 0])
 
 
 if __name__ == "__main__":

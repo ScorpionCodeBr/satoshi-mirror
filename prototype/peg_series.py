@@ -58,6 +58,11 @@ def evaluate_peg_series(
     for idx, sample in enumerate(samples):
         if not isinstance(sample, dict):
             raise PegMonitorError(f"amostra #{idx} deve ser um dict")
+        height = sample.get("height", idx)
+        if isinstance(height, bool) or not isinstance(height, int) or height < 0:
+            raise PegMonitorError(
+                f"amostra #{idx} com height inválido (inteiro >= 0): {height!r}"
+            )
         ev = evaluate_asset_peg(
             asset,
             sample.get("pool_price"),
@@ -72,7 +77,7 @@ def evaluate_peg_series(
         else:
             current_streak = 0
         evaluated.append({
-            "height": sample.get("height", idx),
+            "height": height,
             "status": ev["status"],
             "direction": ev["direction"],
             "deviation_bps_exact": ev["deviation_bps_exact"],

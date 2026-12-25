@@ -744,6 +744,71 @@ protects authorisation, never the L1 vault), price-only. Dated
 readings 2027-01-17, 2027-03-17, 2027-06-17, executed by the loop,
 not automatic in code.
 
+**Maintenance amendment 9, 2026-12-24 (adversarial probe of the
+externally contributed peg monitor/series; declared price caps, an
+exact display that cannot overflow, a validated series height).**
+The peg monitor and peg series detector that arrived by external
+pull request after amendment 8 had never been probed. Four real
+flaws, each reproduced with numbers before its fix; 6 new
+regression tests (5 fail or error on the pre-amendment code; the
+sixth pins preserved behaviour). Suite 1,362 Python tests in 38
+modules, up from the 1,350 in 36 recorded at amendment 8 (the
+difference is the two peg modules' own tests plus this round's).
+
+Unbounded price magnitude from a tiny string. `parse_exact_price`
+fed the raw text straight to `Fraction`, so the 11-character string
+"1e1000000" built a 3,321,929-bit numerator in ~0.33 s, with cost
+linear in the exponent -- "1e100000000" is minutes and gigabytes
+from a 12-byte input, inside every other limit. Prices now carry
+declared caps, judged before the expensive construction:
+`MAX_PRICE_TEXT_CHARS = 128`, `MAX_PRICE_EXPONENT = 256`, and a
+post-parse bound of `MAX_PRICE_BITS = 4096` on numerator and
+denominator (which also refuses a direct `10**100000` int input).
+The same hostile strings now refuse in ~0.000 s with the cap named.
+4096 bits per side also keeps every derived string under Python's
+int-to-str digit limit: a deviation multiplies one side by the
+other's denominator, so its terms stay below ~2,470 decimal digits.
+
+The bps display crashed on exact arithmetic it had accepted.
+`float(dev_bps)` raises a raw `OverflowError` once the deviation
+exceeds float range (a 2^4000-to-2^-4000 price pair, both inside
+the new caps, still produces one), so `evaluate_asset_peg` died
+instead of reporting CIRCUIT_BREAKER. `_format_bps_display` keeps
+the historical float formatting wherever a float can represent the
+value and otherwise builds the 4-decimal display from the exact
+decimal expansion; the snapshot's maximum display uses the same
+helper. Deviation classification itself was verified against an
+independent boundary oracle (exact warn/crit/breaker edges, both
+directions): zero mismatches.
+
+A series height was unvalidated third-party data. `height` flows
+into the hash-sealed series report; a `Fraction` height crashed the
+detector with a raw `TypeError` from JSON serialisation, and a dict
+height was sealed into the report as if it were a block height.
+A present height must now be a non-negative int (bool refused);
+a missing height still defaults to the sample index.
+
+The snapshot duplicate guard was case-blind. It stripped
+whitespace but compared case-sensitively, so "BTC" and "btc" both
+entered one snapshot as distinct assets, double-counting what the
+guard exists to exclude. The duplicate key is now the stripped,
+case-folded symbol; the reported asset name is unchanged.
+
+Speed, measured this round on the shared VM: hostile exponent and
+oversize inputs refuse in ~0.000-0.06 s (before: 0.33 s and
+unbounded, or a crash); a 200-asset snapshot evaluates in ~9.5 ms;
+a 1,000-sample series in ~132 ms; `simulate.py` exit 0. Reverified
+by the integrator: the full Python suite module by module with
+durable logs -- all 1,362 tests in 38 modules green (the ledger
+module's 259 tests re-run isolated after the chunking script's
+parser, not the tests, failed on its interleaved output). Rust
+vault not re-run (untouched). 20/20 unchanged. Mandatory label
+stands: design/engine/simulations, not a product, adoption zero,
+no live rollup or operators, real peg/stability unproven, L1
+backing not quantum-protected (qBTC protects authorisation, never
+the L1 vault), price-only. Dated readings 2027-01-17, 2027-03-17,
+2027-06-17, executed by the loop, not automatic in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

@@ -105,5 +105,58 @@ class PegMonitorTests(unittest.TestCase):
             self.assertEqual(rc_bad, 2)
 
 
+class PegMonitorAmendment9Tests(unittest.TestCase):
+    """Regressões da emenda de manutenção 9 (2026-12-24): tetos declarados
+    de preço, display exato fora do alcance de float e duplicidade
+    insensível a caixa. Cada teste falha no código pré-emenda."""
+
+    def test_expoente_gigante_recusado_antes_de_construir(self) -> None:
+        from peg_monitor import parse_exact_price
+
+        with self.assertRaises(PegMonitorError):
+            parse_exact_price("1e1000000")
+        with self.assertRaises(PegMonitorError):
+            parse_exact_price("1e-1000000")
+        with self.assertRaises(PegMonitorError):
+            parse_exact_price("9" * 200)
+
+    def test_inteiro_gigante_recusado_pelo_teto_de_bits(self) -> None:
+        from peg_monitor import parse_exact_price
+
+        with self.assertRaises(PegMonitorError):
+            parse_exact_price(10**100000)
+        with self.assertRaises(PegMonitorError):
+            parse_exact_price(Fraction(1, 10**100000))
+        # Dentro do teto segue aceito e exato.
+        self.assertEqual(parse_exact_price("1e256"), Fraction(10) ** 256)
+
+    def test_display_exato_quando_desvio_estoura_float(self) -> None:
+        big = Fraction(2**4000)
+        tiny = Fraction(1, 2**4000)
+        res = evaluate_asset_peg("mBIG", big, tiny)
+        self.assertEqual(res["status"], "CIRCUIT_BREAKER")
+        expected = (big - tiny) * 10000 / tiny
+        self.assertEqual(
+            res["deviation_bps_exact"],
+            f"{expected.numerator}/{expected.denominator}",
+        )
+        digits = str((expected * 10000).numerator // (expected * 10000).denominator)
+        self.assertTrue(res["deviation_bps_display"].startswith(digits[:-4]))
+        self.assertTrue(res["deviation_bps_display"].endswith(digits[-4:]))
+        snap = evaluate_peg_snapshot(
+            [{"asset": "mBIG", "pool_price": big, "oracle_price": tiny}]
+        )
+        self.assertEqual(snap["max_abs_deviation_bps_display"], res["deviation_bps_display"])
+
+    def test_duplicado_por_caixa_recusado(self) -> None:
+        with self.assertRaises(PegMonitorError):
+            evaluate_peg_snapshot(
+                [
+                    {"asset": "BTC", "pool_price": 100, "oracle_price": 100},
+                    {"asset": "btc", "pool_price": 100, "oracle_price": 100},
+                ]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

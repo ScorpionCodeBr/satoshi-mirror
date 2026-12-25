@@ -45,6 +45,22 @@ except ImportError:  # pragma: no cover - quando prototype/ está em sys.path
 DEFAULT_WARN_BPS = 50
 DEFAULT_CRIT_BPS = PROTOCOL_MAX_DEVIATION_BPS
 
+# Declared caps on price inputs (maintenance amendment 9, 2026-12-24):
+# a price is a short exact literal, never an unbounded integer factory.
+# Before this cap, the 11-character string "1e1000000" built a
+# 3,321,929-bit numerator in ~0.33 s (cost linear in the exponent, so
+# "1e100000000" would take minutes and gigabytes), and "1e4000" already
+# crashed evaluate_asset_peg with a raw OverflowError in the float
+# display. The caps are judged BEFORE the expensive construction:
+# text length and exponent magnitude first, result bit length after.
+MAX_PRICE_TEXT_CHARS = 128
+MAX_PRICE_EXPONENT = 256
+# 4096 bits per side keeps every derived string under Python's
+# int->str digit limit: a deviation multiplies one side by the other's
+# denominator, so its numerator/denominator stay below ~2^8206
+# (~2,470 decimal digits < 4,300).
+MAX_PRICE_BITS = 4096
+
 _SEVERITY_ORDER = {
     "OK": 0,
     "WARN": 1,
@@ -73,6 +89,23 @@ def parse_exact_price(raw: Any, label: str = "price") -> Fraction:
         text = raw.strip()
         if not text:
             raise PegMonitorError(f"{label} vazio")
+        if len(text) > MAX_PRICE_TEXT_CHARS:
+            raise PegMonitorError(
+                f"{label} excede o teto declarado de {MAX_PRICE_TEXT_CHARS} "
+                f"caracteres para um literal de preço: {len(text)}"
+            )
+        if "/" not in text:
+            mantissa, sep, exponent = text.lower().partition("e")
+            if sep:
+                try:
+                    exp_value = int(exponent.replace("_", ""))
+                except ValueError as exc:
+                    raise PegMonitorError(f"{label} inválido: {raw!r}") from exc
+                if abs(exp_value) > MAX_PRICE_EXPONENT:
+                    raise PegMonitorError(
+                        f"{label} com expoente {exp_value} fora do teto "
+                        f"declarado ±{MAX_PRICE_EXPONENT}"
+                    )
         try:
             value = Fraction(text)
         except (ValueError, ZeroDivisionError) as exc:
@@ -81,15 +114,44 @@ def parse_exact_price(raw: Any, label: str = "price") -> Fraction:
         raise PegMonitorError(f"{label} com tipo não suportado: {type(raw).__name__}")
 
     try:
-        return _require_price(value, label=label)
+        value = _require_price(value, label=label)
     except AmmError as exc:
         raise PegMonitorError(str(exc)) from exc
+    if (
+        value.numerator.bit_length() > MAX_PRICE_BITS
+        or value.denominator.bit_length() > MAX_PRICE_BITS
+    ):
+        raise PegMonitorError(
+            f"{label} excede o teto declarado de {MAX_PRICE_BITS} bits "
+            "para numerador/denominador de preço"
+        )
+    return value
 
 
 def _validate_band(bps: Any, label: str) -> int:
     if isinstance(bps, bool) or not isinstance(bps, int) or bps < 0:
         raise PegMonitorError(f"{label} deve ser inteiro >= 0, obtido {bps!r}")
     return bps
+
+
+def _format_bps_display(value: Fraction) -> str:
+    """Display de bps com 4 casas; exato mesmo fora do alcance de float.
+
+    O caminho float é o histórico (idêntico para qualquer desvio que um
+    float representa). Acima disso, ``float(Fraction)`` levanta
+    OverflowError cru — o display é então montado da expansão decimal
+    exata, arredondando a 4ª casa, sem nunca tocar em float.
+    """
+    try:
+        return f"{float(value):.4f}"
+    except OverflowError:
+        scaled = abs(value) * 10000
+        quotient, remainder = divmod(scaled.numerator, scaled.denominator)
+        if 2 * remainder >= scaled.denominator:
+            quotient += 1
+        digits = str(quotient).rjust(5, "0")
+        sign = "-" if value < 0 else ""
+        return f"{sign}{digits[:-4]}.{digits[-4:]}"
 
 
 def _canonical_sha256(payload: dict[str, Any]) -> str:
@@ -150,7 +212,7 @@ def evaluate_asset_peg(
         "pool_price": str(pool_f),
         "oracle_price": str(oracle_f),
         "deviation_bps_exact": f"{dev_bps.numerator}/{dev_bps.denominator}",
-        "deviation_bps_display": f"{float(dev_bps):.4f}",
+        "deviation_bps_display": _format_bps_display(dev_bps),
         "abs_deviation_bps_exact": f"{abs_dev.numerator}/{abs_dev.denominator}",
         "warn_bps": warn,
         "crit_bps": crit,
@@ -179,7 +241,7 @@ def evaluate_peg_snapshot(
         if not isinstance(obs, dict):
             raise PegMonitorError(f"observação #{idx} deve ser um objeto dict")
         asset = obs.get("asset")
-        if isinstance(asset, str) and asset.strip() in seen_assets:
+        if isinstance(asset, str) and asset.strip().casefold() in seen_assets:
             raise PegMonitorError(f"ativo duplicado no snapshot: {asset.strip()!r}")
         item = evaluate_asset_peg(
             asset=obs.get("asset", ""),
@@ -188,7 +250,7 @@ def evaluate_peg_snapshot(
             warn_bps=obs.get("warn_bps", default_warn_bps),
             crit_bps=obs.get("crit_bps", default_crit_bps),
         )
-        seen_assets.add(item["asset"])
+        seen_assets.add(item["asset"].casefold())
         results.append(item)
 
         abs_dev = Fraction(item["abs_deviation_bps_exact"])
@@ -208,7 +270,7 @@ def evaluate_peg_snapshot(
         "overall_status": overall_status,
         "worst_asset": worst_asset,
         "max_abs_deviation_bps_exact": f"{worst_abs.numerator}/{worst_abs.denominator}",
-        "max_abs_deviation_bps_display": f"{float(worst_abs):.4f}",
+        "max_abs_deviation_bps_display": _format_bps_display(worst_abs),
         "counts": counts,
         "assets": results,
     }
