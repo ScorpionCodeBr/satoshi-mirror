@@ -6,7 +6,9 @@ description = "Satoshi Mirror Phase 1 qBTC vault: VaultTerms and Taproot MuSig2 
 license = "MIT"
 
 [dependencies]
-secp256k1 = { version = "0.33" }
+# Keep aligned with musig2 0.4 (secp 0.7) for direct PublicKey/SecretKey/Signature
+# trait interop without linking a third copy of libsecp256k1.
+secp256k1 = { version = "0.31" }
 musig2 = "0.4"
 sha2 = "0.11"
 hex = "0.4"
