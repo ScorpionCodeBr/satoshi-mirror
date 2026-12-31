@@ -23,3 +23,5 @@ jobs:
         run: ruff check --select E9,F63,F7,F82 .
       - name: Executar testes
         run: PYTHONPATH=. pytest -q
+      - name: Executar testes Rust (mirror-vault)
+        run: cargo test --manifest-path prototype/vault/Cargo.toml
