@@ -916,6 +916,65 @@ never the L1 vault), price-only. Dated readings 2027-01-17,
 2027-03-17, 2027-06-17, executed by the loop, not automatic
 in code.
 
+**Maintenance amendment 12, 2026-12-31 (adversarial probe of
+the formal-verification bridge that landed with the external
+Lean 4 work: the Python "property bridge" verified nothing).**
+Origin had advanced since amendment 11 with external commits
+(Lean 4.15.0 zero-sorry proofs of four core invariants, a
+15,000-case Python property bridge mirroring them, CI and
+Dependabot hardening; no core engine code changed). The Lean
+theorems themselves are honest arithmetic statements. The
+Python bridge was not a bridge: its three tests restated the
+theorems as pure Python arithmetic over random inputs and
+imported no production code at all, so they passed no matter
+what the engines did -- circular verification, the failure
+mode the project's own rules prohibit. Proven with numbers:
+against a deliberately mutated copy of the engines (a
+`transfer` that creates 1 sat out of nothing; positions
+booked with half their collateral) the old bridge still
+passed 3/3, blind to both mutations.
+
+The bridge file is rewritten, in two labelled kinds. The
+original seeded loops stay, explicitly as *arithmetic
+mirrors* of the statements -- including the tranche theorem,
+which has no production counterpart in the prototype and is
+now labelled design-only instead of dressed up as a code
+check. Added are production bridges whose oracle is the
+test's own operation log and the records the engines return,
+never the engines' internal formulas: (1) a seeded
+300-operation stream over `QbtcWrap` (mint / transfer / burn)
+checked after every operation against the test's own balances
+and totals, plus a vault-loss scenario -- backing 90,000
+against circulation 150,000 refuses new mints (the 2026-12-17
+fix, exercised end-to-end) and a 30,000-sat burn releases
+exactly 18,000 with a 12,000 haircut; (2) 200 seeded
+`MirrorChain` mints across classes A/B/C, each checked from
+the position's raw fields: debt at entry prices never exceeds
+collateral (the Lean conclusion) and no position is
+liquidatable at its entry prices. Teeth verified both ways:
+the new bridge fails on the mutated copy (2 failures, one per
+engine) and passes 6/6 on the real code. The file also moved
+to `unittest` style, so it runs under both the CI pytest
+runner and plain unittest (which collected 0 tests from the
+old function-style file).
+
+Speed, measured this round on the shared VM: the full bridge
+(300 wrap operations with per-operation oracle assertions,
+200 chain mints, 15,000 arithmetic cases) runs in ~0.30 s;
+`simulate.py` exit 0 in ~0.10 s wall. No pathological cost
+found. Reverified by the integrator: bridge 6/6 green (3
+before this round), consumers qBTC wrap 28/28 and Mirror
+Chain 92/92 green in the same batch; the full suite was NOT
+re-run this round and no full-suite pass is claimed -- the
+discovered inventory is 1,373 tests in 38 modules. Rust vault
+not re-run (untouched). 20/20 unchanged. Mandatory label
+stands: design/engine/simulations, not a product, adoption
+zero, no live rollup or operators, real peg/stability
+unproven, L1 backing not quantum-protected (qBTC protects
+authorisation, never the L1 vault), price-only. Dated
+readings 2027-01-17, 2027-03-17, 2027-06-17, executed by the
+loop, not automatic in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;
