@@ -89,6 +89,30 @@ class MintRedeem(unittest.TestCase):
         self.chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
 
 
+class WhitespaceIdentities(unittest.TestCase):
+    """Amendment 14: "mSPY " minted in class C while "mSPY"
+    stood pinned to class A -- the same padded-identity flaw
+    the perp book had. Names must be non-blank with no
+    surrounding whitespace."""
+
+    def test_padded_symbol_cannot_escape_the_pin(self):
+        chain = MirrorChain()
+        chain.mint("alice", "mSPY", "A", VALUE, BTC, SPY)
+        for padded in ("mSPY ", " mSPY", "mSPY\n", "mSPY\t"):
+            with self.assertRaises(MirrorChainError):
+                chain.mint("alice", padded, "C", VALUE, BTC, SPY)
+        self.assertEqual(len(chain.positions), 1)
+        chain.conservation_check()
+
+    def test_padded_and_blank_owners_refused(self):
+        chain = MirrorChain()
+        for bad in ("alice ", " alice", " ", ""):
+            with self.assertRaises(MirrorChainError):
+                chain.mint(bad, "mSPY", "A", VALUE, BTC, SPY)
+        self.assertEqual(chain.positions, {})
+        chain.conservation_check()
+
+
 class Liquidation(unittest.TestCase):
     def setUp(self):
         self.chain = MirrorChain()

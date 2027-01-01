@@ -27,9 +27,13 @@ mutant engine booking class-C margins with the class-A formula
 is caught by this oracle (inflow 5.501 vs 4.101 qBTC booked).
 
 Scope limit, stated honestly: the formal class-closure seed
-payout (``close_class``) is a separate outflow path this oracle
-does not wrap; the driver never triggers it, and no scenario
-below closes a class.
+payout (``close_class``) was a separate outflow path this
+oracle did not wrap when it was introduced (amendment 13);
+amendment 14 wraps it -- see ``OracleEngine.close_class`` and
+``TestClassClosureConservation`` below, which recompute the
+fee sweep, the retained dust reserve and every pro-rata
+payout from the pre-closure state, outside the producer's
+distribution code.
 """
 
 import os
@@ -88,6 +92,77 @@ class OracleEngine(PerpEngine):
                                         asset_usd_cents, hour)
         if settled_margin > 0:
             self.o_out += settled_margin
+        return result
+
+    def close_class(self, asset_class, hour, btc_usd_cents=None):
+        # Independent expectation, recomputed from the state
+        # standing BEFORE the call and the spec rules in the
+        # close_class docstring (fee layer sweeps to treasury;
+        # principal above any retained dust reserve returns
+        # pro-rata by recorded seed; the legacy unrecorded
+        # share stays locked) -- never from the producer's
+        # _distribute_closure arithmetic.
+        insurance_before = self.insurance[asset_class]
+        fee_before = self._fee_balance[asset_class]
+        dust_before = self._dust_reserve[asset_class]
+        seed_before = list(self.seed_ledger)
+        live_before = [p for p in self.positions.values()
+                       if not p.closed
+                       and p.asset_class == asset_class]
+        result = super().close_class(
+            asset_class, hour, btc_usd_cents=btc_usd_cents)
+        if result.get("dust_tail"):
+            dust = sum(
+                (p.units * self._last_asset_cents[p.symbol]
+                 for p in live_before), Fraction(0))
+            retained = min(
+                insurance_before,
+                dust * D.DUST_TAIL_RESERVE_BPS / D.BPS
+                / btc_usd_cents)
+            if result["dust_reserve_qbtc"] != retained:
+                raise AssertionError(
+                    f"dust reserve: oracle {retained} != "
+                    f"producer {result['dust_reserve_qbtc']}")
+        else:
+            retained = Fraction(0)
+        if result["already_closed"] and dust_before == 0:
+            # Terminal idempotence: with no dust reserve left
+            # to release, a repeat closure pays nothing again
+            # -- the locked legacy share stays locked, it is
+            # NOT redistributed to the recorded seeders.
+            fee_expected = Fraction(0)
+            principal = Fraction(0)
+        else:
+            fee_expected = min(
+                fee_before, max(insurance_before - retained,
+                                Fraction(0)))
+            principal = insurance_before - fee_expected - retained
+        recorded = {}
+        total_seed = Fraction(0)
+        for cls, seeder, qbtc, _hour in seed_before:
+            if cls != asset_class:
+                continue
+            total_seed += qbtc
+            if seeder is not None:
+                recorded[seeder] = (recorded.get(
+                    seeder, Fraction(0)) + qbtc)
+        payouts_expected = {}
+        if principal > 0 and total_seed > 0:
+            for seeder, seeded in recorded.items():
+                payouts_expected[seeder] = (
+                    principal * seeded / total_seed)
+        if result["fee_swept_qbtc"] != fee_expected:
+            raise AssertionError(
+                f"fee swept: oracle {fee_expected} != "
+                f"producer {result['fee_swept_qbtc']}")
+        if result["payouts"] != payouts_expected:
+            raise AssertionError(
+                f"payouts: oracle {payouts_expected} != "
+                f"producer {result['payouts']}")
+        if result["locked_qbtc"] != self.insurance[asset_class]:
+            raise AssertionError("locked != remaining insurance")
+        self.o_out += sum(result["payouts"].values(),
+                          Fraction(0))
         return result
 
 
@@ -163,6 +238,110 @@ class TestDirectEngineConservation(OracleAssertions,
         engine.settle("mMXRF11", btc, 2_100)
         paid = engine.close(short_pid, btc, 2_100, hour=1)
         self.assertGreater(paid, 0)
+        self.assert_oracle_conservation(engine)
+
+
+class TestClassClosureConservation(OracleAssertions,
+                                   unittest.TestCase):
+    """close_class under the independent oracle (amendment 14).
+
+    Every scenario asserts the exact identity with the closure
+    payouts counted as outflow, on top of the wrapper's own
+    recomputation of fee sweep, reserve and payouts.
+    """
+
+    BTC = 4_750_000
+    SPY = 68_000
+    VALUE = 1_000_000
+    EVIDENCE = "a" * 64
+
+    def pair(self, engine, notional=None):
+        notional = self.VALUE if notional is None else notional
+        long_pid = engine.open(
+            "alice", "mSPY", "A", "long", notional, 2,
+            self.BTC, self.SPY)
+        short_pid = engine.open(
+            "bob", "mSPY", "A", "short", notional, 2,
+            self.BTC, self.SPY)
+        return long_pid, short_pid
+
+    def test_ordinary_dormant_closure(self):
+        engine = OracleEngine()
+        engine.seed_insurance(
+            "A", Fraction(300_000, self.BTC), seeder="seeder-1",
+            hour=0)
+        engine.seed_insurance(
+            "A", Fraction(200_000, self.BTC), seeder="seeder-2",
+            hour=0)
+        engine.seed_insurance(
+            "A", Fraction(100_000, self.BTC), hour=0)  # legacy
+        long_pid, short_pid = self.pair(engine)
+        engine.close(long_pid, self.BTC, self.SPY, hour=10)
+        engine.close(short_pid, self.BTC, self.SPY, hour=10)
+        result = engine.close_class("A", 10 + 4_320)
+        self.assertFalse(result["already_closed"])
+        # Legacy sixth of the principal has no owner: locked.
+        self.assertGreater(result["locked_qbtc"], 0)
+        self.assert_oracle_conservation(engine)
+        # Idempotent: a second closure pays nothing again.
+        again = engine.close_class("A", 10 + 4_320)
+        self.assertTrue(again["already_closed"])
+        self.assertEqual(again["payouts"], {})
+        self.assert_oracle_conservation(engine)
+
+    def test_emergency_empty_closure(self):
+        engine = OracleEngine()
+        engine.seed_insurance(
+            "A", Fraction(300_000, self.BTC), seeder="seeder-1",
+            hour=0)
+        long_pid, short_pid = self.pair(engine)
+        engine.declare_emergency_closure(
+            "A", "oracle_dead", 9, self.EVIDENCE, hour=2)
+        engine.close(long_pid, self.BTC, self.SPY, hour=10)
+        engine.close(short_pid, self.BTC, self.SPY, hour=10)
+        result = engine.close_class("A", 11)
+        self.assertTrue(result["emergency"])
+        self.assertEqual(engine.insurance["A"], 0)
+        self.assert_oracle_conservation(engine)
+
+    def test_dust_tail_closure_and_reserve_release(self):
+        engine = OracleEngine()
+        engine.seed_insurance(
+            "A", Fraction(300_000, self.BTC), seeder="seeder-1",
+            hour=0)
+        engine.seed_insurance(
+            "A", Fraction(200_000, self.BTC), seeder="seeder-2",
+            hour=0)
+        long_pid, short_pid = self.pair(engine, notional=40_000)
+        engine.declare_emergency_closure(
+            "A", "oracle_dead", 9, self.EVIDENCE, hour=10)
+        result = engine.close_class(
+            "A", 10 + 4_320, btc_usd_cents=self.BTC)
+        self.assertTrue(result["dust_tail"])
+        self.assertGreater(result["dust_reserve_qbtc"], 0)
+        self.assert_oracle_conservation(engine)
+        engine.close(long_pid, self.BTC, self.SPY, hour=5_000)
+        engine.close(short_pid, self.BTC, self.SPY, hour=5_000)
+        release = engine.close_class("A", 5_001)
+        self.assertTrue(release["already_closed"])
+        self.assertEqual(engine.insurance["A"], 0)
+        self.assert_oracle_conservation(engine)
+
+    def test_refused_closure_moves_nothing(self):
+        engine = OracleEngine()
+        engine.seed_insurance(
+            "A", Fraction(300_000, self.BTC), seeder="seeder-1",
+            hour=0)
+        long_pid, short_pid = self.pair(engine)
+        engine.close(long_pid, self.BTC, self.SPY, hour=10)
+        engine.close(short_pid, self.BTC, self.SPY, hour=10)
+        in_before, out_before = engine.o_in, engine.o_out
+        insurance_before = engine.insurance["A"]
+        with self.assertRaises(Exception):
+            engine.close_class("A", 10 + 4_319)  # one hour early
+        self.assertEqual(engine.o_in, in_before)
+        self.assertEqual(engine.o_out, out_before)
+        self.assertEqual(engine.insurance["A"], insurance_before)
         self.assert_oracle_conservation(engine)
 
 

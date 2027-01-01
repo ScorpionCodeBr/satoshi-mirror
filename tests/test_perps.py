@@ -484,6 +484,51 @@ class PerpClassClosure(unittest.TestCase):
         engine.conservation_check()
 
 
+class WhitespaceIdentities(unittest.TestCase):
+    """Amendment 14: a padded name was a second identity.
+
+    The symbol-class pin, the settlement book and the seed
+    ledger are keyed on the raw string, so "mSPY " opened in
+    class C while "mSPY" stood pinned to class A (margin
+    US$ 25,000.00 booked under the wrong class), "alice "
+    posed as a party distinct from "alice", and a closure
+    would have split one seeder's payout between "seeder-1"
+    and "seeder-1 ". Names must be non-blank with no
+    surrounding whitespace, as in the derivatives book
+    (amendment 11).
+    """
+
+    def test_padded_symbol_cannot_escape_the_pin(self):
+        engine = PerpEngine()
+        pair(engine)  # pins mSPY to class A
+        for padded in ("mSPY ", " mSPY", "mSPY\n", "mSPY\t"):
+            with self.assertRaises(PerpError):
+                engine.open("alice", padded, "C", "long", VALUE,
+                            1, BTC, SPY)
+        self.assertEqual(len(engine.positions), 2)
+        engine.conservation_check()
+
+    def test_padded_and_blank_names_refused_everywhere(self):
+        engine = PerpEngine()
+        for bad in ("alice ", " alice", " ", ""):
+            with self.assertRaises(PerpError):
+                engine.open(bad, "mSPY", "A", "long", VALUE, 2,
+                            BTC, SPY)
+            with self.assertRaises(PerpError):
+                engine.seed_insurance(
+                    "A", Fraction(1, BTC), seeder=bad, hour=0)
+        for bad in (7, ["alice"]):
+            with self.assertRaises(PerpError):
+                engine.seed_insurance(
+                    "A", Fraction(1, BTC), seeder=bad, hour=0)
+        with self.assertRaises(PerpError):
+            engine.open(None, "mSPY", "A", "long", VALUE, 2,
+                        BTC, SPY)
+        self.assertEqual(engine.positions, {})
+        self.assertEqual(engine.seed_ledger, [])
+        engine.conservation_check()
+
+
 class Liquidation(unittest.TestCase):
     def setUp(self):
         self.engine = PerpEngine()

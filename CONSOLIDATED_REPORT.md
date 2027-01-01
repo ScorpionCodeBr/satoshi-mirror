@@ -1032,6 +1032,67 @@ L1 vault), price-only. Dated readings 2027-01-17,
 2027-03-17, 2027-06-17, executed by the loop, not automatic
 in code.
 
+**Maintenance amendment 14, 2027-01-01 (the close_class
+oracle gap left open by amendment 13, and whitespace
+identities bypassing the symbol-class pin in both engines).**
+Two parts, each reproduced with numbers before its fix.
+
+(1) The conservation oracle now wraps ``close_class``. The
+wrapper in ``tests/test_perp_run_conservation.py``
+recomputes, from the state standing before the call and the
+spec rules in the method's docstring, the fee sweep, the
+retained dust reserve and every pro-rata payout, and counts
+the payouts as outflow in the exact identity. Four new
+scenarios pass under it: an ordinary dormant closure with
+two recorded seeders plus a legacy unrecorded share (whose
+share stays locked, and a repeat closure pays nothing again
+-- the oracle's first draft expected a redistribution of the
+locked share and was corrected to the documented rule, with
+the reason recorded in the wrapper), an emergency closure of
+an emptied book, a dust-tail closure whose reserve release
+on the second call also balances, and a refused closure (one
+hour early) that moves nothing. Teeth, proven by mutation in
+place and reverted exactly: an engine paying recorded
+seeders in equal shares instead of pro-rata by seed fails
+2 of the 4 oracle scenarios.
+
+(2) Whitespace was a second identity in the perp book and
+in Mirror Chain -- the flaw class the derivatives book
+closed in amendment 11, still open in the other two engines.
+The symbol-class pin, the settlement book and the seed
+ledger are keyed on the raw string: after ``"mSPY"`` was
+pinned to class A, ``"mSPY "`` opened a perp in class C
+(class-C margin of 2,500,000 cents booked on a US$ 10,000
+notional) and minted on Mirror Chain in class C; ``"alice "``
+was accepted as an owner distinct from ``"alice"``, and a
+perp closure would have split one seeder's payout between
+``"seeder-1"`` and ``"seeder-1 "``. Names (owner, symbol)
+in both engines and the perp seeder must now be non-blank
+strings with no surrounding whitespace, exactly as written,
+matching the derivatives rule. Four new regression tests
+(2 per engine) fail on the pre-amendment code and pass
+after; no existing test used a padded name.
+
+Speed, measured this round on the shared VM: ``simulate.py``
+exit 0 in ~0.11 s wall; 20,000 hostile padded opens refused
+in ~92 ms; a ``close_class`` distribution in ~0.05 ms; the
+conservation check over a 2,000-position book in ~2 ms. No
+pathological cost found in the probed paths; the name check
+adds one ``strip()`` comparison per validated name.
+Reverified by the integrator: the touched modules and their
+consumers (perp run conservation, perps, Mirror Chain, perp
+run, Phase 2 run, criterion run, derivative run, Lean
+bridge, speed, simulate) 344/344 green in one batch; the
+full suite was NOT re-run this round and no full-suite pass
+is claimed. Rust vault not re-run (untouched). 20/20
+unchanged. Mandatory label stands: design/engine/
+simulations, not a product, adoption zero, no live rollup
+or operators, real peg/stability unproven, L1 backing not
+quantum-protected (qBTC protects authorisation, never the
+L1 vault), price-only. Dated readings 2027-01-17,
+2027-03-17, 2027-06-17, executed by the loop, not automatic
+in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

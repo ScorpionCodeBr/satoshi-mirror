@@ -418,8 +418,15 @@ class MirrorChain:
 
     @staticmethod
     def _check_name(value, name):
-        if not isinstance(value, str) or not value:
-            raise MirrorChainError(f"{name} must be a non-empty name")
+        # Same whitespace-identity guard as the perp book: the
+        # symbol-class pin is keyed on the raw string, so a
+        # padded symbol minted as a new symbol outside its
+        # pinned class. Non-blank, no surrounding whitespace.
+        if not isinstance(value, str) or not value.strip() \
+                or value != value.strip():
+            raise MirrorChainError(
+                f"{name} must be a non-blank name with no "
+                "surrounding whitespace")
 
     @classmethod
     def _check_prices(cls, btc_usd_cents, asset_usd_cents):

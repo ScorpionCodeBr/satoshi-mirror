@@ -462,8 +462,19 @@ class PerpEngine:
 
     @staticmethod
     def _check_name(name, value):
-        if not isinstance(value, str) or not value:
-            raise PerpError(f"{name} must be a non-empty name")
+        # A name carrying surrounding whitespace is a second
+        # identity for the same human name: the symbol-class
+        # pin, the settlement book and the seed ledger are all
+        # keyed on the raw string, so "mSPY " traded as a new
+        # symbol outside the class "mSPY" was pinned to (the
+        # derivatives book closed this in amendment 11; the
+        # perp book still had it). Names must be non-blank
+        # strings with no surrounding whitespace, as written.
+        if not isinstance(value, str) or not value.strip() \
+                or value != value.strip():
+            raise PerpError(
+                f"{name} must be a non-blank name with no "
+                "surrounding whitespace")
         return value
 
     @staticmethod
@@ -1487,8 +1498,11 @@ class PerpEngine:
         D._check_class(asset_class)
         qbtc = self._check_qbtc("insurance seed", qbtc)
         if seeder is not None and (not isinstance(seeder, str)
-                                   or not seeder):
-            raise PerpError("seeder must be a non-empty name or None")
+                                   or not seeder.strip()
+                                   or seeder != seeder.strip()):
+            raise PerpError(
+                "seeder must be a non-blank name with no "
+                "surrounding whitespace, or None")
         self._check_hour(hour, allow_none=True)
         if asset_class in self._closed_classes:
             raise PerpError(f"class {asset_class} is formally closed")
