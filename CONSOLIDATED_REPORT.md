@@ -975,6 +975,63 @@ authorisation, never the L1 vault), price-only. Dated
 readings 2027-01-17, 2027-03-17, 2027-06-17, executed by the
 loop, not automatic in code.
 
+**Maintenance amendment 13, 2026-12-31 (independent
+conservation oracle for the perp run -- the named queue item
+left open by the 2026-12-18 round).** Until this round the
+long perp run's only conservation evidence was the engine's
+own `conservation_check()`: the producer comparing its own
+`_in`/`_out` counters against the holdings it booked. That
+check is necessary but circular in one specific way -- a flow
+booked consistently at the wrong amount passes it, because
+counter and holding move together. The new
+`tests/test_perp_run_conservation.py` rebuilds the flow
+ledger from outside the counters: inflow from the
+`seed_insurance`/`top_up` arguments and from margin + fee
+recomputed with the `decisions.py` spec formulas at each
+open's BTC price; outflow from `close` return values and,
+for liquidations, from the settled margin read off the
+position state before `_liquidate_one` runs (never the
+keeper/owner split the producer books); held read directly
+from final state. The identity oracle-in == held +
+oracle-out must hold exactly, and the oracle totals must
+equal the engine's counters.
+
+Results, exact Fractions throughout: the default 2,160-hour
+run, two further seeds, a -95% BTC gap liquidating all 14
+sides, an asset spike drawing the class sub-fund (482,505
+cents drawn), and a combined BTC gap + asset spike that
+exhausts a sub-fund and lands an 8,813,449-cent haircut on
+the winning side -- the identity holds in every scenario,
+and the oracle totals match the engine counters exactly.
+No flaw found in the engine. Teeth, proven by mutation on a
+discarded copy: an engine that books class-C margins with
+the class-A spec formula is internally consistent (its own
+`conservation_check()` passes, counter and holding wrong
+together) and the oracle catches it -- inflow 5.501 qBTC
+recomputed against 4.101 qBTC booked. Stated scope limit:
+the formal class-closure seed payout (`close_class`) is a
+separate outflow path this oracle does not wrap; the driver
+never triggers it and no scenario here closes a class, so
+that path keeps only the producer's own check -- recorded,
+not hidden.
+
+Speed, measured this round on the shared VM: `simulate.py`
+exit 0 in ~0.7 s wall; the default 2,160-hour perp run
+3.5-4.8 s per run (three runs, shared-VM variance); the new
+oracle suite (6 tests, five of them full driver runs) plus
+`test_perp_run` 13/13 green in ~13 s; `test_perps` 86/86 and
+`test_speed` 12/12 green. No production code changed, so no
+before/after optimisation is claimed; no pathological cost
+found in the probed paths. The full suite was NOT re-run
+this round and no full-suite pass is claimed. 20/20
+unchanged. Mandatory label stands: design/engine/
+simulations, not a product, adoption zero, no live rollup
+or operators, real peg/stability unproven, L1 backing not
+quantum-protected (qBTC protects authorisation, never the
+L1 vault), price-only. Dated readings 2027-01-17,
+2027-03-17, 2027-06-17, executed by the loop, not automatic
+in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;
