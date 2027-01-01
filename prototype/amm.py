@@ -625,11 +625,23 @@ class AmmPool(BreakerHaltMixin):
 
     # -- liquidity ---------------------------------------------------
 
+    @staticmethod
+    def _check_provider(provider):
+        # Shares are keyed on the raw provider string, so a
+        # padded spelling was a second LP identity for the same
+        # party and a blank " " was an LP (the derivatives and
+        # perp books closed this in amendments 11 and 14; the
+        # AMM still had it). Non-blank, no surrounding whitespace.
+        if not isinstance(provider, str) or not provider.strip() \
+                or provider != provider.strip():
+            raise AmmError(
+                "provider must be a non-blank name with no "
+                "surrounding whitespace")
+
     def add_liquidity(self, provider, amount_m, amount_q):
         if self.halted:
             raise AmmError(f"pool halted: {self.halt_reason}")
-        if not isinstance(provider, str) or not provider:
-            raise AmmError("provider must be a non-empty string")
+        self._check_provider(provider)
         _require_int(amount_m, "amount_m")
         _require_int(amount_q, "amount_q")
         if self.total_shares == 0:
@@ -670,8 +682,7 @@ class AmmPool(BreakerHaltMixin):
 
     def remove_liquidity(self, provider, shares):
         # Never halted: exit is always open (section 5.3 asymmetry).
-        if not isinstance(provider, str) or not provider:
-            raise AmmError("provider must be a non-empty string")
+        self._check_provider(provider)
         _require_int(shares, "shares")
         held = self.shares.get(provider, 0)
         if shares > held:

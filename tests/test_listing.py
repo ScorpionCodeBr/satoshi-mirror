@@ -453,5 +453,41 @@ class TestAdversarialMaintenance20261217(unittest.TestCase):
             proposal.adjudicate(day=108, fraud_voters="op1")
 
 
+class TestWhitespaceIdentities(unittest.TestCase):
+    """Amendment 15: padded/blank names are not second identities.
+
+    Bond payouts, the one-challenge-per-challenger rule and the
+    adjudication ballot are all keyed on raw strings, so
+    "alice " split a bond payout, challenged twice, and padded
+    voter spellings counted as distinct operators toward the
+    9-of-11 / 7-of-11 bars.
+    """
+
+    def test_padded_and_blank_bond_contributor_refused(self):
+        for bad in ("alice ", " alice", " "):
+            with self.assertRaises(ListingError):
+                ListingRegistry().propose(**proposal_kwargs(
+                    bond_contributors={bad: 1_000_00}))
+
+    def test_padded_challenger_cannot_challenge_twice(self):
+        proposal = ListingRegistry().propose(**proposal_kwargs())
+        proposal.challenge("carol", 100_00, day=101)
+        with self.assertRaises(ListingError):
+            proposal.challenge("carol ", 100_00, day=102)
+        self.assertEqual(list(proposal.challenges), ["carol"])
+
+    def test_padded_voter_spelling_cannot_reach_the_fraud_bar(self):
+        # 8 distinct operators wearing 9 spellings: "op1 " is
+        # op1 again, not a ninth operator. Without the guard this
+        # ballot met the 9-of-11 fraud bar and slashed the bond.
+        proposal = challenged_proposal()
+        ballot = OPERATORS[:8] + ["op1 "]
+        with self.assertRaises(ListingError):
+            proposal.adjudicate(day=108, fraud_voters=ballot,
+                                evidence_hash=EVIDENCE)
+        self.assertIsNone(proposal.outcome)
+        self.assertEqual(proposal.payouts, {})
+
+
 if __name__ == "__main__":
     unittest.main()

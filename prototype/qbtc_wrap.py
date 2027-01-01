@@ -115,8 +115,19 @@ class QbtcWrapError(Exception):
 
 
 def _check_name(name, value):
-    if not isinstance(value, str) or not value:
-        raise QbtcWrapError(f"{name} must be a non-empty name")
+    # A name carrying surrounding whitespace is a second identity
+    # for the same party: balances, the fresh-vault-address set
+    # and release addresses are all keyed on the raw string, so
+    # "alice " held a balance apart from "alice" and a used vault
+    # address wearing a trailing space counted as fresh (the
+    # derivatives and perp books closed this in amendments 11
+    # and 14; the wrap still had it). Non-blank, no surrounding
+    # whitespace, as written.
+    if not isinstance(value, str) or not value.strip() \
+            or value != value.strip():
+        raise QbtcWrapError(
+            f"{name} must be a non-blank name with no "
+            "surrounding whitespace")
 
 
 def _check_sats(name, value, allow_zero=False):

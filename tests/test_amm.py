@@ -626,5 +626,22 @@ class TestAdversarialMaintenance20261218Core(unittest.TestCase):
         with self.assertRaises(AmmError):
             pool.remove_liquidity(["lp1"], 1)
 
+class TestWhitespaceIdentities(unittest.TestCase):
+    """Amendment 15: a padded or blank provider is not a second LP.
+
+    Shares are keyed on the raw provider string, so "lp1 " minted
+    a separate share identity from "lp1" and " " was an LP.
+    """
+
+    def test_padded_and_blank_provider_refused(self):
+        pool = make_pool()
+        for bad in ("lp1 ", " lp1", " ", ""):
+            with self.assertRaises(AmmError):
+                pool.add_liquidity(bad, 1_000, 2_000)
+            with self.assertRaises(AmmError):
+                pool.remove_liquidity(bad, 1)
+        self.assertEqual(sorted(pool.shares), ["lp1"])
+
+
 if __name__ == "__main__":
     unittest.main()

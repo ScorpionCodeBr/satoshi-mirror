@@ -1093,6 +1093,60 @@ L1 vault), price-only. Dated readings 2027-01-17,
 2027-03-17, 2027-06-17, executed by the loop, not automatic
 in code.
 
+**Maintenance amendment 15, 2027-01-01 (whitespace identities
+in the three engines amendments 11/14 had not covered: the
+AMM, the qBTC wrap and the listing flow).** The rotation
+probe extended the amendment-14 question to every remaining
+engine that keys state on a party's name. All three still
+had the flaw, each reproduced with numbers before its fix.
+In the AMM, ``add_liquidity("alice ", ...)`` minted 22,360
+shares as an LP distinct from ``"alice"`` and a blank
+``" "`` provider was accepted as an LP. In the qBTC wrap,
+``"alice "`` minted into a balance apart from ``"alice"``
+(100,000 vs 50,000 sats side by side), a blank ``" "`` owner
+held 10,000 sats, and a used vault address wearing a
+trailing space counted as fresh, defeating the
+fresh-address-per-lock rule. In the listing flow, a bond
+split across ``"alice"`` (49,999 cents) and ``"alice "``
+(1 cent) was accepted as two contributors, a blank ``" "``
+contributor could post the whole bond alone, ``"carol "``
+could challenge after ``"carol"`` already had (one challenge
+per challenger is keyed on the raw string), and -- the
+sharpest case -- a padded voter spelling counted as a
+distinct operator on the adjudication ballot: 8 distinct
+operators wearing 9 spellings (``"op1"`` plus ``"op1 "``)
+met the 9-of-11 fraud bar and slashed a listing bond that
+only 8 operators had actually condemned. Names are now
+non-blank with no surrounding whitespace, exactly as
+written, in all three engines: the AMM provider on add and
+remove, every name the wrap validates (owner, counterparty,
+vault and release addresses), and the listing bond
+contributors, declared conflicts, challenger and every
+voter/recused operator name. Seven new regression tests
+(3 wrap, 1 AMM, 3 listing) fail on the pre-amendment code
+and pass after; no existing test used a padded name.
+
+Speed, measured this round on the shared VM: ``simulate.py``
+exit 0 in ~0.20 s wall; 20,000 hostile padded mints refused
+in ~90 ms and 20,000 hostile padded liquidity adds refused
+in ~95 ms -- the guard is one ``strip()`` comparison per
+validated name, no pathological cost. Reverified by the
+integrator: the touched modules (wrap, AMM, listing) 115/115
+green, their consumers (AMM ranges/router/testnet/systemic
+halt, speed) 112/112, and the amendment-14 batch (perp run
+conservation, perps, Mirror Chain, perp run, Phase 2 run,
+criterion run, derivatives) 257/257 plus 10 subtests --
+484 tests in total across the round's batches; the full
+suite was NOT re-run this round and no full-suite pass is
+claimed. Rust vault not re-run (untouched). 20/20
+unchanged. Mandatory label stands: design/engine/
+simulations, not a product, adoption zero, no live rollup
+or operators, real peg/stability unproven, L1 backing not
+quantum-protected (qBTC protects authorisation, never the
+L1 vault), price-only. Dated readings 2027-01-17,
+2027-03-17, 2027-06-17, executed by the loop, not automatic
+in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

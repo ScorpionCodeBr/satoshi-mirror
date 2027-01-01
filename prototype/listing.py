@@ -53,6 +53,22 @@ class ListingError(ValueError):
     pass
 
 
+def _check_person_name(value):
+    """A padded or blank name is a second identity, not a name.
+
+    Bond payouts, the one-challenge-per-challenger rule and the
+    adjudication ballot are all keyed on the raw string, so
+    "alice " split a bond payout across two spellings, challenged
+    twice, and a padded voter spelling counted as a distinct
+    operator toward the 9-of-11 / 7-of-11 bars (the derivatives
+    and perp books closed this in amendments 11 and 14; the
+    listing flow still had it). Non-blank, no surrounding
+    whitespace, as written.
+    """
+    return isinstance(value, str) and bool(value.strip()) \
+        and value == value.strip()
+
+
 def _allocate(total_cents, weights):
     """Split total_cents pro-rata by weights, conserving every cent.
 
@@ -157,7 +173,7 @@ class Proposal:
         bond = decisions.LISTING_BOND_CENTS[asset_class]
         if not isinstance(bond_contributors, dict) \
                 or not bond_contributors or any(
-                    not isinstance(name, str) or not name
+                    not _check_person_name(name)
                     or isinstance(v, bool) or not isinstance(v, int)
                     or v <= 0
                     for name, v in bond_contributors.items()):
@@ -171,7 +187,7 @@ class Proposal:
         except TypeError:
             raise ListingError("conflicts must be a collection of "
                                "operator names") from None
-        if any(not isinstance(c, str) or not c for c in conflicts):
+        if any(not _check_person_name(c) for c in conflicts):
             raise ListingError("conflicts must be a collection of "
                                "operator names")
         if sum(bond_contributors.values()) != bond:
@@ -232,7 +248,7 @@ class Proposal:
             raise ListingError("proposal already resolved")
         if day >= self.challenge_closes_day:
             raise ListingError("the 7-day challenge period has closed")
-        if not isinstance(challenger, str) or not challenger \
+        if not _check_person_name(challenger) \
                 or challenger in self.challenges:
             raise ListingError("each challenger challenges once")
         if isinstance(bond_cents, bool) or not isinstance(bond_cents, int):
@@ -369,9 +385,11 @@ class Proposal:
             raise ListingError(
                 "voter and recusal lists must be collections of "
                 "operator names") from None
-        if any(not isinstance(v, str)
+        if any(not _check_person_name(v)
                for v in fraud_voters + spam_voters + recused_operators):
-            raise ListingError("each operator name must be a string")
+            raise ListingError(
+                "each operator name must be a non-blank string "
+                "with no surrounding whitespace")
         ballot = fraud_voters + spam_voters + recused_operators
         if len(set(ballot)) != len(ballot) or not all(ballot):
             raise ListingError(

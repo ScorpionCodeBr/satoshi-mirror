@@ -394,5 +394,36 @@ class ImpairedWrapAndRenewedEvidence(unittest.TestCase):
         self.assertEqual(out["extensions"], 2)
 
 
+class TestWhitespaceIdentities(unittest.TestCase):
+    """Amendment 15: a padded or blank name is not a second identity.
+
+    The perp book (amendment 14) and the derivatives book
+    (amendment 11) already refuse this; the wrap keyed balances,
+    the fresh-vault-address set and release addresses on the raw
+    string, so "alice " held a separate balance and a used vault
+    address wearing a trailing space counted as fresh.
+    """
+
+    def test_padded_and_blank_owner_refused_at_mint(self):
+        wrap = W.QbtcWrap()
+        for bad in ("alice ", " alice", " ", ""):
+            with self.assertRaises(W.QbtcWrapError):
+                wrap.mint(bad, TX1, 0, 100_000, "vault-1", hour=0)
+        self.assertEqual(wrap.circulation(), 0)
+
+    def test_padded_vault_address_does_not_recycle_a_used_one(self):
+        wrap = funded()
+        with self.assertRaises(W.QbtcWrapError):
+            wrap.mint("carol", TX3, 0, 10_000, "vault-alice-1 ", hour=0)
+        self.assertEqual(wrap.balance("carol"), 0)
+
+    def test_padded_transfer_counterparty_refused(self):
+        wrap = funded()
+        with self.assertRaises(W.QbtcWrapError):
+            wrap.transfer("alice", "bob ", 1_000)
+        self.assertEqual(wrap.balance("alice"), 100_000)
+        self.assertEqual(wrap.balance("bob"), 50_000)
+
+
 if __name__ == "__main__":
     unittest.main()
