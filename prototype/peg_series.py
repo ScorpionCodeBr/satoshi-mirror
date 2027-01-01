@@ -30,6 +30,16 @@ except ImportError:  # pragma: no cover
     )
 
 
+# Declared cap on aggregate input (maintenance amendment 16,
+# 2027-01-01): the series stayed uncapped after amendment 9
+# capped the per-price cost in peg_monitor.py -- evaluation is
+# linear per sample, so an unbounded list is an unbounded cost.
+# 10,000 hourly samples is over a year of continuous marks and
+# more than 4x the longest run in this design (2,160 hours);
+# the cap is judged before any sample is evaluated.
+MAX_SERIES_SAMPLES = 10_000
+
+
 def _canonical_sha256(payload: dict[str, Any]) -> str:
     raw = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -48,6 +58,11 @@ def evaluate_peg_series(
     """Avalia uma série temporal de observações de peg para um único ativo."""
     if not isinstance(samples, list) or not samples:
         raise PegMonitorError("samples deve ser uma lista não vazia")
+    if len(samples) > MAX_SERIES_SAMPLES:
+        raise PegMonitorError(
+            f"samples excede o teto declarado de "
+            f"{MAX_SERIES_SAMPLES} amostras: {len(samples)}"
+        )
     if isinstance(min_consecutive, bool) or not isinstance(min_consecutive, int) or min_consecutive <= 0:
         raise PegMonitorError("min_consecutive deve ser inteiro positivo")
 

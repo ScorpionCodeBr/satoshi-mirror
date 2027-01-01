@@ -61,6 +61,19 @@ MAX_PRICE_EXPONENT = 256
 # (~2,470 decimal digits < 4,300).
 MAX_PRICE_BITS = 4096
 
+# Declared caps on aggregate inputs (maintenance amendment 16,
+# 2027-01-01): amendment 9 capped the cost PER price, but the
+# snapshot list, and the CLI file behind it, stayed uncapped --
+# a 50,000-observation snapshot took ~7.3 s of exact evaluation
+# and a giant snapshot file was read whole before any refusal.
+# One observation per asset is the snapshot contract (duplicates
+# are refused), and the asset universe of this design is dozens,
+# so 1,024 is generous headroom, judged before any evaluation.
+# The file cap matches the bulletin board's declared 8 MiB
+# total-payload ceiling (bulletin_board.py, 2026-12-18).
+MAX_SNAPSHOT_OBSERVATIONS = 1024
+MAX_SNAPSHOT_FILE_BYTES = 8 * 1024 * 1024
+
 _SEVERITY_ORDER = {
     "OK": 0,
     "WARN": 1,
@@ -230,6 +243,12 @@ def evaluate_peg_snapshot(
     """Avalia um conjunto de ativos sintéticos e produz relatório determinístico."""
     if not isinstance(observations, list) or not observations:
         raise PegMonitorError("observations deve ser uma lista não vazia")
+    if len(observations) > MAX_SNAPSHOT_OBSERVATIONS:
+        raise PegMonitorError(
+            f"observations excede o teto declarado de "
+            f"{MAX_SNAPSHOT_OBSERVATIONS} observações: "
+            f"{len(observations)}"
+        )
 
     results: list[dict[str, Any]] = []
     seen_assets: set[str] = set()
@@ -318,6 +337,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.snapshot.stat().st_size > MAX_SNAPSHOT_FILE_BYTES:
+            raise PegMonitorError(
+                f"arquivo de snapshot excede o teto declarado de "
+                f"{MAX_SNAPSHOT_FILE_BYTES} bytes"
+            )
         raw = json.loads(args.snapshot.read_text(encoding="utf-8"))
         observations = (
             raw["observations"]

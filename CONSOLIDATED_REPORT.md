@@ -1147,6 +1147,49 @@ L1 vault), price-only. Dated readings 2027-01-17,
 2027-03-17, 2027-06-17, executed by the loop, not automatic
 in code.
 
+**Maintenance amendment 16, 2027-01-01 (declared caps on the
+peg monitor's aggregate inputs -- the per-price caps of
+amendment 9 left the aggregates unbounded).** The rotation
+probe reached the peg monitor/series, the one area the
+whitespace and type-confusion rounds had not covered.
+Amendment 9 capped the cost of ONE price (text length,
+exponent, bit length, judged before construction), but the
+aggregate inputs stayed uncapped: a snapshot of 50,000
+observations -- third-party data, arriving as a JSON file
+the CLI reads whole -- took ~7.3 s of exact evaluation, a
+50,000-sample series the same linear cost with no stated
+limit, and the CLI loaded a snapshot file of any size into
+memory before any check ran. Uncapped is not fast, it is
+unbounded (the bulletin board's declared-cap rule). Three
+declared caps, each judged BEFORE any evaluation: a
+snapshot holds at most 1,024 observations (one per asset,
+duplicates already refused; the design's asset universe is
+dozens), a series at most 10,000 samples (over a year of
+hourly marks, more than 4x the longest 2,160-hour run), and
+the CLI refuses a snapshot file above 8 MiB (the bulletin
+board's total-payload ceiling) before reading it. Three
+new regression tests fail on the pre-amendment code and
+pass after; inputs at exactly the caps still evaluate.
+
+Speed, measured this round on the shared VM: the hostile
+50,000-observation snapshot and the 50,000-sample series
+are now refused in under 0.1 ms each (before: ~7.3 s for
+the snapshot); a normal two-asset snapshot's canonical
+SHA-256 is unchanged and `simulate.py` exit 0 with output
+byte-identical to the pre-amendment run -- the caps refuse
+only what no legitimate input reaches. Reverified by the
+integrator: the touched modules and their consumers (peg
+monitor, peg series, speed, simulate) 109/109 green; the
+full suite was NOT re-run this round and no full-suite
+pass is claimed. Rust vault not re-run (untouched). 20/20
+unchanged. Mandatory label stands: design/engine/
+simulations, not a product, adoption zero, no live rollup
+or operators, real peg/stability unproven, L1 backing not
+quantum-protected (qBTC protects authorisation, never
+the L1 vault), price-only. Dated readings 2027-01-17,
+2027-03-17, 2027-06-17, executed by the loop, not
+automatic in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

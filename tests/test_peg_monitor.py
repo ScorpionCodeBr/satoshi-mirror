@@ -158,5 +158,36 @@ class PegMonitorAmendment9Tests(unittest.TestCase):
             )
 
 
+class PegMonitorAmendment16Tests(unittest.TestCase):
+    """Regressões da emenda de manutenção 16 (2027-01-01): tetos
+    declarados nos agregados. A emenda 9 limitou o custo por preço,
+    mas a lista de observações, a série e o arquivo da CLI seguiam
+    sem teto: um snapshot com 50.000 observações levava ~7,3 s e um
+    arquivo gigante era lido inteiro antes de qualquer recusa —
+    sem teto declarado não é rápido, é ilimitado. Cada teste falha
+    no código pré-emenda."""
+
+    def test_snapshot_acima_do_teto_recusado_antes_de_avaliar(self) -> None:
+        from peg_monitor import MAX_SNAPSHOT_OBSERVATIONS
+
+        obs = [
+            {"asset": f"A{i}", "pool_price": 100, "oracle_price": 100}
+            for i in range(MAX_SNAPSHOT_OBSERVATIONS + 1)
+        ]
+        with self.assertRaises(PegMonitorError):
+            evaluate_peg_snapshot(obs)
+        # No teto exato segue aceito.
+        report = evaluate_peg_snapshot(obs[:MAX_SNAPSHOT_OBSERVATIONS])
+        self.assertEqual(len(report["assets"]), MAX_SNAPSHOT_OBSERVATIONS)
+
+    def test_cli_recusa_arquivo_acima_do_teto_declarado(self) -> None:
+        from peg_monitor import MAX_SNAPSHOT_FILE_BYTES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_big = Path(tmp) / "big.json"
+            p_big.write_bytes(b" " * (MAX_SNAPSHOT_FILE_BYTES + 1))
+            self.assertEqual(main([str(p_big)]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

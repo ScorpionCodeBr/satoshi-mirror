@@ -65,5 +65,24 @@ class PegSeriesAmendment9Tests(unittest.TestCase):
         self.assertEqual([s["height"] for s in res["series"]], [0, 0])
 
 
+class PegSeriesAmendment16Tests(unittest.TestCase):
+    """Regressão da emenda 16 (2027-01-01): a série seguia sem teto
+    de amostras — custo linear sem limite declarado. Falha no
+    código pré-emenda."""
+
+    def test_serie_acima_do_teto_recusada(self) -> None:
+        from peg_series import MAX_SERIES_SAMPLES
+
+        samples = [
+            {"pool_price": "100", "oracle_price": "100"}
+            for _ in range(MAX_SERIES_SAMPLES + 1)
+        ]
+        with self.assertRaises(PegMonitorError):
+            evaluate_peg_series("mSPY", samples)
+        res = evaluate_peg_series(
+            "mSPY", samples[:MAX_SERIES_SAMPLES])
+        self.assertEqual(res["total_samples"], MAX_SERIES_SAMPLES)
+
+
 if __name__ == "__main__":
     unittest.main()
