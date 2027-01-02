@@ -1230,6 +1230,49 @@ authorisation, never the L1 vault), price-only. Dated
 readings 2027-01-17, 2027-03-17, 2027-06-17, executed by
 the loop, not automatic in code.
 
+**Maintenance amendment 18, 2027-01-02 (declared cap on the
+tier router's split grid -- a caller-sized loop with no
+ceiling).** The rotation probe moved to the AMM tier router
+(``amm_router.py``), an area the identity and aggregate-cap
+rounds had not covered: ``quote()`` judged ``split_steps``
+only from below (minimum 2), and the pair-split search then
+ran one leg-quote pair per step per tier pair. Reproduced
+with numbers before the fix, on a three-tier book quoting
+100,000: 20 steps in ~0.18 s, 200 in ~1.3 s, 2,000 in
+~10.8 s and 20,000 in ~87.8 s -- linear in the caller's
+number, with NO declared ceiling (``split_steps=10**9``
+would run for hours), and every grid returning the same
+best route (24,897 out, 2 legs): the extra fractions only
+re-quote legs a coarser grid already priced. Uncapped is
+not flexible, it is unbounded (the bulletin board's rule).
+Fix: a declared ``MAX_SPLIT_STEPS = 100`` -- a 1%-of-size
+grid, five times the default 20 -- judged in ``quote()``
+before any leg is evaluated, so ``swap()``, which quotes
+first and mutates only after, is covered by the same gate.
+One new regression test fails on the pre-amendment code and
+passes after (101, 20,000 and 10**9 steps all refused by
+both quote and swap, pool state unchanged; exactly 100
+still quotes).
+
+Speed, measured this round on the shared VM: the hostile
+grids are now refused in ~0.01 ms each (before: ~87.8 s at
+20,000 steps and unbounded beyond); at the cap of 100 the
+same book quotes in ~0.21 s with the identical best route
+(24,897 out, 2 legs) the uncapped grids produced, and
+``simulate.py`` exit 0 with output byte-identical to the
+pre-amendment run (SHA-256 071f3c27...). Reverified by the
+integrator: the touched module and its consumers (AMM
+router, AMM ranges, systemic halt, AMM, speed, simulate)
+216/216 green; the full suite was NOT re-run this round
+and no full-suite pass is claimed. Rust vault not re-run
+(untouched). 20/20 unchanged. Mandatory label stands:
+design/engine/simulations, not a product, adoption zero,
+no live rollup or operators, real peg/stability unproven,
+L1 backing not quantum-protected (qBTC protects
+authorisation, never the L1 vault), price-only. Dated
+readings 2027-01-17, 2027-03-17, 2027-06-17, executed by
+the loop, not automatic in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;

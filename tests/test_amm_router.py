@@ -124,6 +124,25 @@ class TestQuoting(unittest.TestCase):
         with self.assertRaises(AmmError):
             router.quote("q_to_m", 100, split_steps=1)
 
+    def test_split_steps_above_declared_cap_refused_before_work(self):
+        # Amendment 18: split_steps was judged only from below
+        # (minimum 2), so the pair-split grid grew without bound
+        # -- 20,000 steps took ~88 s for the same output 20 steps
+        # produced in ~0.2 s. Above the declared cap the quote
+        # and the swap refuse before evaluating any leg, with
+        # pool state unchanged; exactly at the cap still quotes.
+        pools = [make_pool(5, 10_000_000), make_pool(30, 10_000_000)]
+        router = TierRouter(pools)
+        before = [state(p) for p in pools]
+        for hostile in (101, 20_000, 10**9):
+            with self.assertRaises(AmmError):
+                router.quote("q_to_m", 100_000, split_steps=hostile)
+            with self.assertRaises(AmmError):
+                router.swap("q_to_m", 100_000, split_steps=hostile)
+        self.assertEqual([state(p) for p in pools], before)
+        at_cap = router.quote("q_to_m", 100_000, split_steps=100)
+        self.assertGreater(at_cap.amount_out, 0)
+
 
 class TestExecution(unittest.TestCase):
     def test_swap_executes_quote_exactly(self):

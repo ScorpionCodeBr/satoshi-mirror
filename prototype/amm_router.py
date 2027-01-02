@@ -54,7 +54,8 @@ rounds, or a 7-of-11 vote after more than 1 hour); each
 tier's halt record still lifts on its own count.
 
 Honest limits -- emulation, not deployment: the split
-search is a coarse grid over pairs plus equal splits,
+search is a coarse grid over pairs (at most
+``MAX_SPLIT_STEPS`` steps, amendment 18) plus equal splits,
 not a proven-optimal continuous allocation across all
 tiers (a finer optimiser can only improve on the quoted
 output, never invalidate it); pools are independent, so
@@ -72,6 +73,19 @@ from itertools import combinations
 from amm import (DEFAULT_MAX_DEVIATION_BPS, PROTOCOL_MAX_DEVIATION_BPS,
                  AmmError, _depeg_guard_refuses, _require_int)
 from amm_ranges import RangePool
+
+# Declared cap on the pair-split grid (maintenance amendment 18,
+# 2027-01-02): split_steps was judged only from below (minimum
+# 2), so a caller's grid grew without bound -- measured before
+# this cap, 20 steps quoted in ~0.18 s, 200 in ~1.3 s, 2,000
+# in ~10.8 s and 20,000 in ~87.8 s, every grid returning the
+# SAME best route for the same book (the extra fractions only
+# re-quote legs the coarser grid already priced). Uncapped is
+# not flexible, it is unbounded (the bulletin board's rule).
+# 100 steps is a 1%-of-size grid, five times the default 20,
+# judged in quote() before any leg is evaluated, so swap() --
+# which quotes first, before any mutation -- is covered too.
+MAX_SPLIT_STEPS = 100
 
 
 @dataclass(frozen=True)
@@ -246,6 +260,12 @@ class TierRouter:
         _require_int(amount_in, "amount_in")
         _require_int(max_deviation_bps, "max_deviation_bps", minimum=0)
         _require_int(split_steps, "split_steps", minimum=2)
+        if split_steps > MAX_SPLIT_STEPS:
+            raise AmmError(
+                f"split_steps {split_steps} exceeds the declared "
+                f"cap of {MAX_SPLIT_STEPS} (a 1%-of-size grid, "
+                "five times the default); a finer grid only "
+                "re-quotes legs a coarser one already priced")
         # Caller limit only tightens the protocol cap (amm.py); the
         # quote must never promise a leg execution would refuse.
         max_deviation_bps = min(max_deviation_bps,
