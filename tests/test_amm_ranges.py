@@ -68,6 +68,28 @@ class TestPositions(unittest.TestCase):
             RangePool("SPY", SQRT)
         self.assertEqual(pool.positions, {})
 
+    def test_padded_or_blank_owner_refused(self):
+        # Amendment 17: positions are keyed on the raw owner
+        # string, so "alice " was a second LP identity for the
+        # same party and " " was an LP at all -- the flaw
+        # amendments 11/14/15 closed in the other engines; the
+        # range pool still had it (reproduced 2027-01-01:
+        # "alice", "alice ", " " and "  alice" held four
+        # positions side by side, 910 m / 1,000 q each).
+        pool = make_pool()
+        for bad in ("alice ", " alice", "  alice", " ", "", 7, None):
+            with self.assertRaises(AmmError, msg=repr(bad)):
+                pool.add_position(bad, *NARROW, LIQ)
+        self.assertEqual(pool.positions, {})
+        self.assertEqual((pool.reserve_m, pool.reserve_q), (0, 0))
+        pid, _, _ = pool.add_position("alice", *NARROW, LIQ)
+        for bad in ("alice ", " alice", " "):
+            with self.assertRaises(AmmError, msg=repr(bad)):
+                pool.remove_position(bad, pid)
+            with self.assertRaises(AmmError, msg=repr(bad)):
+                pool.collect_fees(bad, pid)
+        self.assertIn(pid, pool.positions)
+
     def test_remove_only_by_owner(self):
         pool = make_pool()
         pid, amount_m, amount_q = pool.add_position("lp1", *NARROW, LIQ)

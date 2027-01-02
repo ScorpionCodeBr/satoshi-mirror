@@ -282,6 +282,21 @@ class RangePool(BreakerHaltMixin):
 
     # -- liquidity ---------------------------------------------------
 
+    @staticmethod
+    def _check_owner(owner):
+        # Positions are keyed on the raw owner string, so a
+        # padded spelling was a second LP identity for the same
+        # party and a blank " " was an LP at all (amendments
+        # 11/14/15 closed this in the derivatives, perp, AMM,
+        # wrap and listing engines; the range pool still had
+        # it, reproduced 2027-01-01). Non-blank, no surrounding
+        # whitespace, exactly as in amm.py's _check_provider.
+        if not isinstance(owner, str) or not owner.strip() \
+                or owner != owner.strip():
+            raise AmmError(
+                "owner must be a non-blank name with no "
+                "surrounding whitespace")
+
     def add_position(self, owner, sqrt_lower, sqrt_upper, liquidity):
         """Open a range position; returns (position_id, m, q owed).
 
@@ -294,8 +309,7 @@ class RangePool(BreakerHaltMixin):
         """
         if self.halted:
             raise AmmError(f"pool halted: {self.halt_reason}")
-        if not isinstance(owner, str) or not owner:
-            raise AmmError("owner must be a non-empty string")
+        self._check_owner(owner)
         lo = _require_sqrt(sqrt_lower, "sqrt_lower")
         hi = _require_sqrt(sqrt_upper, "sqrt_upper")
         if lo >= hi:
@@ -319,6 +333,7 @@ class RangePool(BreakerHaltMixin):
 
     def _owned(self, owner, position_id):
         # True and 1.0 hash to position 1; an id is an int.
+        self._check_owner(owner)
         _require_int(position_id, "position_id")
         position = self.positions.get(position_id)
         if position is None:

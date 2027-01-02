@@ -1190,6 +1190,46 @@ the L1 vault), price-only. Dated readings 2027-01-17,
 2027-03-17, 2027-06-17, executed by the loop, not
 automatic in code.
 
+**Maintenance amendment 17, 2027-01-01 (whitespace identities
+in the range pool -- the one engine the amendment-15
+rotation missed).** The rotation probe returned to the
+identity question and checked the per-LP range pool
+(``amm_ranges.py``), which amendments 11/14/15 never
+covered: its owner check accepted any non-empty string.
+Reproduced with numbers before the fix: ``"alice"``,
+``"alice "``, ``" "`` and ``"  alice"`` held four positions
+side by side in one pool (910 mASSET / 1,000 qBTC each,
+reserves 3,640 / 4,000), so a padded spelling was a second
+LP identity for the same party and a blank name was an LP
+at all -- and ``"alice"`` could not remove the ``"alice "``
+position, because ownership compares the raw string. The
+neighbouring testnet deployer was checked in the same
+probe: its symbols are judged by the AMM pool's fullmatch,
+so no padded pool identity opens there. Owners are now
+non-blank with no surrounding whitespace, exactly as
+written, judged on add and on the ownership check behind
+collect/remove -- the same rule as ``amm.py``'s provider
+check. One new regression test fails on the pre-amendment
+code and passes after; no existing test used a padded
+owner.
+
+Speed, measured this round on the shared VM: 20,000 hostile
+padded adds, all accepted before (5.75 s, 20,000 positions
+created), are now all refused in 0.39 s; ``simulate.py``
+exit 0 in ~0.42 s wall with output byte-identical to the
+pre-amendment run (SHA-256 071f3c27...). Reverified by the
+integrator: the touched module and its consumers (AMM
+ranges, AMM router, systemic halt, AMM, speed, simulate)
+215/215 green; the full suite was NOT re-run this round
+and no full-suite pass is claimed. Rust vault not re-run
+(untouched). 20/20 unchanged. Mandatory label stands:
+design/engine/simulations, not a product, adoption zero,
+no live rollup or operators, real peg/stability unproven,
+L1 backing not quantum-protected (qBTC protects
+authorisation, never the L1 vault), price-only. Dated
+readings 2027-01-17, 2027-03-17, 2027-06-17, executed by
+the loop, not automatic in code.
+
 ## 6. Who pays: complete fee ledger and honest comparison
 
 Every mechanism names its payer. No yield appears from nowhere;
